@@ -14,6 +14,17 @@ import {
   type MutationContext,
   type MutationResult,
 } from "./chain";
+import {
+  RECOVERY_COOKIE_NAME,
+  RECOVERY_COOKIE_TOKEN_LENGTH,
+  RecoveryAuthority,
+  type AuthorityReader,
+  type AuthorityView,
+  type Clock,
+  type RateLimiter,
+  type RecoveryHeadSnapshot,
+  type RecoveryView,
+} from "./recovery";
 
 const NOW = "2026-12-25T00:00:00.000Z";
 const ONE_MINUTE_LATER = "2026-12-25T00:01:00.000Z";
@@ -1316,5 +1327,578 @@ describe("capability storage and output hygiene", () => {
         spy.mockRestore();
       }
     }
+  });
+});
+
+type RecoveryInspectable = {
+  readonly sessions: ReadonlyMap<
+    string,
+    {
+      readonly tokenHash: string;
+      readonly expiresAtMs: number;
+      readonly expiresAt: string;
+      readonly revoked: boolean;
+    }
+  >;
+};
+
+function inspectRecovery(authority: RecoveryAuthority): RecoveryInspectable {
+  return authority as unknown as RecoveryInspectable;
+}
+
+type RecoveryHarnessOptions = {
+  chainOptions?: Partial<CapabilityChainOptions>;
+  allow?: boolean;
+  generateCookieValue?: () => string;
+};
+
+function createRecoveryHarness(options: RecoveryHarnessOptions = {}) {
+  const clock = createClock();
+  const chain = new CapabilityChain({ now: clock.now, ...options.chainOptions });
+  const authorities = new Map<string, AuthorityView | null>();
+  const admittances: string[] = [];
+  let allow = options.allow ?? true;
+  const clockInput: Clock = { now: clock.now };
+  const rateLimiter: RateLimiter = {
+    admit: (sessionId: string) => {
+      admittances.push(sessionId);
+      return allow;
+    },
+  };
+  const authorityReader: AuthorityReader = (sessionId: string) => {
+    if (authorities.has(sessionId)) {
+      return authorities.get(sessionId) ?? null;
+    }
+    return { phase: "active", recoverable: true };
+  };
+  const recovery = new RecoveryAuthority({
+    chain,
+    authorityReader,
+    rateLimiter,
+    clock: clockInput,
+    generateCookieValue: options.generateCookieValue,
+  });
+  return {
+    chain,
+    recovery,
+    clock,
+    admittances,
+    setAllow: (next: boolean) => {
+      allow = next;
+    },
+    setAuthority: (sessionId: string, view: AuthorityView | null) => {
+      authorities.set(sessionId, view);
+    },
+  };
+}
+
+describe("recovery cookie issuance", () => {
+  it("returns the raw cookie value once with session-path scoped Set-Cookie attributes", async () => {
+    const { chain, recovery, clock } = createRecoveryHarness();
+    const initial = requireOk(chain.issueInitial("session-1"));
+    clock.set("2026-12-25T06:00:00.000Z");
+
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+
+    expect(issued.name).toBe(RECOVERY_COOKIE_NAME);
+    expect(issued.value).toHaveLength(RECOVERY_COOKIE_TOKEN_LENGTH);
+    expect(issued.value).toMatch(BASE64URL_43);
+    expect(issued.attributes).toEqual({
+      secure: true,
+      httpOnly: true,
+      sameSite: "Strict",
+      path: "/api/sessions/session-1",
+      maxAgeSeconds: 18 * 60 * 60,
+    });
+    expect(issued.expiresAt).toBe(initial.capabilityExpiresAt);
+    expect(issued.setCookie).toBe(
+      `recovery=${issued.value}; Secure; HttpOnly; SameSite=Strict; ` +
+        `Path=/api/sessions/session-1; Max-Age=64800`,
+    );
+  });
+
+  it("encodes the session id in the cookie Path attribute", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    const sessionId = "session/with space";
+    requireOk(chain.issueInitial(sessionId));
+
+    const issued = requireOk(await recovery.issueCookie(sessionId));
+
+    expect(issued.attributes.path).toBe(
+      "/api/sessions/session%2Fwith%20space",
+    );
+    expect(issued.setCookie).toContain(
+      "Path=/api/sessions/session%2Fwith%20space",
+    );
+  });
+
+  it("bounds Max-Age by the remaining session lifetime", async () => {
+    const { chain, recovery, clock } = createRecoveryHarness();
+    const initial = requireOk(chain.issueInitial("session-1"));
+    clock.set("2026-12-25T06:00:00.000Z");
+
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+
+    expect(issued.attributes.maxAgeSeconds).toBe(18 * 60 * 60);
+    expect(issued.expiresAt).toBe(initial.capabilityExpiresAt);
+    const beforeExpiry = requireOk(
+      await recovery.recover("session-1", issued.value),
+    );
+    expect(beforeExpiry.headCapability).toBe(initial.capability);
+
+    clock.set(AT_EXPIRY);
+    expect(await recovery.recover("session-1", issued.value)).toEqual({
+      ok: false,
+      error: "RECOVERY_AUTH_INVALID",
+    });
+  });
+
+  it("stores only the cookie hash and invalidates the previous cookie on reissue", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    requireOk(chain.issueInitial("session-1"));
+
+    const first = requireOk(await recovery.issueCookie("session-1"));
+    const internal = inspectRecovery(recovery);
+    const record = internal.sessions.get("session-1");
+    expect(record?.tokenHash).toBe(sha256Hex(first.value));
+    expect(record?.tokenHash).not.toBe(first.value);
+    const serialized = JSON.stringify([...internal.sessions.entries()]);
+    expect(serialized).not.toContain(first.value);
+
+    const second = requireOk(await recovery.issueCookie("session-1"));
+    expect(second.value).not.toBe(first.value);
+    expect(await recovery.recover("session-1", first.value)).toEqual({
+      ok: false,
+      error: "RECOVERY_AUTH_INVALID",
+    });
+    const recovered = requireOk(
+      await recovery.recover("session-1", second.value),
+    );
+    expect(recovered.phase).toBe("active");
+  });
+
+  it("rejects issuance for malformed, unknown, expired, or revoked chain sessions", async () => {
+    const { chain, recovery, clock } = createRecoveryHarness();
+
+    expect(await recovery.issueCookie("   ")).toEqual({
+      ok: false,
+      error: "MALFORMED_INPUT",
+    });
+    expect(await recovery.issueCookie("ghost")).toEqual({
+      ok: false,
+      error: "SESSION_NOT_FOUND",
+    });
+
+    requireOk(chain.issueInitial("session-1"));
+    requireOk(await chain.revokeSession("session-1"));
+    expect(await recovery.issueCookie("session-1")).toEqual({
+      ok: false,
+      error: "CAPABILITY_REVOKED",
+    });
+
+    requireOk(chain.issueInitial("session-2"));
+    clock.set(AT_EXPIRY);
+    expect(await recovery.issueCookie("session-2")).toEqual({
+      ok: false,
+      error: "SESSION_EXPIRED",
+    });
+  });
+});
+
+describe("recovery cookie authentication", () => {
+  it("rejects missing and malformed cookie values as RECOVERY_AUTH_INVALID", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    requireOk(chain.issueInitial("session-1"));
+    requireOk(await recovery.issueCookie("session-1"));
+
+    const rejected = [undefined, null, "", "short", "z".repeat(42), `${"z".repeat(43)}x`];
+    for (const cookie of rejected) {
+      expect(await recovery.recover("session-1", cookie)).toEqual({
+        ok: false,
+        error: "RECOVERY_AUTH_INVALID",
+      });
+    }
+  });
+
+  it("rejects a cookie issued for another session as RECOVERY_AUTH_INVALID", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    requireOk(chain.issueInitial("session-1"));
+    requireOk(chain.issueInitial("session-2"));
+    const issuedForTwo = requireOk(await recovery.issueCookie("session-2"));
+
+    expect(await recovery.recover("session-1", issuedForTwo.value)).toEqual({
+      ok: false,
+      error: "RECOVERY_AUTH_INVALID",
+    });
+  });
+
+  it("rejects revoked cookies as RECOVERY_AUTH_INVALID and revoke is idempotent", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+
+    expect(recovery.revokeCookie("session-1")).toEqual({
+      ok: true,
+      sessionId: "session-1",
+    });
+    expect(recovery.revokeCookie("session-1")).toEqual({
+      ok: true,
+      sessionId: "session-1",
+    });
+    expect(recovery.revokeCookie("   ")).toEqual({
+      ok: false,
+      error: "MALFORMED_INPUT",
+    });
+    expect(await recovery.recover("session-1", issued.value)).toEqual({
+      ok: false,
+      error: "RECOVERY_AUTH_INVALID",
+    });
+  });
+
+  it("rejects expired cookies as RECOVERY_AUTH_INVALID", async () => {
+    const { chain, recovery, clock } = createRecoveryHarness();
+    const initial = requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+
+    clock.set(ONE_MINUTE_BEFORE_EXPIRY);
+    const valid = requireOk(await recovery.recover("session-1", issued.value));
+    expect(valid.headCapability).toBe(initial.capability);
+
+    clock.set(AT_EXPIRY);
+    expect(await recovery.recover("session-1", issued.value)).toEqual({
+      ok: false,
+      error: "RECOVERY_AUTH_INVALID",
+    });
+  });
+
+  it("returns MALFORMED_INPUT for a malformed session id without consulting the limiter", async () => {
+    const { chain, recovery, admittances } = createRecoveryHarness();
+    requireOk(chain.issueInitial("session-1"));
+
+    expect(await recovery.recover("   ", "irrelevant")).toEqual({
+      ok: false,
+      error: "MALFORMED_INPUT",
+    });
+    expect(admittances).toEqual([]);
+  });
+});
+
+describe("recovery rate limiting", () => {
+  it("applies the limiter before cookie verification and denies without mutating chain state", async () => {
+    const { chain, recovery, admittances } = createRecoveryHarness({
+      allow: false,
+    });
+    const initial = requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+    const before = requireOk(await chain.readHeadForRecovery("session-1"));
+    const beforeTokens = JSON.stringify([...inspect(chain).tokens.entries()]);
+
+    expect(await recovery.recover("session-1", issued.value)).toEqual({
+      ok: false,
+      error: "RECOVERY_RATE_LIMITED",
+    });
+    expect(await recovery.recover("session-1", undefined)).toEqual({
+      ok: false,
+      error: "RECOVERY_RATE_LIMITED",
+    });
+    expect(admittances).toEqual(["session-1", "session-1"]);
+
+    const after = requireOk(await chain.readHeadForRecovery("session-1"));
+    expect(after).toEqual(before);
+    expect(JSON.stringify([...inspect(chain).tokens.entries()])).toBe(
+      beforeTokens,
+    );
+
+    const consumed = requireOk(
+      await chain.consume("session-1", initial.capability, okMutation),
+    );
+    expect(consumed.chainEpoch).toBe(1);
+  });
+
+  it("fails closed with RECOVERY_RATE_LIMITED when the limiter throws", async () => {
+    const chain = new CapabilityChain({ now: () => NOW });
+    requireOk(chain.issueInitial("session-1"));
+    const recovery = new RecoveryAuthority({
+      chain,
+      authorityReader: () => ({ phase: "active", recoverable: true }),
+      rateLimiter: {
+        admit: () => {
+          throw new Error("limiter unavailable");
+        },
+      },
+      clock: { now: () => NOW },
+    });
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+
+    expect(await recovery.recover("session-1", issued.value)).toEqual({
+      ok: false,
+      error: "RECOVERY_RATE_LIMITED",
+    });
+  });
+});
+
+describe("recovery read-only view", () => {
+  it("returns authoritative phase and usable head without consuming, rotating, or mutating authority", async () => {
+    const { chain, recovery, clock } = createRecoveryHarness();
+    const initial = requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+    const before = requireOk(await chain.readHeadForRecovery("session-1"));
+    const beforeTokens = JSON.stringify([...inspect(chain).tokens.entries()]);
+
+    const first = requireOk(await recovery.recover("session-1", issued.value));
+    const second = requireOk(
+      await recovery.recover("session-1", issued.value),
+    );
+    expect(first).toEqual({
+      ok: true,
+      phase: "active",
+      headCapability: initial.capability,
+      chainEpoch: 0,
+      expiresAt: initial.capabilityExpiresAt,
+      recoveredAt: NOW,
+    });
+    expect(second).toEqual(first);
+
+    const after = requireOk(await chain.readHeadForRecovery("session-1"));
+    expect(after).toEqual(before);
+    expect(JSON.stringify([...inspect(chain).tokens.entries()])).toBe(
+      beforeTokens,
+    );
+    expect(inspect(chain).sessions.get("session-1")?.headCapability).toBe(
+      initial.capability,
+    );
+
+    let mutationCalls = 0;
+    const consumed = requireOk(
+      await chain.consume("session-1", initial.capability, () => {
+        mutationCalls += 1;
+        return okMutation();
+      }),
+    );
+    expect(mutationCalls).toBe(1);
+    expect(consumed.chainEpoch).toBe(1);
+
+    clock.set(ONE_MINUTE_LATER);
+    const afterConsume = requireOk(
+      await recovery.recover("session-1", issued.value),
+    );
+    expect(afterConsume.headCapability).toBe(consumed.successor);
+    expect(afterConsume.chainEpoch).toBe(1);
+    expect(afterConsume.recoveredAt).toBe(ONE_MINUTE_LATER);
+  });
+
+  it("returns headCapability null while preserving truthful phase for non-recoverable and terminal states", async () => {
+    const { chain, recovery, setAuthority } = createRecoveryHarness();
+    const initial = requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+
+    setAuthority("session-1", { phase: "report_ready", recoverable: false });
+    const nonRecoverable = requireOk(
+      await recovery.recover("session-1", issued.value),
+    );
+    expect(nonRecoverable.phase).toBe("report_ready");
+    expect(nonRecoverable.headCapability).toBeNull();
+    expect(nonRecoverable.chainEpoch).toBe(0);
+
+    for (const phase of ["unsettled", "expired", "lost"] as const) {
+      setAuthority("session-1", { phase, recoverable: true });
+      const view = requireOk(
+        await recovery.recover("session-1", issued.value),
+      );
+      expect(view.phase).toBe(phase);
+      expect(view.headCapability).toBeNull();
+    }
+
+    setAuthority("session-1", { phase: "active", recoverable: true });
+    const active = requireOk(await recovery.recover("session-1", issued.value));
+    expect(active.headCapability).toBe(initial.capability);
+  });
+
+  it("returns headCapability null for a revoked chain head while preserving phase", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+    requireOk(await chain.revokeSession("session-1"));
+
+    const view = requireOk(await recovery.recover("session-1", issued.value));
+    expect(view.phase).toBe("active");
+    expect(view.headCapability).toBeNull();
+    expect(view.chainEpoch).toBe(1);
+  });
+
+  it("treats a missing chain session as an absent head while preserving the authoritative phase", async () => {
+    let calls = 0;
+    const scriptedChain: Pick<CapabilityChain, "readHeadForRecovery"> = {
+      readHeadForRecovery: async (sessionId: string) => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            ok: true,
+            sessionId,
+            headCapability: "z".repeat(CAPABILITY_TOKEN_LENGTH),
+            chainEpoch: 0,
+            expiresAt: AT_EXPIRY,
+          };
+        }
+        return { ok: false, error: "SESSION_NOT_FOUND" };
+      },
+    };
+    const recovery = new RecoveryAuthority({
+      chain: scriptedChain,
+      authorityReader: () => ({ phase: "lost", recoverable: false }),
+      rateLimiter: { admit: () => true },
+      clock: { now: () => NOW },
+    });
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+
+    const view = requireOk(await recovery.recover("session-1", issued.value));
+    expect(view.phase).toBe("lost");
+    expect(view.headCapability).toBeNull();
+    expect(view.chainEpoch).toBe(0);
+    expect(view.expiresAt).toBe(issued.expiresAt);
+  });
+
+  it("projects an expired head to null in recoveryView without dropping the phase", () => {
+    const { recovery } = createRecoveryHarness();
+    const head: RecoveryHeadSnapshot = {
+      headCapability: "z".repeat(CAPABILITY_TOKEN_LENGTH),
+      chainEpoch: 2,
+      expiresAt: NOW,
+    };
+    const expired: RecoveryView = recovery.recoveryView({
+      authority: { phase: "active", recoverable: true },
+      head,
+      sessionExpiresAt: AT_EXPIRY,
+      recoveredAt: NOW,
+    });
+    expect(expired).toEqual({
+      phase: "active",
+      headCapability: null,
+      chainEpoch: 2,
+      expiresAt: NOW,
+      recoveredAt: NOW,
+    });
+
+    const usable = recovery.recoveryView({
+      authority: { phase: "active", recoverable: true },
+      head: { ...head, expiresAt: AT_EXPIRY },
+      sessionExpiresAt: AT_EXPIRY,
+      recoveredAt: NOW,
+    });
+    expect(usable.headCapability).toBe(head.headCapability);
+  });
+
+  it("returns SESSION_NOT_FOUND when the authority reader has no session view", async () => {
+    const { chain, recovery, setAuthority } = createRecoveryHarness();
+    requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+    setAuthority("session-1", null);
+
+    expect(await recovery.recover("session-1", issued.value)).toEqual({
+      ok: false,
+      error: "SESSION_NOT_FOUND",
+    });
+  });
+
+  it("fails closed with MALFORMED_INPUT for a malformed authority view", async () => {
+    const { chain, recovery, setAuthority } = createRecoveryHarness();
+    requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+    setAuthority("session-1", { phase: "active" } as unknown as AuthorityView);
+
+    expect(await recovery.recover("session-1", issued.value)).toEqual({
+      ok: false,
+      error: "MALFORMED_INPUT",
+    });
+  });
+});
+
+describe("recovery concurrency", () => {
+  it("concurrent recoveries observe the same head and epoch without mutating authority", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    const initial = requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+    const beforeTokens = JSON.stringify([...inspect(chain).tokens.entries()]);
+
+    const results = await Promise.all([
+      recovery.recover("session-1", issued.value),
+      recovery.recover("session-1", issued.value),
+      recovery.recover("session-1", issued.value),
+    ]);
+    for (const result of results) {
+      const view = requireOk(result);
+      expect(view.headCapability).toBe(initial.capability);
+      expect(view.chainEpoch).toBe(0);
+    }
+    expect(JSON.stringify([...inspect(chain).tokens.entries()])).toBe(
+      beforeTokens,
+    );
+  });
+
+  it("recovery concurrent with an in-flight consume waits on the lock and observes a consistent state without mutation", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    const initial = requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+    const gate = createDeferred<MutationResult>();
+    const started = createDeferred<void>();
+    let mutationCalls = 0;
+
+    const consume = chain.consume("session-1", initial.capability, async () => {
+      mutationCalls += 1;
+      started.resolve();
+      return gate.promise;
+    });
+    await started.promise;
+
+    const recoveryPromise = recovery.recover("session-1", issued.value);
+    let recoverySettled = false;
+    void recoveryPromise.then(() => {
+      recoverySettled = true;
+    });
+    for (let i = 0; i < 5; i += 1) {
+      await Promise.resolve();
+    }
+    expect(recoverySettled).toBe(false);
+    expect(mutationCalls).toBe(1);
+
+    gate.resolve({ ok: true });
+    const [consumedResult, recoveryResult] = await Promise.all([
+      consume,
+      recoveryPromise,
+    ]);
+    const consumed = requireOk(consumedResult);
+    const view = requireOk(recoveryResult);
+    expect(mutationCalls).toBe(1);
+    expect(view.headCapability).toBe(consumed.successor);
+    expect(view.chainEpoch).toBe(1);
+  });
+
+  it("recovery racing a consume observes either the consistent pre- or post-mutation snapshot", async () => {
+    const { chain, recovery } = createRecoveryHarness();
+    const initial = requireOk(chain.issueInitial("session-1"));
+    const issued = requireOk(await recovery.issueCookie("session-1"));
+    let mutationCalls = 0;
+
+    const recoveryPromise = recovery.recover("session-1", issued.value);
+    const consumePromise = chain.consume("session-1", initial.capability, () => {
+      mutationCalls += 1;
+      return okMutation();
+    });
+    const [recoveryResult, consumedResult] = await Promise.all([
+      recoveryPromise,
+      consumePromise,
+    ]);
+    const view = requireOk(recoveryResult);
+    const consumed = requireOk(consumedResult);
+
+    expect(mutationCalls).toBe(1);
+    expect(consumed.chainEpoch).toBe(1);
+    expect([
+      { headCapability: initial.capability, chainEpoch: 0 },
+      { headCapability: consumed.successor, chainEpoch: 1 },
+    ]).toContainEqual({
+      headCapability: view.headCapability,
+      chainEpoch: view.chainEpoch,
+    });
   });
 });
