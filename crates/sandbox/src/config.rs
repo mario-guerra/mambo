@@ -54,7 +54,10 @@ impl ToolchainConfig {
              - NOT installed (do NOT require in tickets, package.json, or test-commands.v2.toml): {unavail}.\n\
              - Any JS/TS product registered in `config/test-commands.v2.toml` MUST include its deterministic install step \
              (`[\"npm\", \"ci\"]` or `[\"pnpm\", \"install\", \"--frozen-lockfile\"]`) BEFORE `build`/`test`/`lint` commands, \
-             because clean test checkouts do not commit `node_modules`.",
+             because clean test checkouts do not commit `node_modules`.\n\
+             - Secret-scanner hygiene (`gitleaks` at publish admission): test fixtures MUST use short, low-entropy synthetic \
+             placeholders (e.g. `\"test-placeholder\"`) and NEVER high-entropy hex/base64 strings or key-like literals next \
+             to identifiers such as `apiKey`, `secret`, `token`, or `credential`, or publish admission will refuse the patch.",
             rustc = self.rustc,
             node = self.node,
             pnpm = self.pnpm,

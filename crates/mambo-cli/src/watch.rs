@@ -82,7 +82,7 @@ pub(crate) fn should_wake_factory_run(
     match current.queue {
         Queue::AwaitingRatification | Queue::Escalated => true,
         Queue::Terminal => current.sub_status == "abandoned" || workflow_type == "program.v1",
-        Queue::InFlight => false,
+        Queue::InFlight => current.sub_status.contains("parked"),
     }
 }
 
@@ -417,6 +417,12 @@ mod tests {
         assert!(
             should_wake_factory_run(Some(&new_in_flight), &completed_program, "program.v1"),
             "program completion must wake"
+        );
+
+        let pub_parked = state(Queue::InFlight, "publication-parked", 3);
+        assert!(
+            should_wake_factory_run(Some(&new_in_flight), &pub_parked, "plan"),
+            "in-flight publication-parked must wake"
         );
     }
 }
