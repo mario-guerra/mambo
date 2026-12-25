@@ -1,15 +1,15 @@
-# Publication declarations for MAMBO-4752-05-02 (deterministic lifecycle
-# verification suite, extending the C4 session repository/lifecycle work).
+# Publication declarations for MAMBO-4752-06-CHAIN (C5 capability chain with
+# atomic consume and successor issuance, continuing the C4/C5 work).
 #
 # The pinned base is the merge publication of request
-# 362db45c-63fe-743b-a4b0-59b126df56a0
-# (cfa92193d1cfc569b649c2bf0bf3b54566355a82). This ticket's candidate adds
+# da6d506f-4390-7bb8-9040-3b1282107f6a
+# (78f33d86a28f30eb7962610beb1ab08eca587030). This ticket's candidate adds
 # only new, non-policed paths under products/video-call-evaluation-v4/
-# (lib/session/lifecycle.test.ts and
-# docs/reports/MAMBO-4752-05-verified-facts.md). No path is deleted and no
-# guard-policed test path (contracts/tests/**, crates/**/tests/**) is
-# modified, so the guard-policed findings set for this publication is empty
-# and the declarations array is empty.
-base = "cfa92193d1cfc569b649c2bf0bf3b54566355a82"
+# (lib/capability/chain.ts and lib/capability/chain.test.ts). No path is
+# deleted and no guard-policed test path (contracts/tests/**,
+# crates/**/tests / crates/**/tests/**, or a Rust source with a removed test
+# function) is modified, so the guard-policed findings set for this
+# publication is empty and the declarations array is empty.
+base = "78f33d86a28f30eb7962610beb1ab08eca587030"
 
 declarations = []
