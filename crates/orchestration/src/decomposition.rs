@@ -3184,7 +3184,10 @@ None. The widget fixture stubs no external boundary.
             None,
         );
         assert!(!instruction.contains("INVARIANT STAMPING"));
-        assert!(instruction.ends_with("undeliverable as written."));
+        assert!(instruction.ends_with(&format!(
+            "undeliverable as written.{}",
+            sandbox::committed_toolchain().planning_prompt_block()
+        )));
     }
 
     /// Pipeline gap: a ticket whose acceptance criteria demand a

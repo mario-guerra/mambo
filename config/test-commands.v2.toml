@@ -101,15 +101,18 @@ argv = ["npm", "run", "build"]
 cwd = "products/video-call-evaluation-v3"
 
 # video-call-evaluation-v4 (program 01a2a98d-6aac-7612-868b-8798da0bc650 /
-# MAMBO-4752-01-SCAFFOLD): three product commands registered by the
-# scaffolding ticket. The product root owns its pnpm-lock.yaml and
+# MAMBO-4752-01-SCAFFOLD): four product commands registered by the
+# scaffolding ticket, install first so every build/test/lint run starts from
+# the locked dependency set. The product root owns its pnpm-lock.yaml and
 # determines dependencies deterministically via
-# `pnpm --dir products/video-call-evaluation-v4 install --frozen-lockfile`.
-# `test` runs the committed Vitest suite only and never invokes Playwright
-# or downloads a browser.
+# `pnpm --dir products/video-call-evaluation-v4 install --frozen-lockfile
+# --ignore-workspace`; `--ignore-workspace` keeps the install from walking
+# out of the product root and creating workspace artifacts above it. `test`
+# runs the committed Vitest suite only and never invokes Playwright or
+# downloads a browser.
 
 [[repositories."mario-guerra/mambo".commands]]
-argv = ["pnpm", "install", "--frozen-lockfile"]
+argv = ["pnpm", "install", "--frozen-lockfile", "--ignore-workspace"]
 cwd = "products/video-call-evaluation-v4"
 
 [[repositories."mario-guerra/mambo".commands]]
