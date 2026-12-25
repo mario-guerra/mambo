@@ -742,6 +742,30 @@ async fn assess_member_lineage(
             rejected_terminal,
         });
     }
+    if is_abandoned(&records) {
+        // An abandoned planning run (e.g., exhausted grammar repair or daily
+        // ceiling) is terminal and will never produce a converged plan. Treat
+        // it as a consumed failed lineage (`disposition: Rejected`) so
+        // `program_dispatch::derive` immediately advances to the next bounded
+        // retry (or parks `retry-exhausted`) instead of deadlocking forever in
+        // `MemberLineageState::Running`.
+        return Ok(LineageAssessment {
+            position: BoardPosition::Escalated {
+                gate: "plan-abandoned".to_owned(),
+                disposition: EscalationDisposition::Rejected,
+                resolve_request_id: planning_request_id,
+            },
+            state: MemberLineageState::Escalated {
+                gate: "plan-abandoned".to_owned(),
+                disposition: EscalationDisposition::Rejected,
+            },
+            execution_request_ids: Vec::new(),
+            spend_ids: Vec::new(),
+            merge_commit: None,
+            rejected_disposition_digest: None,
+            rejected_terminal: None,
+        });
+    }
 
     let context = match assemble_plan_facts(pool, &key).await {
         Ok(context) => context,
@@ -900,6 +924,18 @@ fn escalated_gate(records: &[EvidenceRecord]) -> Option<String> {
             .and_then(|block| block.gate)
             .unwrap_or_else(|| "unspecified".to_owned()),
     )
+}
+
+/// True when the chain carries a terminal `abandoned` outcome record (for
+/// example, a planning run whose tickets stage exhausted grammar repair).
+fn is_abandoned(records: &[EvidenceRecord]) -> bool {
+    records.iter().rev().any(|record| {
+        serde_json::from_slice::<TerminalProbe>(&record.envelope)
+            .ok()
+            .and_then(|probe| probe.outcome.status)
+            .as_deref()
+            == Some("abandoned")
+    })
 }
 
 /// The plateau count: trailing consecutive takes of one member — in
@@ -1644,5 +1680,20 @@ mod tests {
             ]),
             Some("sha256:new".to_owned())
         );
+    }
+
+    #[test]
+    fn is_abandoned_detects_terminal_abandoned_planning_record() {
+        let abandoned = serde_json::json!({
+            "stages": [],
+            "outcome": {"status": "abandoned", "measures": ["grammar repair exhausted"]}
+        });
+        let escalated = serde_json::json!({
+            "stages": [{"name": "product"}],
+            "outcome": {"status": "escalated", "escalation": {"gate": "product-clarification"}}
+        });
+        assert!(!is_abandoned(&[]));
+        assert!(!is_abandoned(&[record(1, escalated)]));
+        assert!(is_abandoned(&[record(1, abandoned)]));
     }
 }

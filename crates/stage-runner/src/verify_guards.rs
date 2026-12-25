@@ -950,6 +950,58 @@ pub fn package_json_toolchain_findings(
     findings
 }
 
+/// Conservative monorepo affected-target filter for deterministic `test` and
+/// `verify` commands:
+/// - If `touched_paths` is empty or ANY touched path is outside `products/<name>/`
+///   (e.g. `crates/`, `config/`, `contracts/`, `infra/`, root files), returns
+///   `commands` unchanged so cross-cutting changes run the full matrix.
+/// - If EVERY touched path lives under one or more `products/<name>/`
+///   directories, keeps commands with `always_keep(cmd)` true, repo-root
+///   commands (`cwd == "."` or `""`), and commands whose `cwd` is under one of
+///   those touched `products/<name>` roots — skipping unrelated archived
+///   products and the Rust workspace.
+/// - If filtering would leave zero commands, falls back to the full list
+///   (fail-closed: never silently skip all checks).
+#[must_use]
+pub fn scope_commands_to_touched_products<T>(
+    commands: Vec<T>,
+    cwd_of: impl Fn(&T) -> &str,
+    always_keep: impl Fn(&T) -> bool,
+    touched_paths: &[String],
+) -> Vec<T> {
+    if touched_paths.is_empty() {
+        return commands;
+    }
+    let mut touched_products: BTreeSet<String> = BTreeSet::new();
+    for path in touched_paths {
+        let Some(rest) = path.strip_prefix("products/") else {
+            return commands;
+        };
+        let Some((product, _)) = rest.split_once('/') else {
+            return commands;
+        };
+        if product.is_empty() {
+            return commands;
+        }
+        touched_products.insert(format!("products/{product}"));
+    }
+    let matches_touched = |cmd: &T| {
+        if always_keep(cmd) {
+            return true;
+        }
+        let cwd = cwd_of(cmd).trim_end_matches('/');
+        cwd.is_empty()
+            || cwd == "."
+            || touched_products
+                .iter()
+                .any(|root| cwd == root || cwd.starts_with(&format!("{root}/")))
+    };
+    if !commands.iter().any(&matches_touched) {
+        return commands;
+    }
+    commands.into_iter().filter(matches_touched).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1629,5 +1681,54 @@ cwd = "products/app"
                 .iter()
                 .any(|f| f.message.contains("1.66.1") && f.message.contains("1.65.2"))
         );
+    }
+
+    #[test]
+    fn scope_commands_filters_to_touched_product_only_when_diff_is_product_local() {
+        let cmds = vec![
+            TestCommand {
+                argv: vec!["cargo".into(), "test".into()],
+                cwd: "crates".into(),
+            },
+            TestCommand {
+                argv: vec!["npm".into(), "test".into()],
+                cwd: "products/v1".into(),
+            },
+            TestCommand {
+                argv: vec!["pnpm".into(), "test".into()],
+                cwd: "products/v4".into(),
+            },
+        ];
+
+        // Product-only diff runs only v4.
+        let v4_only = super::scope_commands_to_touched_products(
+            cmds.clone(),
+            |c| &c.cwd,
+            |_| false,
+            &["products/v4/lib/a.ts".into()],
+        );
+        assert_eq!(v4_only.len(), 1);
+        assert_eq!(v4_only[0].cwd, "products/v4");
+
+        // Any touch outside products/ runs the full matrix.
+        let cross_cutting = super::scope_commands_to_touched_products(
+            cmds.clone(),
+            |c| &c.cwd,
+            |_| false,
+            &[
+                "products/v4/package.json".into(),
+                "config/test-commands.v2.toml".into(),
+            ],
+        );
+        assert_eq!(cross_cutting.len(), 3);
+
+        // Unregistered product falls back to full matrix (fail-closed).
+        let unregistered = super::scope_commands_to_touched_products(
+            cmds,
+            |c| &c.cwd,
+            |_| false,
+            &["products/v5/index.ts".into()],
+        );
+        assert_eq!(unregistered.len(), 3);
     }
 }

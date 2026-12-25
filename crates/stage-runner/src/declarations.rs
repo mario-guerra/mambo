@@ -29,7 +29,21 @@ pub fn evaluate(
     result: &ValidatedTree,
 ) -> Result<(), String> {
     let findings = guarded_findings(base, &result.files)?;
+    let base_map = files_by_path(base)?;
     let result = files_by_path(&result.files)?;
+    // If this candidate has zero guarded findings AND `.mambo/deletion-declarations.toml`
+    // is byte-identical to `base` (inherited untouched from a prior merged publication),
+    // do not fail the candidate on the prior merge's `base` SHA.
+    if findings.is_empty()
+        && let (Some(before), Some(after)) = (
+            base_map.get(DECLARATIONS_PATH),
+            result.get(DECLARATIONS_PATH),
+        )
+        && before.content == after.content
+        && before.mode == after.mode
+    {
+        return Ok(());
+    }
     let declarations = parse_declarations(&result, pinned_base)?;
     let declared = declarations_to_findings(&declarations);
     if findings == declared {
@@ -763,5 +777,19 @@ async fn named() {}
         let clean = guarded_findings(&[file("doc.md", "d")], &[file("doc.md", "e")]).unwrap();
         assert!(clean.is_empty());
         assert!(stage_input_contract("pinned", &clean).is_none());
+    }
+
+    #[test]
+    fn inherited_untouched_declarations_from_prior_merge_do_not_fail_clean_candidate() {
+        let prior = file(
+            DECLARATIONS_PATH,
+            "base = \"prior-commit-sha\"\ndeclarations = []\n",
+        );
+        let base = [
+            prior.clone(),
+            file("products/v4/a.ts", "export const a = 1;"),
+        ];
+        let result = tree(vec![prior, file("products/v4/a.ts", "export const a = 2;")]);
+        assert!(evaluate("new-base-sha", &base, &result).is_ok());
     }
 }

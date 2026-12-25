@@ -1474,7 +1474,7 @@ fn execute(
         serde_json::json!({"status": "skipped", "reason": "prior verify planes did not pass"});
 
     if !stage.is_probabilistic() {
-        let commands: Vec<adapters::BarCommand> = if stage == ExecStage::Test {
+        let raw_commands: Vec<adapters::BarCommand> = if stage == ExecStage::Test {
             prepared
                 .test_commands
                 .clone()
@@ -1492,6 +1492,22 @@ fn execute(
                 })
                 .collect()
         };
+        let touched_for_scope: Vec<String> = gitops::export_diff(&workspace, &request.pinned_base)
+            .map(|bytes| {
+                verify_guards::parse_unified_diff(&String::from_utf8_lossy(&bytes))
+                    .into_iter()
+                    .flat_map(|file| file.touched)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let commands = verify_guards::scope_commands_to_touched_products(
+            raw_commands,
+            |entry| &entry.command.cwd,
+            |entry| entry.clause.is_some(),
+            &touched_for_scope,
+        );
+        let executed_verify_commands: Vec<adapters::TestCommand> =
+            commands.iter().map(|entry| entry.command.clone()).collect();
         // MAMBO-V2-03: a clause on any entry means a clause on EVERY
         // entry (the parser enforces all-or-none) — the list is a v2 QA
         // bar: every clause executes with its bounded retries, no
@@ -1572,8 +1588,15 @@ fn execute(
             // green is honest). They run before quiescence because the
             // inventory listings execute in the live sandbox.
             if stage == ExecStage::Verify && all_passed {
-                (guard_findings, inventory_runs) =
-                    run_verify_guards(request, prepared, deps, &workspace, &container, deadline)?;
+                (guard_findings, inventory_runs) = run_verify_guards(
+                    request,
+                    prepared,
+                    deps,
+                    &workspace,
+                    &container,
+                    &executed_verify_commands,
+                    deadline,
+                )?;
                 // MAMBO-3-51: the mutation plane runs last, only once the
                 // MAMBO-3-49 commands and MAMBO-3-50 guards all passed.
                 if guard_findings.is_empty() {
@@ -2400,6 +2423,7 @@ fn run_verify_guards(
     deps: &mut ExecutionDeps<'_>,
     workspace: &Path,
     container: &str,
+    executed_verify_commands: &[adapters::TestCommand],
     deadline: Instant,
 ) -> Result<(Vec<verify_guards::GuardFinding>, Vec<CommandRun>), ExecutionFailure> {
     let tooling = |detail: String| ExecutionFailure::new(FailureTaxonomy::Tooling, detail);
@@ -2581,7 +2605,7 @@ fn run_verify_guards(
     // sandbox. Base enumeration happens on a detached checkout of the
     // pinned base; the candidate checkout is restored before returning.
     let mut inventory_runs: Vec<CommandRun> = Vec::new();
-    if let Some(plan) = verify_guards::listing_plan(&verify.profile, &verify.commands) {
+    if let Some(plan) = verify_guards::listing_plan(&verify.profile, executed_verify_commands) {
         let candidate_head = gitops::rev_parse_head(workspace)
             .map_err(|error| tooling(format!("cannot resolve the candidate head: {error}")))?;
         let candidate_all = run_guard_command(deps, container, &plan.all, deadline)?;

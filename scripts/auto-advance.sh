@@ -76,7 +76,8 @@ unmerged_accepted() {
     SELECT c.request_id FROM chains c
     JOIN run_state r ON r.run_key = c.request_id::text
     WHERE r.status = 'terminal' AND r.step = 'execution-converged'
-      AND c.accepted AND NOT c.merged AND NOT c.held;"
+      AND c.accepted AND NOT c.merged AND NOT c.held
+      AND EXISTS (SELECT 1 FROM publication_records p WHERE p.request_id = c.request_id);"
 }
 
 # The publication push lands in this checkout (receive.denyCurrentBranch=
