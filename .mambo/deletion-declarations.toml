@@ -1,15 +1,15 @@
-# Publication declarations for MAMBO-4752-06-RECOVERY (recovery authority and
-# read-only head recovery, continuing the C5 capability chain work).
+# Publication declarations for MAMBO-4752-07-01 (deterministic C6 spend and
+# time authority module, continuing the C5 capability chain work).
 #
 # The pinned base is the merge publication of request
-# 4aa0599d-5d3d-74bb-a019-b6b237c7dc6b
-# (c84ba017a1a78719c264c135b2ce190d7f03a1c1). This ticket's candidate adds
+# 17810adb-1782-7c3d-873e-3808093811a5
+# (fac233a4e166626e14cc651827bb1f35c4124a83). This ticket's candidate adds
 # only new, non-policed paths under products/video-call-evaluation-v4/
-# (lib/capability/recovery.ts and lib/capability/chain.test.ts). No path is
+# (lib/spend/authority.ts and lib/spend/authority.test.ts). No path is
 # deleted and no guard-policed test path (contracts/tests/**,
 # crates/**/tests / crates/**/tests/**, or a Rust source with a removed test
 # function) is modified, so the guard-policed findings set for this
 # publication is empty and the declarations array is empty.
-base = "c84ba017a1a78719c264c135b2ce190d7f03a1c1"
+base = "fac233a4e166626e14cc651827bb1f35c4124a83"
 
 declarations = []
