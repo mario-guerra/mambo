@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { Phase } from "../contracts";
+import type { Phase, SettlementState } from "../contracts";
 import {
   applyTransition,
   canRetryEvaluation,
@@ -10,8 +10,11 @@ import {
 import type {
   LifecycleAction,
   SessionRecord,
+  SessionResult,
+  StopReason,
   TransitionOutcome,
 } from "./lifecycle";
+import { SessionRepository } from "./repository";
 
 const CREATED_AT = "2026-12-25T00:00:00.000Z";
 const EXPIRES_AT = "2026-12-26T00:00:00.000Z";
@@ -78,6 +81,196 @@ const NON_TERMINAL_PHASES: readonly Phase[] = [
   "evaluation_failed",
   "report_ready",
 ];
+
+const ALL_PHASES: readonly Phase[] = [...NON_TERMINAL_PHASES, "expired", "lost"];
+
+const HARNESS_SESSION_BOUNDS = {
+  durationMinutes: 10,
+  spendCapDollars: 3,
+} as const;
+
+function requireSession(result: SessionResult): SessionRecord {
+  if (!result.ok) throw new Error(`expected session, got ${result.error}`);
+  return result.session;
+}
+
+function createLifecycleHarness(initialNow: string = CREATED_AT) {
+  let currentNow = initialNow;
+  let nextSessionNumber = 0;
+  const repository = new SessionRepository({
+    now: () => currentNow,
+    generateSessionId: () => `harness-session-${++nextSessionNumber}`,
+  });
+  return {
+    repository,
+    setNow: (next: string) => {
+      currentNow = next;
+    },
+    processLoss: () => repository.simulateProcessLoss(),
+    currentProcessEpoch: () => repository.currentProcessEpoch(),
+  };
+}
+
+const ALLOWED_SESSION_RECORD_KEYS = [
+  "authorizationGeneration",
+  "bounds",
+  "captureStopped",
+  "createdAt",
+  "expiresAt",
+  "phase",
+  "processEpoch",
+  "relayAuthorized",
+  "relayStopped",
+  "reservationCents",
+  "retryCount",
+  "sessionId",
+  "settlementState",
+  "stopReason",
+  "stoppedAt",
+].sort();
+
+const RAW_MEDIA_KEY_PATTERN =
+  /raw|media|transcript|frame|payload|audio|video|blob|bytes|url/i;
+
+function expectNoRawMediaKeys(session: SessionRecord): void {
+  const keys = Object.keys(session);
+  expect([...keys].sort()).toEqual(ALLOWED_SESSION_RECORD_KEYS);
+  for (const key of keys) {
+    expect(RAW_MEDIA_KEY_PATTERN.test(key), `forbidden key: ${key}`).toBe(false);
+  }
+}
+
+const PHASE_BASELINE_SETTLEMENT: Record<Phase, SettlementState> = {
+  admitted: "none",
+  active: "none",
+  ending: "none",
+  settling: "pending",
+  settled: "settled",
+  released: "released",
+  unsettled: "blocked_unsettled",
+  evaluating: "settled",
+  evaluation_failed: "settled",
+  report_ready: "settled",
+  expired: "settled",
+  lost: "settled",
+};
+
+const BASELINE_GENERATION = 5;
+
+type ExpectedEdge = {
+  readonly from: Phase;
+  readonly action: LifecycleAction;
+  readonly to: Phase;
+  readonly revokesAuthority: boolean;
+  readonly generationDelta: 0 | 1;
+  readonly retryDelta: 0 | 1;
+  readonly settlementState: SettlementState | null;
+  readonly stopReason: StopReason | null;
+};
+
+function legalEdge(
+  from: Phase,
+  action: LifecycleAction,
+  to: Phase,
+  effects: {
+    readonly revokesAuthority?: boolean;
+    readonly generationDelta?: 0 | 1;
+    readonly retryDelta?: 0 | 1;
+    readonly settlementState?: SettlementState;
+    readonly stopReason?: StopReason;
+  } = {},
+): ExpectedEdge {
+  return {
+    from,
+    action,
+    to,
+    revokesAuthority: effects.revokesAuthority ?? false,
+    generationDelta: effects.generationDelta ?? 0,
+    retryDelta: effects.retryDelta ?? 0,
+    settlementState: effects.settlementState ?? null,
+    stopReason: effects.stopReason ?? null,
+  };
+}
+
+const EXPLICIT_LEGAL_EDGES: readonly ExpectedEdge[] = [
+  legalEdge("admitted", "start", "active", { generationDelta: 1 }),
+  legalEdge("admitted", "end", "ending", {
+    revokesAuthority: true,
+    stopReason: "end",
+  }),
+  legalEdge("active", "end", "ending", {
+    revokesAuthority: true,
+    stopReason: "end",
+  }),
+  legalEdge("active", "cutoff", "ending", {
+    revokesAuthority: true,
+    stopReason: "cutoff",
+  }),
+  legalEdge("active", "readiness_invalidated", "ending", {
+    revokesAuthority: true,
+    stopReason: "readiness_invalidated",
+  }),
+  legalEdge("active", "session_authority_loss", "ending", {
+    revokesAuthority: true,
+    stopReason: "session_authority_loss",
+  }),
+  legalEdge("active", "terminal_relay_failure", "ending", {
+    revokesAuthority: true,
+    stopReason: "terminal_relay_failure",
+  }),
+  legalEdge("ending", "provider_stop_confirmed", "settling", {
+    settlementState: "pending",
+  }),
+  legalEdge("settling", "settle", "settled", {
+    settlementState: "settled",
+  }),
+  legalEdge("settling", "release", "released", {
+    settlementState: "released",
+  }),
+  legalEdge("settling", "unsettle", "unsettled", {
+    revokesAuthority: true,
+    stopReason: "unsettle",
+    settlementState: "blocked_unsettled",
+  }),
+  legalEdge("settled", "request_evaluation", "evaluating"),
+  legalEdge("released", "request_evaluation", "evaluating"),
+  legalEdge("evaluating", "evaluation_succeeded", "report_ready"),
+  legalEdge("evaluating", "evaluation_failed", "evaluation_failed", {
+    retryDelta: 1,
+  }),
+  legalEdge("evaluation_failed", "retry_evaluation", "evaluating"),
+];
+
+const TERMINAL_SWEEP_EDGES: readonly ExpectedEdge[] =
+  NON_TERMINAL_PHASES.flatMap((phase): ExpectedEdge[] => [
+    legalEdge(phase, "expire", "expired", {
+      revokesAuthority: true,
+      stopReason: "expire",
+    }),
+    legalEdge(phase, "process_loss", "lost", {
+      revokesAuthority: true,
+      stopReason: "process_loss",
+    }),
+  ]);
+
+const EXPECTED_LEGAL_EDGES: readonly ExpectedEdge[] = [
+  ...EXPLICIT_LEGAL_EDGES,
+  ...TERMINAL_SWEEP_EDGES,
+];
+
+function baselineRecord(phase: Phase): SessionRecord {
+  return sessionRecord({
+    phase,
+    authorizationGeneration: BASELINE_GENERATION,
+    relayAuthorized: true,
+    captureStopped: false,
+    relayStopped: false,
+    settlementState: PHASE_BASELINE_SETTLEMENT[phase],
+    retryCount: 0,
+    stopReason: null,
+    stoppedAt: null,
+  });
+}
 
 describe("lifecycle transition table", () => {
   it("publishes a frozen authoritative table with one row per legal edge", () => {
@@ -598,5 +791,645 @@ describe("lifecycle transition table", () => {
       expect(badMax.error).toBe("MALFORMED_INPUT");
       expect(badMax.session).toBe(session);
     }
+  });
+});
+
+describe("deterministic lifecycle verification suite", () => {
+  const REPOSITORY_PATH_TO_PHASE: Partial<
+    Record<Phase, readonly LifecycleAction[]>
+  > = {
+    admitted: [],
+    active: ["start"],
+    ending: ["start", "end"],
+    settling: ["start", "end", "provider_stop_confirmed"],
+    settled: ["start", "end", "provider_stop_confirmed", "settle"],
+    released: ["start", "end", "provider_stop_confirmed", "release"],
+    unsettled: [
+      "start",
+      "end",
+      "provider_stop_confirmed",
+      "unsettle",
+    ],
+    evaluating: [
+      "start",
+      "end",
+      "provider_stop_confirmed",
+      "settle",
+      "request_evaluation",
+    ],
+    evaluation_failed: [
+      "start",
+      "end",
+      "provider_stop_confirmed",
+      "settle",
+      "request_evaluation",
+      "evaluation_failed",
+    ],
+    report_ready: [
+      "start",
+      "end",
+      "provider_stop_confirmed",
+      "settle",
+      "request_evaluation",
+      "evaluation_succeeded",
+    ],
+  };
+
+  it("declares exactly the expected legal transition edge set", () => {
+    const actual = LIFECYCLE_TRANSITION_TABLE.map(
+      (entry) => `${entry.from}:${entry.action}->${entry.to}`,
+    ).sort();
+    const expected = EXPECTED_LEGAL_EDGES.map(
+      (edge) => `${edge.from}:${edge.action}->${edge.to}`,
+    ).sort();
+    expect(actual).toEqual(expected);
+  });
+
+  for (const edge of EXPECTED_LEGAL_EDGES) {
+    it(`accepts ${edge.from} + ${edge.action} -> ${edge.to} with deterministic effects`, () => {
+      const before = baselineRecord(edge.from);
+      const outcome = accepted(
+        applyTransition(before, edge.action, { now: NOW }),
+      );
+      const expectedSettlement =
+        edge.settlementState ?? PHASE_BASELINE_SETTLEMENT[edge.from];
+
+      expect(outcome.action).toBe(edge.action);
+      expect(outcome.fromPhase).toBe(edge.from);
+      expect(outcome.toPhase).toBe(edge.to);
+      expect(outcome.authorityRevoked).toBe(edge.revokesAuthority);
+      expect(outcome.generationIncremented).toBe(edge.generationDelta === 1);
+      expect(outcome.session).not.toBe(before);
+      expect(Object.isFrozen(outcome.session)).toBe(true);
+      expect(outcome.session.phase).toBe(edge.to);
+      expect(outcome.session.authorizationGeneration).toBe(
+        BASELINE_GENERATION + edge.generationDelta,
+      );
+      expect(outcome.session.relayAuthorized).toBe(!edge.revokesAuthority);
+      expect(outcome.session.captureStopped).toBe(edge.revokesAuthority);
+      expect(outcome.session.relayStopped).toBe(edge.revokesAuthority);
+      expect(outcome.session.settlementState).toBe(expectedSettlement);
+      expect(outcome.session.retryCount).toBe(edge.retryDelta);
+      expect(outcome.session.stopReason).toBe(edge.stopReason);
+      expect(outcome.session.stoppedAt).toBe(
+        edge.revokesAuthority ? NOW : null,
+      );
+      expect(outcome.session.processEpoch).toBe(before.processEpoch);
+      expect(outcome.session.expiresAt).toBe(before.expiresAt);
+      expect(outcome.session.createdAt).toBe(before.createdAt);
+      expect(before).toEqual(baselineRecord(edge.from));
+    });
+  }
+
+  it("increments authorization generation only on start across every legal edge", () => {
+    for (const edge of EXPECTED_LEGAL_EDGES) {
+      const before = baselineRecord(edge.from);
+      const outcome = accepted(
+        applyTransition(before, edge.action, { now: NOW }),
+      );
+      expect(
+        outcome.session.authorizationGeneration -
+          before.authorizationGeneration,
+        `${edge.from} + ${edge.action}`,
+      ).toBe(edge.action === "start" ? 1 : 0);
+    }
+  });
+
+  it("rejects every non-legal phase/action pair with ILLEGAL_TRANSITION and leaves the record unchanged", () => {
+    const legalKeys = new Set(
+      EXPECTED_LEGAL_EDGES.map((edge) => `${edge.from}:${edge.action}`),
+    );
+    let rejectedPairs = 0;
+    for (const phase of ALL_PHASES) {
+      const before = baselineRecord(phase);
+      for (const action of ALL_ACTIONS) {
+        if (legalKeys.has(`${phase}:${action}`)) continue;
+        rejectedPairs += 1;
+        const outcome = applyTransition(before, action, { now: NOW });
+        expect(outcome.ok, `${phase} + ${action}`).toBe(false);
+        if (!outcome.ok) {
+          expect(outcome.error, `${phase} + ${action}`).toBe(
+            "ILLEGAL_TRANSITION",
+          );
+          expect(outcome.session).toBe(before);
+        }
+      }
+    }
+    expect(rejectedPairs).toBe(
+      ALL_PHASES.length * ALL_ACTIONS.length -
+        EXPECTED_LEGAL_EDGES.length,
+    );
+  });
+
+  it("allows release only from settling", () => {
+    for (const phase of ALL_PHASES) {
+      const before = baselineRecord(phase);
+      const outcome = applyTransition(before, "release", { now: NOW });
+      if (phase === "settling") {
+        const acceptedOutcome = accepted(outcome);
+        expect(acceptedOutcome.session.phase).toBe("released");
+        expect(acceptedOutcome.session.settlementState).toBe("released");
+      } else {
+        expect(outcome.ok, `release from ${phase}`).toBe(false);
+        if (!outcome.ok) {
+          expect(outcome.error).toBe("ILLEGAL_TRANSITION");
+          expect(outcome.session).toBe(before);
+        }
+      }
+    }
+  });
+
+  it("rejects retry_evaluation with ILLEGAL_TRANSITION from every phase other than evaluation_failed", () => {
+    for (const phase of ALL_PHASES) {
+      if (phase === "evaluation_failed") continue;
+      const before = baselineRecord(phase);
+      const outcome = applyTransition(before, "retry_evaluation", {
+        now: NOW,
+      });
+      expect(outcome.ok, `retry_evaluation from ${phase}`).toBe(false);
+      if (!outcome.ok) {
+        expect(outcome.error).toBe("ILLEGAL_TRANSITION");
+        expect(outcome.session).toBe(before);
+      }
+    }
+  });
+
+  it("returns EVALUATION_RETRY_EXHAUSTED without a phase change when retries are exhausted", () => {
+    for (const retryCount of [2, 3]) {
+      const before = sessionRecord({
+        phase: "evaluation_failed",
+        settlementState: "settled",
+        retryCount,
+      });
+      const outcome = applyTransition(before, "retry_evaluation", {
+        now: NOW,
+      });
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) {
+        expect(outcome.error).toBe("EVALUATION_RETRY_EXHAUSTED");
+        expect(outcome.session).toBe(before);
+        expect(outcome.session?.phase).toBe("evaluation_failed");
+        expect(outcome.session?.retryCount).toBe(retryCount);
+      }
+    }
+  });
+
+  it("initializes admission defaults and exact cent reservation for every supported bounds combination", () => {
+    for (const durationMinutes of [5, 10, 15] as const) {
+      for (const spendCapDollars of [1, 2, 3, 4, 5] as const) {
+        const harness = createLifecycleHarness(CREATED_AT);
+        const session = requireSession(
+          harness.repository.createSession({
+            bounds: { durationMinutes, spendCapDollars },
+          }),
+        );
+
+        expect(session.sessionId).toBe("harness-session-1");
+        expect(session.phase).toBe("admitted");
+        expect(session.bounds).toEqual({ durationMinutes, spendCapDollars });
+        expect(session.reservationCents).toBe(spendCapDollars * 100);
+        expect(session.authorizationGeneration).toBe(1);
+        expect(session.relayAuthorized).toBe(false);
+        expect(session.captureStopped).toBe(false);
+        expect(session.relayStopped).toBe(false);
+        expect(session.settlementState).toBe("none");
+        expect(session.retryCount).toBe(0);
+        expect(session.stopReason).toBeNull();
+        expect(session.stoppedAt).toBeNull();
+        expect(session.processEpoch).toBe(harness.currentProcessEpoch());
+        expect(session.processEpoch).toBe(0);
+        expect(session.createdAt).toBe(CREATED_AT);
+        expect(session.expiresAt).toBe(EXPIRES_AT);
+        expectNoRawMediaKeys(session);
+      }
+    }
+  });
+
+  for (const edge of EXPECTED_LEGAL_EDGES) {
+    const path = REPOSITORY_PATH_TO_PHASE[edge.from];
+    if (path === undefined) continue;
+    it(`repository accepts ${edge.from} + ${edge.action} -> ${edge.to} and stores the transitioned record`, () => {
+      const harness = createLifecycleHarness(CREATED_AT);
+      const sessionId = "edge-session";
+      requireSession(
+        harness.repository.createSession({
+          sessionId,
+          bounds: HARNESS_SESSION_BOUNDS,
+        }),
+      );
+      for (const action of path) {
+        accepted(harness.repository.transition(sessionId, action));
+      }
+      const before = requireSession(harness.repository.getSession(sessionId));
+      expect(before.phase).toBe(edge.from);
+
+      const outcome = accepted(
+        harness.repository.transition(sessionId, edge.action),
+      );
+      const stored = requireSession(harness.repository.getSession(sessionId));
+      const expectedSettlement =
+        edge.settlementState ?? before.settlementState;
+      const expectedStopReason = edge.revokesAuthority
+        ? (before.stopReason ?? edge.stopReason)
+        : before.stopReason;
+      const expectedStoppedAt = edge.revokesAuthority
+        ? (before.stoppedAt ?? CREATED_AT)
+        : before.stoppedAt;
+      const expectedRelayAuthorized = edge.revokesAuthority
+        ? false
+        : edge.action === "start"
+          ? true
+          : before.relayAuthorized;
+
+      expect(outcome.fromPhase).toBe(edge.from);
+      expect(outcome.toPhase).toBe(edge.to);
+      expect(outcome.authorityRevoked).toBe(edge.revokesAuthority);
+      expect(outcome.generationIncremented).toBe(edge.generationDelta === 1);
+      expect(stored).toBe(outcome.session);
+      expect(stored.phase).toBe(edge.to);
+      expect(stored.settlementState).toBe(expectedSettlement);
+      expect(stored.relayAuthorized).toBe(expectedRelayAuthorized);
+      expect(stored.captureStopped).toBe(
+        edge.revokesAuthority ? true : before.captureStopped,
+      );
+      expect(stored.relayStopped).toBe(
+        edge.revokesAuthority ? true : before.relayStopped,
+      );
+      expect(stored.authorizationGeneration).toBe(
+        before.authorizationGeneration + edge.generationDelta,
+      );
+      expect(stored.retryCount).toBe(before.retryCount + edge.retryDelta);
+      expect(stored.stopReason).toBe(expectedStopReason);
+      expect(stored.stoppedAt).toBe(expectedStoppedAt);
+      expect(stored.processEpoch).toBe(before.processEpoch);
+      expect(stored.expiresAt).toBe(before.expiresAt);
+      expectNoRawMediaKeys(stored);
+    });
+  }
+
+  it("rejects every non-legal phase/action pair through the repository and leaves stored records unchanged", () => {
+    const legalKeys = new Set(
+      EXPECTED_LEGAL_EDGES.map((edge) => `${edge.from}:${edge.action}`),
+    );
+    let rejectedPairs = 0;
+    for (const phase of ALL_PHASES) {
+      const path: readonly LifecycleAction[] | undefined =
+        phase === "expired"
+          ? ["expire"]
+          : phase === "lost"
+            ? ["process_loss"]
+            : REPOSITORY_PATH_TO_PHASE[phase];
+      if (path === undefined) {
+        throw new Error(`no repository path to phase ${phase}`);
+      }
+      for (const action of ALL_ACTIONS) {
+        if (legalKeys.has(`${phase}:${action}`)) continue;
+        rejectedPairs += 1;
+        const harness = createLifecycleHarness(CREATED_AT);
+        const sessionId = "illegal-edge-session";
+        requireSession(
+          harness.repository.createSession({
+            sessionId,
+            bounds: HARNESS_SESSION_BOUNDS,
+          }),
+        );
+        for (const pathAction of path) {
+          accepted(harness.repository.transition(sessionId, pathAction));
+        }
+        const before = requireSession(
+          harness.repository.getSession(sessionId),
+        );
+        expect(before.phase).toBe(phase);
+
+        const outcome = harness.repository.transition(sessionId, action);
+        expect(outcome.ok, `${phase} + ${action}`).toBe(false);
+        if (!outcome.ok) {
+          expect(outcome.error).toBe("ILLEGAL_TRANSITION");
+          expect(outcome.session).toBe(before);
+        }
+        expect(
+          requireSession(harness.repository.getSession(sessionId)),
+        ).toBe(before);
+      }
+    }
+    expect(rejectedPairs).toBe(
+      ALL_PHASES.length * ALL_ACTIONS.length -
+        EXPECTED_LEGAL_EDGES.length,
+    );
+  });
+
+  it("returns SESSION_NOT_FOUND for unknown ids and SESSION_EXPIRED past expiresAt", () => {
+    const harness = createLifecycleHarness(CREATED_AT);
+    for (const unknownId of ["missing-1", "missing-2"]) {
+      const lookup = harness.repository.getSession(unknownId);
+      expect(lookup.ok).toBe(false);
+      if (!lookup.ok) expect(lookup.error).toBe("SESSION_NOT_FOUND");
+
+      const transition = harness.repository.transition(unknownId, "start");
+      expect(transition.ok).toBe(false);
+      if (!transition.ok) {
+        expect(transition.error).toBe("SESSION_NOT_FOUND");
+        expect(transition.session).toBeNull();
+      }
+    }
+
+    const sessionId = "expiry-session";
+    requireSession(
+      harness.repository.createSession({
+        sessionId,
+        bounds: HARNESS_SESSION_BOUNDS,
+      }),
+    );
+    const started = accepted(
+      harness.repository.transition(sessionId, "start"),
+    ).session;
+
+    harness.setNow("2026-12-25T23:59:59.999Z");
+    expect(requireSession(harness.repository.getSession(sessionId))).toBe(
+      started,
+    );
+
+    harness.setNow(EXPIRES_AT);
+    const expiredLookup = harness.repository.getSession(sessionId);
+    expect(expiredLookup.ok).toBe(false);
+    if (!expiredLookup.ok) expect(expiredLookup.error).toBe("SESSION_EXPIRED");
+
+    const expiredTransition = harness.repository.transition(sessionId, "end");
+    expect(expiredTransition.ok).toBe(false);
+    if (!expiredTransition.ok) {
+      expect(expiredTransition.error).toBe("SESSION_EXPIRED");
+      expect(expiredTransition.session).toBe(started);
+    }
+
+    harness.setNow("2026-12-25T23:59:59.999Z");
+    expect(requireSession(harness.repository.getSession(sessionId))).toBe(
+      started,
+    );
+
+    harness.setNow(EXPIRES_AT);
+    const explicitExpire = accepted(
+      harness.repository.transition(sessionId, "expire"),
+    );
+    expect(explicitExpire.session.phase).toBe("expired");
+    expect(explicitExpire.session.stopReason).toBe("expire");
+    expect(
+      requireSession(harness.repository.getSession(sessionId)),
+    ).toBe(explicitExpire.session);
+  });
+
+  it("simulates process loss through a new epoch and returns SESSION_LOST for stale records", () => {
+    const harness = createLifecycleHarness(CREATED_AT);
+    const sessionId = "process-loss-session";
+    const created = requireSession(
+      harness.repository.createSession({
+        sessionId,
+        bounds: HARNESS_SESSION_BOUNDS,
+      }),
+    );
+    accepted(harness.repository.transition(sessionId, "start"));
+    const beforeLoss = requireSession(
+      harness.repository.getSession(sessionId),
+    );
+    expect(created.processEpoch).toBe(0);
+    expect(beforeLoss.processEpoch).toBe(0);
+    expect(harness.currentProcessEpoch()).toBe(0);
+
+    expect(harness.processLoss()).toBe(1);
+    expect(harness.currentProcessEpoch()).toBe(1);
+
+    const staleLookup = harness.repository.getSession(sessionId);
+    expect(staleLookup.ok).toBe(false);
+    if (!staleLookup.ok) expect(staleLookup.error).toBe("SESSION_LOST");
+
+    const staleTransition = harness.repository.transition(sessionId, "end");
+    expect(staleTransition.ok).toBe(false);
+    if (!staleTransition.ok) {
+      expect(staleTransition.error).toBe("SESSION_LOST");
+      expect(staleTransition.session).toBe(beforeLoss);
+      expect(staleTransition.session?.phase).toBe("active");
+      expect(staleTransition.session?.processEpoch).toBe(0);
+    }
+
+    const fresh = requireSession(
+      harness.repository.createSession({
+        bounds: HARNESS_SESSION_BOUNDS,
+      }),
+    );
+    expect(fresh.processEpoch).toBe(1);
+    expect(
+      requireSession(harness.repository.getSession(fresh.sessionId)).phase,
+    ).toBe("admitted");
+
+    expect(harness.processLoss()).toBe(2);
+    for (const staleId of [sessionId, fresh.sessionId]) {
+      const lookup = harness.repository.getSession(staleId);
+      expect(lookup.ok).toBe(false);
+      if (!lookup.ok) expect(lookup.error).toBe("SESSION_LOST");
+    }
+  });
+
+  it("rejects every action from repository terminal phases expired and lost with ILLEGAL_TRANSITION", () => {
+    for (const [terminalAction, terminalPhase] of [
+      ["expire", "expired"],
+      ["process_loss", "lost"],
+    ] as const) {
+      for (const action of ALL_ACTIONS) {
+        const harness = createLifecycleHarness(CREATED_AT);
+        const sessionId = "terminal-session";
+        requireSession(
+          harness.repository.createSession({
+            sessionId,
+            bounds: HARNESS_SESSION_BOUNDS,
+          }),
+        );
+        accepted(harness.repository.transition(sessionId, terminalAction));
+        const before = requireSession(
+          harness.repository.getSession(sessionId),
+        );
+        expect(before.phase).toBe(terminalPhase);
+
+        const outcome = harness.repository.transition(sessionId, action);
+        expect(outcome.ok, `${terminalPhase} + ${action}`).toBe(false);
+        if (!outcome.ok) {
+          expect(outcome.error).toBe("ILLEGAL_TRANSITION");
+          expect(outcome.session).toBe(before);
+        }
+        expect(
+          requireSession(harness.repository.getSession(sessionId)),
+        ).toBe(before);
+      }
+    }
+  });
+
+  it("rejects every action from unsettled except expire and process_loss", () => {
+    const setupUnsettled = () => {
+      const harness = createLifecycleHarness(CREATED_AT);
+      const sessionId = "unsettled-session";
+      requireSession(
+        harness.repository.createSession({
+          sessionId,
+          bounds: HARNESS_SESSION_BOUNDS,
+        }),
+      );
+      for (const action of [
+        "start",
+        "end",
+        "provider_stop_confirmed",
+        "unsettle",
+      ] as const) {
+        accepted(harness.repository.transition(sessionId, action));
+      }
+      return {
+        harness,
+        sessionId,
+        before: requireSession(harness.repository.getSession(sessionId)),
+      };
+    };
+
+    for (const action of ALL_ACTIONS) {
+      if (action === "expire" || action === "process_loss") continue;
+      const { harness, sessionId, before } = setupUnsettled();
+      expect(before.phase).toBe("unsettled");
+      expect(before.settlementState).toBe("blocked_unsettled");
+
+      const outcome = harness.repository.transition(sessionId, action);
+      expect(outcome.ok, `unsettled + ${action}`).toBe(false);
+      if (!outcome.ok) {
+        expect(outcome.error).toBe("ILLEGAL_TRANSITION");
+        expect(outcome.session).toBe(before);
+      }
+      expect(
+        requireSession(harness.repository.getSession(sessionId)),
+      ).toBe(before);
+    }
+
+    for (const [action, target] of [
+      ["expire", "expired"],
+      ["process_loss", "lost"],
+    ] as const) {
+      const { harness, sessionId } = setupUnsettled();
+      const outcome = accepted(
+        harness.repository.transition(sessionId, action),
+      );
+      expect(outcome.session.phase).toBe(target);
+      expect(outcome.session.stopReason).toBe("end");
+      expect(outcome.session.settlementState).toBe("blocked_unsettled");
+    }
+  });
+
+  it("preserves the first stop reason and timestamp across later revoking transitions", () => {
+    const firstStops = [
+      ["end", ["start", "end"]],
+      ["cutoff", ["start", "cutoff"]],
+      ["readiness_invalidated", ["start", "readiness_invalidated"]],
+      ["session_authority_loss", ["start", "session_authority_loss"]],
+      ["terminal_relay_failure", ["start", "terminal_relay_failure"]],
+    ] as const;
+
+    for (const [reason, path] of firstStops) {
+      const harness = createLifecycleHarness(CREATED_AT);
+      const sessionId = "stop-reason-session";
+      requireSession(
+        harness.repository.createSession({
+          sessionId,
+          bounds: HARNESS_SESSION_BOUNDS,
+        }),
+      );
+      for (const action of path) {
+        accepted(harness.repository.transition(sessionId, action));
+      }
+      const stopped = requireSession(
+        harness.repository.getSession(sessionId),
+      );
+      expect(stopped.stopReason).toBe(reason);
+      expect(stopped.stoppedAt).toBe(CREATED_AT);
+
+      harness.setNow(NOW);
+      for (const action of [
+        "provider_stop_confirmed",
+        "settle",
+        "expire",
+      ] as const) {
+        accepted(harness.repository.transition(sessionId, action));
+      }
+      const expired = requireSession(
+        harness.repository.getSession(sessionId),
+      );
+      expect(expired.phase).toBe("expired");
+      expect(expired.stopReason).toBe(reason);
+      expect(expired.stoppedAt).toBe(CREATED_AT);
+    }
+  });
+
+  it("enforces retry exhaustion without storing a phase change", () => {
+    const harness = createLifecycleHarness(CREATED_AT);
+    const sessionId = "retry-exhaustion";
+    requireSession(
+      harness.repository.createSession({
+        sessionId,
+        bounds: HARNESS_SESSION_BOUNDS,
+      }),
+    );
+    for (const action of [
+      "start",
+      "end",
+      "provider_stop_confirmed",
+      "settle",
+      "request_evaluation",
+      "evaluation_failed",
+      "retry_evaluation",
+      "evaluation_failed",
+    ] as const) {
+      accepted(harness.repository.transition(sessionId, action));
+    }
+    const before = requireSession(harness.repository.getSession(sessionId));
+    expect(before.phase).toBe("evaluation_failed");
+    expect(before.retryCount).toBe(2);
+
+    const outcome = harness.repository.transition(
+      sessionId,
+      "retry_evaluation",
+    );
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.error).toBe("EVALUATION_RETRY_EXHAUSTED");
+      expect(outcome.session).toBe(before);
+      expect(outcome.session?.phase).toBe("evaluation_failed");
+      expect(outcome.session?.retryCount).toBe(2);
+    }
+    const stored = requireSession(harness.repository.getSession(sessionId));
+    expect(stored).toBe(before);
+    expect(stored.phase).toBe("evaluation_failed");
+    expect(stored.retryCount).toBe(2);
+  });
+
+  it("stores no raw media, transcript, frame, media-URL, or persistence keys on SessionRecord", () => {
+    const harness = createLifecycleHarness(CREATED_AT);
+    const sessionId = "raw-media-exclusion";
+    const created = requireSession(
+      harness.repository.createSession({
+        sessionId,
+        bounds: HARNESS_SESSION_BOUNDS,
+      }),
+    );
+    expectNoRawMediaKeys(created);
+
+    for (const action of [
+      "start",
+      "end",
+      "provider_stop_confirmed",
+      "settle",
+      "request_evaluation",
+      "evaluation_succeeded",
+    ] as const) {
+      const outcome = accepted(
+        harness.repository.transition(sessionId, action),
+      );
+      expectNoRawMediaKeys(outcome.session);
+    }
+
+    const stored = requireSession(harness.repository.getSession(sessionId));
+    expect(stored.phase).toBe("report_ready");
+    expectNoRawMediaKeys(stored);
   });
 });

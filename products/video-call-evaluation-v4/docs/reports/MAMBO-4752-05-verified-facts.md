@@ -180,3 +180,100 @@ settlement state on the three `settling` outcomes (`:348-350`).
   none of the prohibited media/transcript/frame/media-URL/persistence fields.
 - No HTTP route was introduced; only `lib/session/{lifecycle,repository}.ts`,
   their colocated tests, and this report are new.
+
+## 8. MAMBO-4752-05-02 — Deterministic lifecycle verification suite
+
+Access date: 2026-12-25. Pinned base for this take: `cfa9219`
+(`git rev-parse HEAD`; working tree checked before any edit). Sections 1–7
+above record the earlier MAMBO-4752-05-01 implementation take; this section
+records the verification take against that tree.
+
+### 8.1 Delivered and verified files
+
+- `products/video-call-evaluation-v4/lib/session/lifecycle.test.ts` —
+  extended with the deterministic table-driven `LifecycleTestSuite` (the
+  pre-existing tests are preserved unchanged; new coverage starts at `:797`).
+- `products/video-call-evaluation-v4/lib/session/lifecycle.ts` — audited
+  against every bar intent; no production change was required. The
+  authoritative table (`:275`), `applyTransition` (`:385`), retry predicate
+  (`:367`), and terminal guard (`:224`) already satisfy the suite.
+- `products/video-call-evaluation-v4/lib/session/repository.ts` — audited
+  through the public seam; no production change was required. `createSession`
+  (`:157`), `getSession` (`:237`), `transition` (`:263`),
+  `simulateProcessLoss` (`:146`), and `currentProcessEpoch` (`:137`) already
+  satisfy the suite.
+- `products/video-call-evaluation-v4/docs/reports/MAMBO-4752-05-verified-facts.md`
+  (this report).
+
+### 8.2 Suite traceability (bar intents -> tests)
+
+All new tests live in `lib/session/lifecycle.test.ts` under
+`describe("deterministic lifecycle verification suite")` (`:797`). They use
+only the in-memory `SessionRepository` with an injected mutable clock
+(`createLifecycleHarness`, `:97`) and its process-loss method
+(`simulateProcessLoss`) — no network, credentials, provider transport,
+browser hardware, or external seam is touched.
+
+| Bar intent | Test evidence |
+| --- | --- |
+| Every canonical `Phase` and every legal transition edge | Explicit 36-edge oracle table (`:195-259`) matches `LIFECYCLE_TRANSITION_TABLE` exactly (`:838`); pure effects loop (`:849`); repository loop walks each phase path and applies every legal edge through `transition` (`:1011`). |
+| Admission defaults and exact reservation | `:977` sweeps durations 5/10/15 and caps 1–5: phase `admitted`, generation 1, relay/capture flags false, settlement `none`, retries 0, stop fields null, epoch 0, `expiresAt` +24 h, `reservationCents === spendCapDollars * 100`. |
+| Generation increment only on `start` | Pure legal-edge assertions (`:849`) and dedicated delta check over all 36 edges (`:884`); repository loop checks `authorizationGeneration` delta per edge (`:1011`). |
+| Authority revocation | Every legal edge asserts `authorityRevoked`, `relayAuthorized`, `captureStopped`, and `relayStopped` (`:849`, `:1011`); terminal and unsettled cases also assert revocation. |
+| First-stop-reason preservation | Existing pure test plus table over five first stop reasons (`:1320`) through `provider_stop_confirmed -> settle -> expire`, asserting `stopReason` and `stoppedAt` remain the first values; repository legal loop also preserves pre-existing stop reason (`:1011`). |
+| Settlement-state transitions | Legal-edge loops assert `pending`, `settled`, `released`, `blocked_unsettled`, and preservation for every edge (`:849`, `:1011`). |
+| Retry-count behavior and exhaustion | Legal-edge loops assert only `evaluating -> evaluation_failed` increments `retryCount` (`:849`, `:1011`); exhaustion returns `EVALUATION_RETRY_EXHAUSTED` with unchanged phase at `:957` and `:1364`. |
+| `expired`/`lost` reject all transitions with `ILLEGAL_TRANSITION` | Pure exhaustive matrix (`:898`) and repository-only terminal loop over all 16 actions (`:1231`); existing terminal test retained. |
+| `unsettled` rejects everything except `expire`/`process_loss` | Pure exhaustive matrix (`:898`) and repository loop (`:1264`) applying every action; `expire -> expired` and `process_loss -> lost` remain accepted. |
+| Illegal transitions leave records unchanged; `release` only from `settling` | Pure matrix asserts returned record identity (`:898`); repository matrix asserts typed `ILLEGAL_TRANSITION` and unchanged stored record plus unchanged returned record (`:1070`); `release` sweep over all 12 phases (`:924`). |
+| Process loss / stale epoch -> `SESSION_LOST` | Harness increments epoch 0 -> 1 -> 2, then stale `getSession` and `transition` both return `SESSION_LOST` with the old active record unchanged (`:1180`). |
+| Unknown ids -> `SESSION_NOT_FOUND`; direct expiry -> `SESSION_EXPIRED` | `:1121` checks both methods for unknown ids, then advances the injected clock to `expiresAt` and checks `getSession`/`transition` return `SESSION_EXPIRED` while explicit `expire` remains legal. |
+| `retry_evaluation` outside `evaluation_failed` -> `ILLEGAL_TRANSITION` | Pure sweep over all 12 phases except `evaluation_failed` (`:942`), plus exhaustive repository illegal matrix (`:1070`). |
+| No raw media keys on `SessionRecord` | Exact allowed-key assertion and forbidden-key regex (`raw|media|transcript|frame|payload|audio|video|blob|bytes|url`) at `:977`, every repository legal edge (`:1011`), and the dedicated admission-to-report path (`:1406`). |
+| Registered test command passes | Executed below. |
+
+### 8.3 Executed checks (from `products/video-call-evaluation-v4`)
+
+- `pnpm install --frozen-lockfile --ignore-workspace` — succeeded from the
+  committed lockfile; no dependency added.
+- `pnpm run test` — `Test Files  7 passed (7)`, `Tests  302 passed (302)`.
+  The focused deliverable run `pnpm exec vitest run
+  lib/session/lifecycle.test.ts` reports `Test Files  1 passed (1)`,
+  `Tests  107 passed (107)`.
+- `pnpm run lint` — `eslint . --max-warnings=0 && tsc --noEmit` passed with no
+  warnings or errors.
+- `pnpm run build` — Next.js 16.5.3 production build, TypeScript check, and
+  static generation succeeded.
+
+### 8.4 Scope, dependencies, and locked files
+
+- No new dependency, harness edit, test deletion/rename/skip, or
+  lint-suppression attribute was introduced. Only `lifecycle.test.ts`, this
+  report, and `.mambo/deletion-declarations.toml` changed; `lifecycle.ts` and
+  `repository.ts` were verified unchanged.
+- `.lockedfiles` check: the changed paths
+  (`products/video-call-evaluation-v4/lib/session/lifecycle.test.ts`,
+  `products/video-call-evaluation-v4/docs/reports/MAMBO-4752-05-verified-facts.md`,
+  and `.mambo/deletion-declarations.toml`)
+  match none of the globs at `.lockedfiles:5-18`; no locked file was created,
+  modified, or deleted.
+- Tests are deterministic and offline: every instant is injected through
+  `SessionRepository({ now })`; no ambient clock, network, provider, browser,
+  or live credential is used.
+
+### 8.5 Publication declarations remediation
+
+The publication pre-check refused the candidate because
+`.mambo/deletion-declarations.toml` still carried the predecessor ticket's
+`base` identity (`2e365e8…`) instead of this publication's pinned base
+`cfa92193d1cfc569b649c2bf0bf3b54566355a82`. The file was re-authored for
+`MAMBO-4752-05-02` with `base` set to the pinned base and an empty
+`declarations` array: the diff from the pinned base touches only
+`products/video-call-evaluation-v4/**`, which contains no guard-policed path
+(no deletion, no `contracts/tests/**`, no `crates/**/tests/**`, no Rust test
+function removed), so the guard-policed findings set is empty and an exact
+empty declaration matches it.
+- Re-ran from `products/video-call-evaluation-v4` after the correction:
+  `pnpm run test` — `Test Files  7 passed (7)`, `Tests  302 passed (302)`;
+  `pnpm run lint` — passed; `pnpm run build` — passed.
+
