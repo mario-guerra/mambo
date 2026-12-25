@@ -351,7 +351,18 @@ pub async fn assemble_program_dispatch_facts(
     let mut takes: BTreeMap<Uuid, TakeFacts> = BTreeMap::new();
     for (member_id, attempt, planning_request_id, basis) in narrated {
         let resolution = resolve_member_plan_approval(&authority, &member_id)?;
-        let assessment = assess_member_lineage(pool, planning_request_id, &resolution).await?;
+        let mut assessment = assess_member_lineage(pool, planning_request_id, &resolution).await?;
+        if let Some(disposition) = publish_refusal_disposition(&records, planning_request_id) {
+            assessment.state = MemberLineageState::Escalated {
+                gate: "publish-admission".to_owned(),
+                disposition,
+            };
+            assessment.position = BoardPosition::Escalated {
+                gate: "publish-admission".to_owned(),
+                disposition,
+                resolve_request_id: program_id,
+            };
+        }
         // The board read model (dashboard rethink MVP): the same
         // assessment that derived the lineage state publishes its
         // ClosureDecision-fidelity position, so board and sequencer can
@@ -936,6 +947,66 @@ fn is_abandoned(records: &[EvidenceRecord]) -> bool {
             .as_deref()
             == Some("abandoned")
     })
+}
+
+/// Checks whether the program chain carries a deterministic `publish-refused`
+/// escalation for `planning_request_id`, and returns its disposition state
+/// (unresolved, accepted, or rejected).
+fn publish_refusal_disposition(
+    program_records: &[EvidenceRecord],
+    planning_request_id: Uuid,
+) -> Option<EscalationDisposition> {
+    let prefix = format!(
+        "{}{planning_request_id} ",
+        super::driver::PUBLISH_REFUSED_MEASURE_PREFIX
+    );
+    let mut refused_seq: Option<i64> = None;
+    let mut disposition = EscalationDisposition::Unresolved;
+    for record in program_records {
+        let Ok(probe) = serde_json::from_slice::<TerminalProbe>(&record.envelope) else {
+            continue;
+        };
+        match probe.outcome.status.as_deref() {
+            Some("escalated") => {
+                let measures = serde_json::from_slice::<MeasureProbe>(&record.envelope)
+                    .ok()
+                    .and_then(|m| m.outcome.measures)
+                    .unwrap_or_default();
+                if measures.iter().any(|m| m.starts_with(&prefix)) {
+                    refused_seq = Some(record.seq);
+                    disposition = EscalationDisposition::Unresolved;
+                }
+            }
+            Some("rejected") => {
+                if let Some(target_seq) = refused_seq
+                    && probe
+                        .outcome
+                        .disposition
+                        .as_ref()
+                        .and_then(|d| d.get("resolves_evidence_seq"))
+                        .and_then(serde_json::Value::as_i64)
+                        == Some(target_seq)
+                {
+                    disposition = EscalationDisposition::Rejected;
+                }
+            }
+            Some("accepted") => {
+                if let Some(target_seq) = refused_seq
+                    && probe
+                        .outcome
+                        .disposition
+                        .as_ref()
+                        .and_then(|d| d.get("resolves_evidence_seq"))
+                        .and_then(serde_json::Value::as_i64)
+                        == Some(target_seq)
+                {
+                    disposition = EscalationDisposition::Accepted;
+                }
+            }
+            _ => {}
+        }
+    }
+    refused_seq.map(|_| disposition)
 }
 
 /// The plateau count: trailing consecutive takes of one member — in
@@ -1695,5 +1766,35 @@ mod tests {
         assert!(!is_abandoned(&[]));
         assert!(!is_abandoned(&[record(1, escalated)]));
         assert!(is_abandoned(&[record(1, abandoned)]));
+    }
+
+    #[test]
+    fn publish_refusal_disposition_tracks_unresolved_and_rejected_states() {
+        let plan_id = Uuid::now_v7();
+        let exec_id = Uuid::now_v7();
+        let refused = serde_json::json!({
+            "stages": [],
+            "outcome": {
+                "status": "escalated",
+                "measures": [format!("program-dispatch publish-refused {plan_id} {exec_id}")],
+                "escalation": {"gate": "publish-admission"}
+            }
+        });
+        let rejected = serde_json::json!({
+            "stages": [],
+            "outcome": {
+                "status": "rejected",
+                "disposition": {"resolves_evidence_seq": 10}
+            }
+        });
+        assert_eq!(publish_refusal_disposition(&[], plan_id), None);
+        assert_eq!(
+            publish_refusal_disposition(&[record(10, refused.clone())], plan_id),
+            Some(EscalationDisposition::Unresolved)
+        );
+        assert_eq!(
+            publish_refusal_disposition(&[record(10, refused), record(11, rejected)], plan_id),
+            Some(EscalationDisposition::Rejected)
+        );
     }
 }

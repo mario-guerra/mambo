@@ -2571,6 +2571,11 @@ fn run_verify_guards(
         }
     }
 
+    // Secret-scanner guard (shifted left from publish admission): run gitleaks
+    // on changed files now so synthetic high-entropy test placeholders fail
+    // verify and get fixed by the fix stage instead of deadlocking publish.
+    findings.extend(verify_guards::secret_scan_findings(workspace, &touched));
+
     // Report-evidence lint: validity of every declared fixture the patch
     // touches (the nearest ancestor directory carrying a declaration).
     let mut fixture_dirs: BTreeSet<String> = BTreeSet::new();

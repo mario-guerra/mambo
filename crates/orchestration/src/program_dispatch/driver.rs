@@ -304,6 +304,7 @@ async fn await_step(
         (true, Some(root)) => {
             intra_member_progression_probe(
                 pool,
+                context,
                 root,
                 local_publish_repository,
                 planning_request_id,
@@ -488,14 +489,31 @@ async fn first_unmerged_obligation(
     Ok(merge_step(Some((first, verdict))))
 }
 
+/// Program-chain measure prefix recorded when publish admission refuses an
+/// accepted execution deterministically (e.g. gitleaks secret guard,
+/// cargo-deny advisory, or declaration mismatch) so `program_dispatch`
+/// escalates instead of spinning forever on an immutable result tree.
+pub(super) const PUBLISH_REFUSED_MEASURE_PREFIX: &str = "program-dispatch publish-refused ";
+
+fn is_deterministic_publish_refusal(error: &str) -> bool {
+    error.contains("secret guard refused:")
+        || error.contains("dependency guard refused:")
+        || error.contains("guard declaration")
+        || error.contains("declarations base identity")
+}
+
 /// Publishes one accepted execution through the shared delivery
-/// pipeline and narrates the outcome. Never fails the step: a refusal
-/// (broken chain, missing scanner, policy denial) becomes a narrated
-/// hold naming the operator CLI fallback — fail-open to the human.
+/// pipeline and narrates the outcome. Transient/tooling refusals stay a
+/// narrated hold; deterministic admission refusals (secret/dependency/
+/// declaration guards over an immutable sealed result tree) escalate on
+/// the program chain at gate `publish-admission` so the lineage can be
+/// rejected and retried instead of spinning forever.
 async fn deliver_publication(
     pool: &sqlx::PgPool,
+    program_context: &ProgramDispatchContext,
     repository_root: &Path,
     publish_repository: &Path,
+    planning_request_id: Uuid,
     execution: Uuid,
 ) -> String {
     match delivery::publish_execution(pool, repository_root, publish_repository, execution).await {
@@ -507,6 +525,34 @@ async fn deliver_publication(
             "published execution {execution} to {} (head {})",
             published.branch, published.head_sha
         ),
+        Err(error) if is_deterministic_publish_refusal(&error) => {
+            let measure =
+                format!("{PUBLISH_REFUSED_MEASURE_PREFIX}{planning_request_id} {execution}");
+            let escalation = EscalationRecord {
+                gate: "publish-admission".to_owned(),
+                iterations: 1,
+                defects: vec![error.clone()],
+            };
+            match append_program_record(
+                pool,
+                program_context,
+                OutcomeStatus::Escalated,
+                None,
+                Some(vec![measure]),
+                Some(escalation),
+            )
+            .await
+            {
+                Ok(seq) => format!(
+                    "autonomous publish refused deterministically and escalated on program chain \
+                     (seq {seq}, gate publish-admission): {error}"
+                ),
+                Err(append_err) => format!(
+                    "autonomous publish refused deterministically ({error}), and escalating on \
+                     program chain failed: {append_err}"
+                ),
+            }
+        }
         Err(error) => format!(
             "autonomous publish held: {error}; `mambo publish {execution}` remains available"
         ),
@@ -599,6 +645,7 @@ fn narrate_merge_report(request_id: Uuid, report: &delivery::MergeReport) -> Str
 /// a crashed poll simply re-derives.
 async fn intra_member_progression_probe(
     pool: &sqlx::PgPool,
+    program_context: &ProgramDispatchContext,
     repository_root: &Path,
     local_publish_repository: Option<&Path>,
     planning_request_id: Uuid,
@@ -641,8 +688,15 @@ async fn intra_member_progression_probe(
                 return (
                     None,
                     Some(
-                        deliver_publication(pool, repository_root, publish_repository, execution)
-                            .await,
+                        deliver_publication(
+                            pool,
+                            program_context,
+                            repository_root,
+                            publish_repository,
+                            planning_request_id,
+                            execution,
+                        )
+                        .await,
                     ),
                 );
             }

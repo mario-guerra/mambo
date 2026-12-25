@@ -56,6 +56,10 @@ pub const CANDIDATE_TEST_COMMANDS_RULE: &str = "candidate-test-commands";
 /// from the Plane A sandbox or a Playwright version skewed from the baked
 /// offline browser revision.
 pub const TOOLCHAIN_PIN_RULE: &str = "toolchain-pin";
+/// Guard rule id: `gitleaks` matched a secret/high-entropy rule on a changed
+/// file (shifted left from publish admission so the fix stage can remediate it
+/// before the patch is sealed as `accepted`).
+pub const SECRET_SCAN_RULE: &str = "secret-scan";
 
 /// One machine-readable guard finding, recorded verbatim in
 /// `verify-report.v1` (`guard_findings`). Any finding fails the stage.
@@ -1002,6 +1006,126 @@ pub fn scope_commands_to_touched_products<T>(
     commands.into_iter().filter(matches_touched).collect()
 }
 
+/// Shifts publish-admission `gitleaks` secret scanning left into `verify` so
+/// synthetic high-entropy test strings fail fast while the `fix` stage can
+/// still remediate them. Scans only existing candidate files from `touched`
+/// against `<workspace>/.gitleaks.toml`. If `.gitleaks.toml` or the `gitleaks`
+/// binary is absent (e.g. unit-test host without scanners), returns empty and
+/// publish admission remains the fail-closed backstop.
+#[must_use]
+pub fn secret_scan_findings(workspace: &Path, touched: &BTreeSet<&str>) -> Vec<GuardFinding> {
+    let config_path = workspace.join(".gitleaks.toml");
+    if !config_path.is_file() || touched.is_empty() {
+        return Vec::new();
+    }
+    let Ok(scratch) = tempfile::tempdir() else {
+        return Vec::new();
+    };
+    let scan_root = scratch.path().join("tree");
+    if std::fs::create_dir(&scan_root).is_err() {
+        return Vec::new();
+    }
+    let mut staged = 0usize;
+    for rel in touched {
+        let src = workspace.join(rel);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = scan_root.join(rel);
+        if let Some(parent) = dst.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
+            continue;
+        }
+        if std::fs::copy(&src, &dst).is_ok() {
+            staged += 1;
+        }
+    }
+    if staged == 0 {
+        return Vec::new();
+    }
+    let report_path = scratch.path().join("report.json");
+    let gitleaks_bin = std::env::var("MAMBO_GITLEAKS_BIN")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "gitleaks".to_owned());
+    let output = std::process::Command::new(&gitleaks_bin)
+        .arg("dir")
+        .arg(&scan_root)
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--no-banner")
+        .arg("--redact")
+        .arg("--report-format")
+        .arg("json")
+        .arg("--report-path")
+        .arg(&report_path)
+        .arg("--exit-code")
+        .arg("2")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let Ok(status) = output else {
+        // Scanner not installed on this host (unit tests); publish admission
+        // remains the hard fail-closed gate.
+        return Vec::new();
+    };
+    if status.code() != Some(2) {
+        return Vec::new();
+    }
+    let Ok(report_text) = std::fs::read_to_string(&report_path) else {
+        return vec![GuardFinding::new(
+            SECRET_SCAN_RULE,
+            "gitleaks reported a secret finding (report unreadable)".to_owned(),
+        )];
+    };
+    parse_gitleaks_report_findings(&report_text, &scan_root)
+}
+
+/// Parses ONLY safe metadata (`File`, `StartLine`, `RuleID`) from a gitleaks
+/// JSON report — never secret values or matched lines.
+#[must_use]
+pub fn parse_gitleaks_report_findings(report_json: &str, scan_root: &Path) -> Vec<GuardFinding> {
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(report_json) else {
+        return vec![GuardFinding::new(
+            SECRET_SCAN_RULE,
+            "gitleaks reported a secret finding (report JSON malformed)".to_owned(),
+        )];
+    };
+    let mut findings = Vec::new();
+    for entry in entries {
+        let raw_file = entry
+            .get("File")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("<unknown>");
+        let rel_path = Path::new(raw_file)
+            .strip_prefix(scan_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| raw_file.to_owned());
+        let line = entry
+            .get("StartLine")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0);
+        let rule = entry
+            .get("RuleID")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown-rule");
+        findings.push(GuardFinding::at(
+            SECRET_SCAN_RULE,
+            &rel_path,
+            line,
+            format!(
+                "gitleaks rule `{rule}` matched (content redacted) — replace high-entropy or \
+                 key-like test placeholders with short low-entropy strings (e.g. \
+                 \"test-placeholder\") so publish admission will accept this patch"
+            ),
+        ));
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1730,5 +1854,27 @@ cwd = "products/app"
             &["products/v5/index.ts".into()],
         );
         assert_eq!(unregistered.len(), 3);
+    }
+
+    #[test]
+    fn parse_gitleaks_report_extracts_path_line_and_rule_without_secret() {
+        let json = r#"[
+            {
+                "File": "/tmp/scan/products/v4/routes.test.ts",
+                "StartLine": 904,
+                "RuleID": "generic-api-key",
+                "Secret": "DO_NOT_ECHO_THIS"
+            }
+        ]"#;
+        let findings = super::parse_gitleaks_report_findings(json, Path::new("/tmp/scan"));
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, super::SECRET_SCAN_RULE);
+        assert_eq!(
+            findings[0].path.as_deref(),
+            Some("products/v4/routes.test.ts")
+        );
+        assert_eq!(findings[0].line, Some(904));
+        assert!(findings[0].message.contains("generic-api-key"));
+        assert!(!findings[0].message.contains("DO_NOT_ECHO_THIS"));
     }
 }
