@@ -1,0 +1,16 @@
+base = "6da60efe93b9565c4ec92c3cfb425a3f5d2c6799"
+
+[[declarations]]
+path = "products/video-call-evaluation-v4/docs/reports/phase0-verified-facts.md"
+categories = ["deletion"]
+justification = "Replaced by the ticket-required docs/reports/preflight-verified-facts.md, which supersedes the stale phase0 report."
+
+[[declarations]]
+path = "products/video-call-evaluation-v4/next.config.mjs"
+categories = ["deletion"]
+justification = "Replaced by the ticket-required typed next.config.ts."
+
+[[declarations]]
+path = "products/video-call-evaluation-v4/tests/scaffold.test.tsx"
+categories = ["deletion"]
+justification = "Renamed to the ticket-required tests/scaffold.test.ts with the same real-component assertions."
