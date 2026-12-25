@@ -985,7 +985,7 @@ fn publish_refusal_disposition(
                         .as_ref()
                         .and_then(|d| d.get("resolves_evidence_seq"))
                         .and_then(serde_json::Value::as_i64)
-                        == Some(target_seq)
+                        .is_some_and(|resolved| resolved >= target_seq)
                 {
                     disposition = EscalationDisposition::Rejected;
                 }
@@ -998,7 +998,7 @@ fn publish_refusal_disposition(
                         .as_ref()
                         .and_then(|d| d.get("resolves_evidence_seq"))
                         .and_then(serde_json::Value::as_i64)
-                        == Some(target_seq)
+                        .is_some_and(|resolved| resolved >= target_seq)
                 {
                     disposition = EscalationDisposition::Accepted;
                 }
