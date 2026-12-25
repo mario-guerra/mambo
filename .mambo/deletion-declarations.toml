@@ -1,12 +1,18 @@
-# Publication declarations for MAMBO-4752-01-contracts.
+# Publication declarations for MAMBO-4752-02 (provider facts record, typed
+# tariff registry and contract suite).
 #
 # The pinned base is the merge publication of the predecessor scaffold
-# ticket, which carried its own (already merged) deletion declarations
-# forward into main. This ticket's candidate adds only new, non-policed
-# paths under products/video-call-evaluation-v4/ (lib/contracts/index.ts,
-# tests/contracts.test.ts, tests/log-seam.test.ts). Nothing is deleted,
-# modified, or under a guarded test path, so the guard-policed findings
-# set for this publication is empty and the declarations array is empty.
-base = "2506a0f9e72008f45ec290bc6db653bde0567b86"
+# ticket (0a91a0347b0eb9724821d4de767c916f320e46a5). This ticket's candidate
+# adds only new, non-policed paths under products/video-call-evaluation-v4/
+# (docs/provider-facts/provider-facts.md, lib/provider-facts/index.ts,
+# tests/provider-facts.test.ts). Nothing is deleted or modified except this
+# declarations file, and no guarded test path is touched, so the
+# guard-policed findings set for this publication is empty and the
+# declarations array is empty.
+#
+# Fix-stage remediation: the base identity was updated from the predecessor
+# publication's stale base to this publication's pinned base; the declaration
+# guard fail-closes on a stale base even with an empty declarations array.
+base = "0a91a0347b0eb9724821d4de767c916f320e46a5"
 
 declarations = []
