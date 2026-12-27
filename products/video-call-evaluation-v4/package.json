@@ -12,7 +12,7 @@
     "start": "next start",
     "test": "vitest run",
     "lint": "eslint . --max-warnings=0 && tsc --noEmit",
-    "test:browser": "playwright test"
+    "test:browser": "pnpm install --frozen-lockfile --ignore-workspace && playwright test"
   },
   "dependencies": {
     "next": "16.5.3",
