@@ -19,13 +19,16 @@ export default defineConfig({
     // `app/api/sessions/routes.test.ts`) are discovered by the same command.
     // `components/**` is collected so the colocated state-surface suite
     // (MAMBO-4752-11-F1 `components/views.test.tsx`) is discovered by the
-    // same command. This widens collection only; it relaxes no check and
+    // same command. `scripts/**` is collected so the committed probe suite
+    // (MAMBO-4752-16-F2 `scripts/probes/probes.test.ts`) is discovered by
+    // the same command. This widens collection only; it relaxes no check and
     // adds no dependency.
     include: [
       "tests/**/*.test.{ts,tsx}",
       "lib/**/*.test.{ts,tsx}",
       "app/**/*.test.{ts,tsx}",
       "components/**/*.test.{ts,tsx}",
+      "scripts/**/*.test.{ts,tsx}",
     ],
     exclude: ["tests/browser/**"],
   },
