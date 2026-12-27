@@ -14,9 +14,15 @@ export default defineConfig({
     // `lib/**` is collected alongside `tests/**` so the colocated domain
     // suites delivered under `lib/` (first: MAMBO-4752-03
     // `lib/readiness/evaluateReadiness.test.ts`) are discovered by the
-    // registered `pnpm run test` command. This widens collection only; it
-    // relaxes no check and adds no dependency.
-    include: ["tests/**/*.test.{ts,tsx}", "lib/**/*.test.{ts,tsx}"],
+    // registered `pnpm run test` command. `app/**` is collected so the
+    // colocated route suites (first: MAMBO-4752-08-TESTSUITE
+    // `app/api/sessions/routes.test.ts`) are discovered by the same command.
+    // This widens collection only; it relaxes no check and adds no dependency.
+    include: [
+      "tests/**/*.test.{ts,tsx}",
+      "lib/**/*.test.{ts,tsx}",
+      "app/**/*.test.{ts,tsx}",
+    ],
     exclude: ["tests/browser/**"],
   },
 });
