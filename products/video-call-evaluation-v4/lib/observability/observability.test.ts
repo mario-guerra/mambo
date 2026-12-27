@@ -1,5 +1,6 @@
 /**
- * MAMBO-4752-12-F1 — typed metrics registry deterministic suite.
+ * MAMBO-4752-12-F1/F2 — typed metrics registry and allowlist logger
+ * deterministic suite.
  *
  * PHASE-0 VERIFIED FACTS (read from the pinned-base tree 7462dd0 before this
  * suite was written; see
@@ -9,14 +10,22 @@
  *   declares the closed `MetricName` union (13 names), `:294` declares
  *   `MetricUnit = "count" | "seconds"`, and `:296-303` declares
  *   `AllowlistedMetricLabels`.
- * - `docs/tickets/01a2a98d-6aac-7612-868b-8798da0bc650/spec.md:526-542`
- *   fixes each metric's kind and label domain.
+ * - `products/video-call-evaluation-v4/lib/contracts/index.ts:305-319`
+ *   declares the closed `AllowlistedLogField` union (14 fields), and
+ *   `:321-336` declares `AllowlistedLogEvent`; `:22`, `:103-115`, `:117-122`
+ *   and `:134-141` declare the readiness, phase, settlement and source
+ *   value-domain enums.
+ * - `docs/tickets/01a2a98d-6aac-7612-868b-8798da0bc650/spec.md:524-542`
+ *   fixes the log allowlist, prohibited-field guard, redaction metric, and
+ *   each metric's kind and label domain.
  * - `products/video-call-evaluation-v4/vitest.config.ts:24-29` already
  *   collects `lib/**\/*.test.{ts,tsx}` under the registered `pnpm run test`.
  * - `.lockedfiles:5-18` protects no path under `lib/observability/`.
  *
  * Every test is offline and deterministic: no network, filesystem
- * persistence, console output, ambient clock, or external telemetry is used.
+ * persistence, console output, ambient clock, credentials, hardware, or
+ * external telemetry is used. Representative events use low-entropy
+ * synthetic placeholders.
  */
 
 import { readFileSync } from "node:fs";
@@ -25,9 +34,15 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import type {
+  AllowlistedLogEvent,
+  AllowlistedLogField,
   AllowlistedMetricLabels,
   MetricName,
   MetricUnit,
+  Phase,
+  ReadinessState,
+  SettlementState,
+  SourceState,
 } from "../contracts";
 import {
   MetricsRegistryError,
@@ -43,6 +58,15 @@ import type {
   MetricsRegistryErrorCode,
   MetricsSnapshot,
 } from "./metrics";
+import { ALLOWLISTED_LOG_FIELDS, createLogger } from "./logger";
+import type {
+  AllowlistedLogEventInput,
+  AllowlistedLogRecord,
+  CreateLoggerOptions,
+  Logger,
+  LoggerMetricIncrement,
+  LogSink,
+} from "./logger";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -1018,6 +1042,876 @@ describe("metrics snapshot isolation and data boundary", () => {
       /\blocalStorage\b/,
       /\bsessionStorage\b/,
       /\bindexedDB\b/,
+      /\btelemetry\b/i,
+    ];
+    for (const pattern of forbiddenSourcePatterns) {
+      expect(code).not.toMatch(pattern);
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* MAMBO-4752-12-F2 — allowlist structured logger and redaction accounting    */
+/* -------------------------------------------------------------------------- */
+
+const FIXED_LOG_CLOCK = "2026-12-27T00:00:00.000Z";
+
+const EXPECTED_ALLOWLISTED_LOG_FIELDS: readonly AllowlistedLogField[] = [
+  "event_name",
+  "session_correlation_id",
+  "server_timestamp",
+  "phase",
+  "readiness_state",
+  "source_state",
+  "limit_state",
+  "reservation_state",
+  "settlement_state",
+  "outcome",
+  "tariff_id",
+  "latency_bucket",
+  "retry_count",
+  "redacted_failure_class",
+];
+
+const PROHIBITED_LOG_FIELDS = [
+  "raw_media",
+  "frame_bytes",
+  "unredacted_transcript",
+  "topic",
+  "report_text",
+  "evidence_summary_text",
+  "provider_credentials",
+  "signing_material",
+  "session_secret",
+  "capability",
+  "capability_hash",
+  "recovery_value",
+  "cookie",
+  "attestation_body",
+  "attestation_signature",
+  "direct_identifier",
+] as const;
+
+const BASE_LOG_EVENT: AllowlistedLogEventInput = Object.freeze({
+  event_name: "session.lifecycle.transition",
+  session_correlation_id: "correlation-session-1",
+  phase: "active",
+  readiness_state: "supported",
+  source_state: "active",
+  limit_state: "none",
+  reservation_state: "reserved",
+  settlement_state: "none",
+  outcome: "started",
+  tariff_id: "tariff-synthetic-1",
+  latency_bucket: "lt_100ms",
+  retry_count: 0,
+  redacted_failure_class: "none",
+});
+
+const ALL_FIELD_LOG_EVENT: AllowlistedLogEvent = Object.freeze({
+  ...BASE_LOG_EVENT,
+  server_timestamp: "1999-01-01T00:00:00.000Z",
+});
+
+type LoggerHarness = {
+  readonly logger: Logger;
+  readonly sink: LogSink;
+  readonly metrics: MetricsRegistry;
+  readonly records: AllowlistedLogRecord[];
+};
+
+function createLoggerHarness(
+  now: () => string = () => FIXED_LOG_CLOCK,
+): LoggerHarness {
+  const records: AllowlistedLogRecord[] = [];
+  const sink: LogSink = {
+    write: (record: AllowlistedLogRecord) => {
+      records.push(record);
+    },
+  };
+  const metrics = createMetricsRegistry();
+  const logger = createLogger({ sink, metrics, now });
+  return { logger, sink, metrics, records };
+}
+
+function redactionRejections(metrics: MetricsRegistry): number {
+  const series = scalarSeries(
+    metrics.snapshot(),
+    "redaction_rejections_total",
+  );
+  return series.length === 0 ? 0 : series[0]!.value;
+}
+
+function asLogInput(value: unknown): AllowlistedLogEventInput {
+  return value as AllowlistedLogEventInput;
+}
+
+function expectDroppedOnce(
+  harness: LoggerHarness,
+  value: unknown,
+): void {
+  const before = redactionRejections(harness.metrics);
+  expect(() => harness.logger.log(asLogInput(value))).not.toThrow();
+  expect(harness.records).toEqual([]);
+  expect(redactionRejections(harness.metrics)).toBe(before + 1);
+}
+
+describe("allowlist structured logger", () => {
+  it("fixes the exact fourteen-field allowlist from the shared vocabulary", () => {
+    expect(ALLOWLISTED_LOG_FIELDS).toHaveLength(14);
+    expect([...ALLOWLISTED_LOG_FIELDS]).toEqual([
+      ...EXPECTED_ALLOWLISTED_LOG_FIELDS,
+    ]);
+    expect(new Set(ALLOWLISTED_LOG_FIELDS).size).toBe(14);
+    expectTypeOf<AllowlistedLogField>().toEqualTypeOf<
+      (typeof EXPECTED_ALLOWLISTED_LOG_FIELDS)[number]
+    >();
+    expectTypeOf<AllowlistedLogRecord>().toMatchTypeOf<AllowlistedLogEvent>();
+  });
+
+  it("accepts a full allowlisted event, overrides server_timestamp from the injected clock, and emits a fresh plain record", () => {
+    const harness = createLoggerHarness();
+    const before = { ...ALL_FIELD_LOG_EVENT };
+
+    harness.logger.log(ALL_FIELD_LOG_EVENT);
+
+    expect(harness.records).toEqual([
+      { ...ALL_FIELD_LOG_EVENT, server_timestamp: FIXED_LOG_CLOCK },
+    ]);
+    expect(redactionRejections(harness.metrics)).toBe(0);
+    expect(ALL_FIELD_LOG_EVENT).toEqual(before);
+
+    const record = harness.records[0]!;
+    expect(record).not.toBe(ALL_FIELD_LOG_EVENT);
+    expect(Object.getPrototypeOf(record)).toBe(Object.prototype);
+    expect(Object.getOwnPropertySymbols(record)).toEqual([]);
+    expect(Object.keys(record)).toEqual([...ALLOWLISTED_LOG_FIELDS]);
+    expect(record.server_timestamp).toBe(FIXED_LOG_CLOCK);
+  });
+
+  it("accepts a minimal event and omits absent optional fields", () => {
+    const harness = createLoggerHarness();
+
+    harness.logger.log({ event_name: "boot" });
+
+    expect(harness.records).toEqual([
+      { event_name: "boot", server_timestamp: FIXED_LOG_CLOCK },
+    ]);
+    expect(Object.keys(harness.records[0]!)).toEqual([
+      "event_name",
+      "server_timestamp",
+    ]);
+    expect(redactionRejections(harness.metrics)).toBe(0);
+  });
+
+  it("accepts each allowlisted field through the public log seam", () => {
+    const fieldSamples: Readonly<
+      Record<
+        Exclude<AllowlistedLogField, "event_name" | "server_timestamp">,
+        string | number
+      >
+    > = {
+      session_correlation_id: "correlation-session-1",
+      phase: "active",
+      readiness_state: "supported",
+      source_state: "not_requested",
+      limit_state: "none",
+      reservation_state: "reserved",
+      settlement_state: "none",
+      outcome: "success",
+      tariff_id: "tariff-synthetic-1",
+      latency_bucket: "lt_100ms",
+      retry_count: 2,
+      redacted_failure_class: "none",
+    };
+
+    for (const field of ALLOWLISTED_LOG_FIELDS) {
+      const harness = createLoggerHarness();
+      const event: Record<string, unknown> = { event_name: "field.test" };
+      if (field === "server_timestamp") {
+        event.server_timestamp = "2026-01-01T00:00:00.000Z";
+      } else if (field !== "event_name") {
+        event[field] = fieldSamples[field];
+      }
+
+      harness.logger.log(asLogInput(event));
+
+      const expected: Record<string, unknown> = {
+        event_name: "field.test",
+        server_timestamp: FIXED_LOG_CLOCK,
+      };
+      if (field !== "event_name" && field !== "server_timestamp") {
+        expected[field] = fieldSamples[field];
+      }
+      expect(harness.records).toEqual([expected]);
+      expect(redactionRejections(harness.metrics)).toBe(0);
+    }
+
+    const eventNameHarness = createLoggerHarness();
+    eventNameHarness.logger.log({ event_name: "lifecycle.created" });
+    expect(eventNameHarness.records).toEqual([
+      { event_name: "lifecycle.created", server_timestamp: FIXED_LOG_CLOCK },
+    ]);
+  });
+
+  it("accepts every shared phase, readiness, source, and settlement domain value", () => {
+    const phases: readonly Phase[] = [
+      "admitted",
+      "active",
+      "ending",
+      "settling",
+      "settled",
+      "released",
+      "unsettled",
+      "evaluating",
+      "evaluation_failed",
+      "report_ready",
+      "expired",
+      "lost",
+    ];
+    const readinessStates: readonly ReadinessState[] = [
+      "supported",
+      "blocked",
+    ];
+    const sourceStates: readonly SourceState[] = [
+      "not_requested",
+      "requesting",
+      "active",
+      "denied",
+      "ended",
+      "unavailable",
+      "blocked",
+    ];
+    const settlementStates: readonly SettlementState[] = [
+      "none",
+      "pending",
+      "settled",
+      "released",
+      "blocked_unsettled",
+    ];
+
+    for (const phase of phases) {
+      const harness = createLoggerHarness();
+      harness.logger.log({ event_name: "domain.phase", phase });
+      expect(harness.records).toEqual([
+        { event_name: "domain.phase", phase, server_timestamp: FIXED_LOG_CLOCK },
+      ]);
+      expect(redactionRejections(harness.metrics)).toBe(0);
+    }
+    for (const readiness_state of readinessStates) {
+      const harness = createLoggerHarness();
+      harness.logger.log({ event_name: "domain.readiness", readiness_state });
+      expect(harness.records).toEqual([
+        {
+          event_name: "domain.readiness",
+          readiness_state,
+          server_timestamp: FIXED_LOG_CLOCK,
+        },
+      ]);
+      expect(redactionRejections(harness.metrics)).toBe(0);
+    }
+    for (const source_state of sourceStates) {
+      const harness = createLoggerHarness();
+      harness.logger.log({ event_name: "domain.source", source_state });
+      expect(harness.records).toEqual([
+        {
+          event_name: "domain.source",
+          source_state,
+          server_timestamp: FIXED_LOG_CLOCK,
+        },
+      ]);
+      expect(redactionRejections(harness.metrics)).toBe(0);
+    }
+    for (const settlement_state of settlementStates) {
+      const harness = createLoggerHarness();
+      harness.logger.log({ event_name: "domain.settlement", settlement_state });
+      expect(harness.records).toEqual([
+        {
+          event_name: "domain.settlement",
+          settlement_state,
+          server_timestamp: FIXED_LOG_CLOCK,
+        },
+      ]);
+      expect(redactionRejections(harness.metrics)).toBe(0);
+    }
+  });
+
+  it("drops every prohibited field with zero sink records and one redaction rejection per event", () => {
+    const harness = createLoggerHarness();
+
+    for (const field of PROHIBITED_LOG_FIELDS) {
+      const event = {
+        ...BASE_LOG_EVENT,
+        [field]: `synthetic-${field}`,
+      };
+      const snapshot = { ...event };
+      expectDroppedOnce(harness, event);
+      expect(event).toEqual(snapshot);
+    }
+
+    expect(harness.records).toEqual([]);
+    expect(redactionRejections(harness.metrics)).toBe(
+      PROHIBITED_LOG_FIELDS.length,
+    );
+  });
+
+  it("drops unknown fields, nested prohibited keys, malformed objects, non-plain objects, and symbol keys", () => {
+    const symbolKeyed: Record<PropertyKey, unknown> = { ...BASE_LOG_EVENT };
+    symbolKeyed[Symbol("cookie")] = "synthetic-cookie";
+
+    const hiddenKey = { ...BASE_LOG_EVENT };
+    Object.defineProperty(hiddenKey, "cookie", {
+      value: "synthetic-cookie",
+      enumerable: false,
+      configurable: true,
+    });
+
+    class SyntheticEvent {
+      event_name = "synthetic.event";
+    }
+
+    const throwingProxy = new Proxy(
+      { ...BASE_LOG_EVENT },
+      {
+        ownKeys: () => {
+          throw new Error("synthetic proxy trap failure");
+        },
+      },
+    );
+
+    const malformed: readonly { label: string; value: unknown }[] = [
+      { label: "null", value: null },
+      { label: "undefined", value: undefined },
+      { label: "string primitive", value: "event_name=session.created" },
+      { label: "number primitive", value: 42 },
+      { label: "boolean primitive", value: true },
+      { label: "function", value: () => BASE_LOG_EVENT },
+      { label: "array", value: [] },
+      { label: "date", value: new Date(FIXED_LOG_CLOCK) },
+      { label: "map", value: new Map() },
+      { label: "class instance", value: new SyntheticEvent() },
+      {
+        label: "custom prototype",
+        value: Object.assign(Object.create({}), BASE_LOG_EVENT),
+      },
+      { label: "empty object", value: {} },
+      {
+        label: "unknown field",
+        value: { ...BASE_LOG_EVENT, metadata: "synthetic-metadata" },
+      },
+      {
+        label: "nested prohibited key",
+        value: {
+          ...BASE_LOG_EVENT,
+          metadata: { cookie: "synthetic-cookie" },
+        },
+      },
+      {
+        label: "nested object in allowlisted field",
+        value: { ...BASE_LOG_EVENT, outcome: { nested: "synthetic" } },
+      },
+      {
+        label: "non-allowlisted symbol key",
+        value: symbolKeyed,
+      },
+      {
+        label: "non-enumerable prohibited key",
+        value: hiddenKey,
+      },
+      {
+        label: "throwing proxy trap",
+        value: throwingProxy,
+      },
+    ];
+
+    for (const entry of malformed) {
+      const harness = createLoggerHarness();
+      expectDroppedOnce(harness, entry.value);
+    }
+  });
+
+  it("rejects accessor properties without invoking getters", () => {
+    let getterCalls = 0;
+    const accessorEvent = { ...BASE_LOG_EVENT };
+    Object.defineProperty(accessorEvent, "outcome", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        getterCalls += 1;
+        return "started";
+      },
+    });
+
+    const harness = createLoggerHarness();
+    expectDroppedOnce(harness, accessorEvent);
+
+    expect(getterCalls).toBe(0);
+  });
+
+  it("drops invalid values for every allowlisted field", () => {
+    const invalidCases: readonly {
+      field: AllowlistedLogField;
+      value: unknown;
+    }[] = [
+      { field: "event_name", value: "" },
+      { field: "event_name", value: "   " },
+      { field: "event_name", value: 42 },
+      { field: "event_name", value: null },
+      { field: "event_name", value: undefined },
+      { field: "session_correlation_id", value: "" },
+      { field: "session_correlation_id", value: 42 },
+      { field: "session_correlation_id", value: {} },
+      { field: "session_correlation_id", value: undefined },
+      { field: "server_timestamp", value: "" },
+      { field: "server_timestamp", value: "not-a-timestamp" },
+      { field: "server_timestamp", value: "2026-02-31T00:00:00.000Z" },
+      { field: "server_timestamp", value: 1700000000000 },
+      { field: "server_timestamp", value: null },
+      { field: "phase", value: "unknown_phase" },
+      { field: "phase", value: "" },
+      { field: "phase", value: 1 },
+      { field: "readiness_state", value: "pending" },
+      { field: "readiness_state", value: ["supported"] },
+      { field: "source_state", value: "recording" },
+      { field: "source_state", value: false },
+      { field: "limit_state", value: "" },
+      { field: "limit_state", value: 42 },
+      { field: "reservation_state", value: "" },
+      { field: "reservation_state", value: null },
+      { field: "settlement_state", value: "unknown" },
+      { field: "settlement_state", value: "settled " },
+      { field: "outcome", value: "" },
+      { field: "outcome", value: 42 },
+      { field: "tariff_id", value: "" },
+      { field: "tariff_id", value: {} },
+      { field: "latency_bucket", value: "" },
+      { field: "latency_bucket", value: [] },
+      { field: "retry_count", value: -1 },
+      { field: "retry_count", value: 1.5 },
+      { field: "retry_count", value: Number.NaN },
+      { field: "retry_count", value: Number.POSITIVE_INFINITY },
+      { field: "retry_count", value: Number.MAX_SAFE_INTEGER + 1 },
+      { field: "retry_count", value: "0" },
+      { field: "retry_count", value: null },
+      { field: "retry_count", value: true },
+      { field: "redacted_failure_class", value: "" },
+      { field: "redacted_failure_class", value: 42 },
+    ];
+
+    for (const invalid of invalidCases) {
+      const harness = createLoggerHarness();
+      const event = {
+        ...BASE_LOG_EVENT,
+        [invalid.field]: invalid.value,
+      };
+      expectDroppedOnce(harness, event);
+    }
+  });
+
+  it("increments redaction_rejections_total exactly once per drop and leaves other metrics untouched", () => {
+    const harness = createLoggerHarness();
+    const before = harness.metrics.snapshot();
+
+    harness.logger.log(
+      asLogInput({ ...BASE_LOG_EVENT, cookie: "synthetic-cookie" }),
+    );
+
+    const after = harness.metrics.snapshot();
+    expect(scalarSeries(after, "redaction_rejections_total")).toEqual([
+      { labels: {}, value: 1 },
+    ]);
+    expect(
+      after.metrics.filter(
+        (metric) => metric.name !== "redaction_rejections_total",
+      ),
+    ).toEqual(
+      before.metrics.filter(
+        (metric) => metric.name !== "redaction_rejections_total",
+      ),
+    );
+
+    harness.logger.log(
+      asLogInput({ ...BASE_LOG_EVENT, report_text: "synthetic-report" }),
+    );
+    expect(
+      scalarSeries(
+        harness.metrics.snapshot(),
+        "redaction_rejections_total",
+      ),
+    ).toEqual([{ labels: {}, value: 2 }]);
+
+    harness.logger.log(BASE_LOG_EVENT);
+    expect(
+      scalarSeries(
+        harness.metrics.snapshot(),
+        "redaction_rejections_total",
+      ),
+    ).toEqual([{ labels: {}, value: 2 }]);
+
+    const incrementCalls: unknown[][] = [];
+    const countingMetrics: LoggerMetricIncrement = {
+      increment: ((...args: unknown[]) => {
+        incrementCalls.push(args);
+      }) as unknown as LoggerMetricIncrement["increment"],
+    };
+    const sinkRecords: AllowlistedLogRecord[] = [];
+    const countingLogger = createLogger({
+      sink: {
+        write: (record: AllowlistedLogRecord) => {
+          sinkRecords.push(record);
+        },
+      },
+      metrics: countingMetrics,
+      now: () => FIXED_LOG_CLOCK,
+    });
+    countingLogger.log(
+      asLogInput({ ...BASE_LOG_EVENT, capability: "synthetic-capability" }),
+    );
+    expect(incrementCalls).toEqual([["redaction_rejections_total"]]);
+    expect(sinkRecords).toEqual([]);
+  });
+
+  it("emits fresh plain copies so inputs and earlier records are isolated", () => {
+    const harness = createLoggerHarness();
+    const expected = { ...BASE_LOG_EVENT, server_timestamp: FIXED_LOG_CLOCK };
+
+    harness.logger.log({ ...BASE_LOG_EVENT });
+    harness.logger.log({ ...BASE_LOG_EVENT });
+
+    expect(harness.records).toHaveLength(2);
+    const first = harness.records[0]!;
+    const second = harness.records[1]!;
+    expect(first).toEqual(expected);
+    expect(second).toEqual(expected);
+    expect(first).not.toBe(second);
+    expect(Object.getPrototypeOf(first)).toBe(Object.prototype);
+
+    (first as unknown as Record<string, unknown>).event_name = "tampered";
+    expect(harness.records[1]).toEqual(expected);
+
+    const mutableInput: Record<string, unknown> = { ...BASE_LOG_EVENT };
+    const secondHarness = createLoggerHarness();
+    secondHarness.logger.log(asLogInput(mutableInput));
+    mutableInput.event_name = "mutated-after-log";
+    mutableInput.outcome = "mutated-after-log";
+    expect(secondHarness.records).toEqual([expected]);
+  });
+
+  it("contains sink exceptions without throwing or counting a redaction rejection", () => {
+    let writeCalls = 0;
+    const metrics = createMetricsRegistry();
+    const logger = createLogger({
+      sink: {
+        write: () => {
+          writeCalls += 1;
+          throw new Error("synthetic sink failure");
+        },
+      },
+      metrics,
+      now: () => FIXED_LOG_CLOCK,
+    });
+
+    expect(() => logger.log(BASE_LOG_EVENT)).not.toThrow();
+    expect(() => logger.log(BASE_LOG_EVENT)).not.toThrow();
+
+    expect(writeCalls).toBe(2);
+    expect(redactionRejections(metrics)).toBe(0);
+  });
+
+  it("contains metric increment exceptions during redaction drops", () => {
+    let incrementCalls = 0;
+    const metrics: LoggerMetricIncrement = {
+      increment: (() => {
+        incrementCalls += 1;
+        throw new Error("synthetic metrics failure");
+      }) as unknown as LoggerMetricIncrement["increment"],
+    };
+    const records: AllowlistedLogRecord[] = [];
+    const logger = createLogger({
+      sink: {
+        write: (record: AllowlistedLogRecord) => {
+          records.push(record);
+        },
+      },
+      metrics,
+      now: () => FIXED_LOG_CLOCK,
+    });
+
+    expect(() =>
+      logger.log(asLogInput({ ...BASE_LOG_EVENT, topic: "synthetic-topic" })),
+    ).not.toThrow();
+    expect(incrementCalls).toBe(1);
+    expect(records).toEqual([]);
+
+    expect(() => logger.log(BASE_LOG_EVENT)).not.toThrow();
+    expect(records).toEqual([
+      { ...BASE_LOG_EVENT, server_timestamp: FIXED_LOG_CLOCK },
+    ]);
+    expect(incrementCalls).toBe(1);
+  });
+
+  it("contains clock failures and invalid clock values by dropping the event once", () => {
+    const clockCases: readonly { label: string; now: () => string }[] = [
+      {
+        label: "throws",
+        now: () => {
+          throw new Error("synthetic clock failure");
+        },
+      },
+      { label: "empty", now: () => "" },
+      { label: "non-iso", now: () => "not-a-timestamp" },
+      { label: "invalid date", now: () => "2026-02-31T00:00:00.000Z" },
+      { label: "non-string", now: () => 123 as unknown as string },
+    ];
+
+    for (const clockCase of clockCases) {
+      const harness = createLoggerHarness(clockCase.now);
+      expectDroppedOnce(harness, BASE_LOG_EVENT);
+      expect(harness.records).toEqual([]);
+    }
+  });
+
+  it("validates the injected sink, metrics, and clock options", () => {
+    const validSink: LogSink = { write: () => undefined };
+    const validMetrics: LoggerMetricIncrement = createMetricsRegistry();
+
+    expect(() =>
+      createLogger(null as unknown as CreateLoggerOptions),
+    ).toThrow(TypeError);
+    expect(() =>
+      createLogger({} as unknown as CreateLoggerOptions),
+    ).toThrow(TypeError);
+    expect(() =>
+      createLogger({
+        sink: {} as LogSink,
+        metrics: validMetrics,
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      createLogger({
+        sink: validSink,
+        metrics: {} as unknown as LoggerMetricIncrement,
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      createLogger({
+        sink: validSink,
+        metrics: validMetrics,
+        now: "not-a-function" as unknown as () => string,
+      }),
+    ).toThrow(TypeError);
+
+    const logger = createLogger({
+      sink: validSink,
+      metrics: validMetrics,
+      now: () => FIXED_LOG_CLOCK,
+    });
+    expectTypeOf(logger).toEqualTypeOf<Logger>();
+    expectTypeOf(logger.log).parameter(0).toEqualTypeOf<AllowlistedLogEventInput>();
+  });
+
+  it("never serializes, logs, or mutates a rejected payload", () => {
+    const harness = createLoggerHarness();
+    const consoleSpies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "info"),
+      vi.spyOn(console, "warn"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "debug"),
+      vi.spyOn(console, "trace"),
+    ];
+    const stdoutSpy = vi.spyOn(process.stdout, "write");
+    const stderrSpy = vi.spyOn(process.stderr, "write");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+
+    const payload = Object.freeze({
+      ...BASE_LOG_EVENT,
+      cookie: "session=synthetic-cookie",
+      direct_identifier: "synthetic-participant@example.invalid",
+    });
+    const snapshot = { ...payload };
+
+    const result = harness.logger.log(asLogInput(payload));
+
+    const stringifyCalls = stringifySpy.mock.calls.length;
+    stringifySpy.mockRestore();
+    const consoleCalls = consoleSpies.map((spy) => spy.mock.calls.length);
+    for (const spy of consoleSpies) spy.mockRestore();
+    const stdoutCalls = stdoutSpy.mock.calls.length;
+    const stderrCalls = stderrSpy.mock.calls.length;
+    const fetchCalls = fetchSpy.mock.calls.length;
+    stdoutSpy.mockRestore();
+    stderrSpy.mockRestore();
+    fetchSpy.mockRestore();
+
+    expect(result).toBeUndefined();
+    expect(stringifyCalls).toBe(0);
+    expect(consoleCalls.every((count) => count === 0)).toBe(true);
+    expect(stdoutCalls).toBe(0);
+    expect(stderrCalls).toBe(0);
+    expect(fetchCalls).toBe(0);
+    expect(harness.records).toEqual([]);
+    expect(redactionRejections(harness.metrics)).toBe(1);
+    expect(payload).toEqual(snapshot);
+  });
+
+  it("logs representative lifecycle, route, relay, and evaluation events and rejects every prohibited field in each matrix", () => {
+    const representativeEvents: readonly {
+      readonly category: string;
+      readonly event: AllowlistedLogEventInput;
+    }[] = [
+      {
+        category: "lifecycle",
+        event: {
+          event_name: "session.lifecycle.transition",
+          session_correlation_id: "correlation-session-1",
+          phase: "active",
+          readiness_state: "supported",
+          limit_state: "none",
+          reservation_state: "reserved",
+          settlement_state: "none",
+          outcome: "started",
+          retry_count: 0,
+        },
+      },
+      {
+        category: "route",
+        event: {
+          event_name: "readiness.blocked",
+          session_correlation_id: "correlation-session-2",
+          phase: "admitted",
+          readiness_state: "blocked",
+          source_state: "not_requested",
+          outcome: "READINESS_BLOCKED",
+          latency_bucket: "lt_100ms",
+          redacted_failure_class: "readiness_blocked",
+        },
+      },
+      {
+        category: "relay",
+        event: {
+          event_name: "relay_envelope_rejected",
+          session_correlation_id: "correlation-session-3",
+          phase: "active",
+          source_state: "active",
+          limit_state: "none",
+          outcome: "RELAY_ENVELOPE_INVALID",
+          redacted_failure_class: "malformed_envelope",
+        },
+      },
+      {
+        category: "evaluation",
+        event: {
+          event_name: "evaluation.completed",
+          session_correlation_id: "correlation-session-4",
+          phase: "report_ready",
+          settlement_state: "settled",
+          outcome: "success",
+          tariff_id: "tariff-synthetic-1",
+          latency_bucket: "lt_1s",
+          retry_count: 1,
+        },
+      },
+    ];
+
+    const allowlisted = new Set<string>(ALLOWLISTED_LOG_FIELDS);
+    for (const representative of representativeEvents) {
+      const acceptedHarness = createLoggerHarness();
+      acceptedHarness.logger.log(representative.event);
+
+      const expected = {
+        ...representative.event,
+        server_timestamp: FIXED_LOG_CLOCK,
+      };
+      expect(acceptedHarness.records).toEqual([expected]);
+      expect(redactionRejections(acceptedHarness.metrics)).toBe(0);
+      for (const key of Object.keys(acceptedHarness.records[0]!)) {
+        expect(allowlisted.has(key)).toBe(true);
+      }
+
+      const rejectedHarness = createLoggerHarness();
+      for (const field of PROHIBITED_LOG_FIELDS) {
+        const rejected = {
+          ...representative.event,
+          [field]: `synthetic-${field}`,
+        };
+        const rejectedSnapshot = { ...rejected };
+        expectDroppedOnce(rejectedHarness, rejected);
+        expect(rejected).toEqual(rejectedSnapshot);
+      }
+      expect(rejectedHarness.records).toEqual([]);
+      expect(redactionRejections(rejectedHarness.metrics)).toBe(
+        PROHIBITED_LOG_FIELDS.length,
+      );
+    }
+  });
+
+  it("performs no console, filesystem, network, or telemetry calls while logging", () => {
+    const consoleSpies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "info"),
+      vi.spyOn(console, "warn"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "debug"),
+      vi.spyOn(console, "trace"),
+    ];
+    const stdoutSpy = vi.spyOn(process.stdout, "write");
+    const stderrSpy = vi.spyOn(process.stderr, "write");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const harness = createLoggerHarness();
+
+    harness.logger.log(BASE_LOG_EVENT);
+    harness.logger.log(
+      asLogInput({ ...BASE_LOG_EVENT, unredacted_transcript: "synthetic" }),
+    );
+
+    for (const spy of consoleSpies) expect(spy).not.toHaveBeenCalled();
+    expect(stdoutSpy).not.toHaveBeenCalled();
+    expect(stderrSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(harness.records).toHaveLength(1);
+    expect(redactionRejections(harness.metrics)).toBe(1);
+  });
+
+  it("imports only the verified shared vocabulary and metrics type, with no I/O or serialization", () => {
+    const source = readFileSync(resolve(HERE, "logger.ts"), "utf8");
+
+    const importSpecifiers = [
+      ...source.matchAll(/\bfrom\s+["']([^"']+)["']/g),
+    ].map((match) => match[1]);
+    expect(importSpecifiers).toEqual(["../contracts", "./metrics"]);
+    expect(source.match(/^\s*import\b/gm)).toHaveLength(2);
+    expect(source.match(/^\s*import type\s*\{/gm)).toHaveLength(2);
+    expect(source).not.toMatch(/\brequire\s*\(/);
+    expect(source).not.toMatch(/\bimport\s*\(/);
+
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+
+    const forbiddenSourcePatterns: readonly RegExp[] = [
+      /\bnode:fs\b/,
+      /\bfrom\s+["'](?:node:)?fs["']/,
+      /\bwriteFile\b/,
+      /\breadFile\b/,
+      /\bappendFile\b/,
+      /\bcreateWriteStream\b/,
+      /\bnode:child_process\b/,
+      /\bfetch\s*\(/,
+      /\bXMLHttpRequest\b/,
+      /\bWebSocket\b/,
+      /\bhttp\s*\./,
+      /\bhttps\s*\./,
+      /\bnet\s*\./,
+      /\bconsole\s*\./,
+      /\bprocess\s*\./,
+      /\bsetInterval\s*\(/,
+      /\bsetTimeout\s*\(/,
+      /\blocalStorage\b/,
+      /\bsessionStorage\b/,
+      /\bindexedDB\b/,
+      /\bJSON\s*\./,
       /\btelemetry\b/i,
     ];
     for (const pattern of forbiddenSourcePatterns) {
