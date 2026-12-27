@@ -62,7 +62,11 @@ fn with_engine<T>(
         let pool = sqlx::PgPool::connect(&prerequisites.database_url)
             .await
             .map_err(|error| EngineError::Failed(format!("database connection failed: {error}")))?;
-        let engine = Engine::new(pool.clone(), &prerequisites.root, &prerequisites.repository);
+        let disjoint_merge_queue = std::env::var("MAMBO_MERGE_QUEUE_DISJOINT")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let engine = Engine::new(pool.clone(), &prerequisites.root, &prerequisites.repository)
+            .map(|engine| engine.with_disjoint_merge_queue(disjoint_merge_queue));
         let result = match engine {
             Ok(engine) => call(&engine).await,
             Err(error) => Err(error),

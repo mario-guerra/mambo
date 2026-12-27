@@ -433,6 +433,49 @@ pub fn merge_commit(
     Ok(commit)
 }
 
+/// Builds a two-parent 3-way merge commit whose tree is computed by
+/// `git merge-tree --write-tree base head` (pure object-store 3-way merge,
+/// failing closed on any conflict). Parent 1 is `base` (current target head)
+/// and parent 2 is `head` (publication head), so `revert_merge_commit`
+/// (`-m 1`) restores `base` identically.
+pub fn three_way_merge_commit(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    bot_name: &str,
+    bot_email: &str,
+    message: &str,
+    timestamp: &str,
+) -> Result<String, GitError> {
+    let out = run_git(dir, &["merge-tree", "--write-tree", base, head], &[], None)?;
+    let tree = out.lines().next().unwrap_or_default().trim().to_owned();
+    if tree.len() != 40 || !tree.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(GitError(format!(
+            "merge-tree produced invalid tree {tree:?}"
+        )));
+    }
+    let identity = [
+        ("GIT_AUTHOR_NAME", bot_name),
+        ("GIT_AUTHOR_EMAIL", bot_email),
+        ("GIT_AUTHOR_DATE", timestamp),
+        ("GIT_COMMITTER_NAME", bot_name),
+        ("GIT_COMMITTER_EMAIL", bot_email),
+        ("GIT_COMMITTER_DATE", timestamp),
+    ];
+    let commit = run_git(
+        dir,
+        &["commit-tree", &tree, "-p", base, "-p", head, "-m", message],
+        &identity,
+        None,
+    )?
+    .trim()
+    .to_owned();
+    if commit.len() != 40 {
+        return Err(GitError(format!("commit-tree produced {commit:?}")));
+    }
+    Ok(commit)
+}
+
 /// Reverts a merge commit created by [`merge_commit`] (SALSA-3-26).
 ///
 /// The revert commit's tree is the merge's *first parent's* tree — the
@@ -987,5 +1030,92 @@ mod tests {
         )
         .unwrap_err();
         assert!(!error.0.contains("ghs_redactme123"));
+    }
+
+    #[test]
+    fn three_way_merge_commit_merges_disjoint_branches_and_fails_closed_on_conflict() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo).unwrap();
+        let git = |args: &[&str]| {
+            run_git(
+                &repo,
+                args,
+                &[
+                    ("GIT_AUTHOR_NAME", "t"),
+                    ("GIT_AUTHOR_EMAIL", "t@t"),
+                    ("GIT_COMMITTER_NAME", "t"),
+                    ("GIT_COMMITTER_EMAIL", "t@t"),
+                ],
+                None,
+            )
+            .unwrap()
+        };
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-m", "base"]);
+        let base = rev_parse(&repo, "HEAD").unwrap();
+
+        // Branch 1 (drifted main): adds drift.txt.
+        std::fs::write(repo.join("drift.txt"), "drifted\n").unwrap();
+        git(&["add", "drift.txt"]);
+        git(&["commit", "-m", "drift"]);
+        let drift = rev_parse(&repo, "HEAD").unwrap();
+
+        // Branch 2 (publication from base): adds published.txt.
+        git(&["checkout", "-b", "pub", &base]);
+        std::fs::write(repo.join("published.txt"), "published\n").unwrap();
+        git(&["add", "published.txt"]);
+        git(&["commit", "-m", "pub"]);
+        let pub_head = rev_parse(&repo, "HEAD").unwrap();
+
+        let merged = three_way_merge_commit(
+            &repo,
+            &drift,
+            &pub_head,
+            "mambo-bot",
+            "bot@mambo",
+            "disjoint merge",
+            "1700000000 +0000",
+        )
+        .expect("disjoint branches merge cleanly");
+
+        // Both sides are preserved verbatim in the merged tree.
+        assert_eq!(
+            tree_entry(&repo, &merged, "drift.txt").unwrap(),
+            tree_entry(&repo, &drift, "drift.txt").unwrap()
+        );
+        assert_eq!(
+            tree_entry(&repo, &merged, "published.txt").unwrap(),
+            tree_entry(&repo, &pub_head, "published.txt").unwrap()
+        );
+
+        // Conflicting edit on shared.txt fails closed.
+        git(&["checkout", "-b", "conflict-a", &base]);
+        std::fs::write(repo.join("shared.txt"), "side a\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-m", "a"]);
+        let ca = rev_parse(&repo, "HEAD").unwrap();
+
+        git(&["checkout", "-b", "conflict-b", &base]);
+        std::fs::write(repo.join("shared.txt"), "side b\n").unwrap();
+        git(&["add", "shared.txt"]);
+        git(&["commit", "-m", "b"]);
+        let cb = rev_parse(&repo, "HEAD").unwrap();
+
+        assert!(
+            three_way_merge_commit(
+                &repo,
+                &ca,
+                &cb,
+                "mambo-bot",
+                "bot@mambo",
+                "conflict",
+                "1700000000 +0000",
+            )
+            .is_err(),
+            "conflicting edits must fail closed"
+        );
     }
 }

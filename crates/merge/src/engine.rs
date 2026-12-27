@@ -94,6 +94,7 @@ pub struct Engine {
     root: PathBuf,
     repository: PathBuf,
     bars: MergeBars,
+    allow_disjoint_base_drift: bool,
 }
 
 /// The facts read out of the target repository for one request.
@@ -121,7 +122,18 @@ impl Engine {
             root: root.to_path_buf(),
             repository: repository.to_path_buf(),
             bars,
+            allow_disjoint_base_drift: false,
         })
+    }
+
+    /// Enables serial merge-queue advancement when the target branch has
+    /// advanced past `pinned_base` exclusively on paths disjoint from the
+    /// publication's delta (still fails closed on any overlap, non-ancestor
+    /// history rewrite, or post-merge tree mismatch).
+    #[must_use]
+    pub const fn with_disjoint_merge_queue(mut self, enabled: bool) -> Self {
+        self.allow_disjoint_base_drift = enabled;
+        self
     }
 
     /// The loaded bar.
@@ -405,6 +417,31 @@ impl Engine {
                     execution_refusal: None,
                 });
             }
+            if self.allow_disjoint_base_drift
+                && let Some(facts) = self.perform_disjoint_merge(&decided, now)?
+            {
+                let mut verdict = decided.verdict.clone();
+                verdict.reasons.push(format!(
+                    "merge.disjoint-base-merge:{}..{}",
+                    decided.pinned_base, decided.target_head
+                ));
+                let merge_envelope = record::merge_envelope(
+                    &decided.terminal,
+                    &verdict,
+                    &facts,
+                    decided.ci_green,
+                    now,
+                );
+                let (merge_seq, _) = self.append(&merge_envelope).await?;
+                return Ok(MergeReport {
+                    verdict,
+                    verdict_seq,
+                    merged: Some(facts),
+                    merge_seq: Some(merge_seq),
+                    track_record: decided.track_record,
+                    execution_refusal: None,
+                });
+            }
             let detail = format!(
                 "publication {} was built on base {}, but {} is now at {}; republish against the \
                  current head",
@@ -508,6 +545,115 @@ impl Engine {
             changed_paths: decided.changed_paths.clone(),
             redeploy_obligations: self.bars.redeploy_obligations(&decided.changed_paths),
         })
+    }
+
+    /// Serial merge-queue 3-way merge for bounded DAG concurrency: when
+    /// `target_head` has advanced strictly forward from `pinned_base`
+    /// (`is_ancestor`) and `changed_paths(pinned_base..target_head)` is
+    /// completely disjoint from `decided.changed_paths`, performs a pure
+    /// object-store 3-way merge (`git merge-tree --write-tree`), verifies
+    /// every path from both sides is preserved verbatim in the resulting
+    /// tree, and pushes the merge commit. Returns `Ok(None)` on any overlap
+    /// or non-ancestor drift so the caller falls through to `merge.base-drift`.
+    fn perform_disjoint_merge(
+        &self,
+        decided: &Decided,
+        now: DateTime<Utc>,
+    ) -> Result<Option<MergeFacts>, EngineError> {
+        let remote = self.repository.to_string_lossy().into_owned();
+        let branch = self.bars.target_branch().to_owned();
+        let work = tempfile::tempdir().map_err(|error| failed(error.to_string()))?;
+        gitwork::init_repo(work.path()).map_err(|error| failed(error.to_string()))?;
+        gitwork::fetch(work.path(), &remote, &format!("refs/heads/{branch}"), None)
+            .map_err(|error| failed(error.to_string()))?;
+        let publication = publication_branch(decided.request_id);
+        gitwork::fetch(
+            work.path(),
+            &remote,
+            &format!("refs/heads/{publication}"),
+            None,
+        )
+        .map_err(|error| failed(error.to_string()))?;
+
+        if !gitwork::is_ancestor(work.path(), &decided.pinned_base, &decided.target_head)
+            .map_err(|error| failed(error.to_string()))?
+        {
+            return Ok(None);
+        }
+        let drift_paths =
+            gitwork::changed_paths(work.path(), &decided.pinned_base, &decided.target_head)
+                .map_err(|error| failed(error.to_string()))?;
+        if drift_paths.is_empty() || decided.changed_paths.is_empty() {
+            return Ok(None);
+        }
+        let pub_set: std::collections::BTreeSet<&str> =
+            decided.changed_paths.iter().map(String::as_str).collect();
+        if drift_paths
+            .iter()
+            .any(|path| pub_set.contains(path.as_str()))
+        {
+            return Ok(None);
+        }
+
+        let message = format!(
+            "Merge publication for request {} ({})\n\nResult tree: {}\nVerdict: {}\nBars: {}\nDisjoint base merge: {}..{}",
+            decided.request_id,
+            publication,
+            decided.result_tree_digest,
+            decided.verdict.verdict_digest,
+            decided.verdict.bars_digest,
+            decided.pinned_base,
+            decided.target_head,
+        );
+        let timestamp = format!("{} +0000", now.timestamp());
+        let merge = gitwork::three_way_merge_commit(
+            work.path(),
+            &decided.target_head,
+            &decided.publication_head,
+            LOCAL_BOT_NAME,
+            LOCAL_BOT_EMAIL,
+            &message,
+            &timestamp,
+        )
+        .map_err(|error| failed(error.to_string()))?;
+
+        for path in &decided.changed_paths {
+            let published = gitwork::tree_entry(work.path(), &decided.publication_head, path)
+                .map_err(|error| failed(error.to_string()))?;
+            let landed = gitwork::tree_entry(work.path(), &merge, path)
+                .map_err(|error| failed(error.to_string()))?;
+            if published != landed {
+                return Err(failed(format!(
+                    "disjoint merge altered published path {path}: expected {published:?}, got {landed:?}"
+                )));
+            }
+        }
+        for path in &drift_paths {
+            let drifted = gitwork::tree_entry(work.path(), &decided.target_head, path)
+                .map_err(|error| failed(error.to_string()))?;
+            let landed = gitwork::tree_entry(work.path(), &merge, path)
+                .map_err(|error| failed(error.to_string()))?;
+            if drifted != landed {
+                return Err(failed(format!(
+                    "disjoint merge altered drifted path {path}: expected {drifted:?}, got {landed:?}"
+                )));
+            }
+        }
+
+        let merged_tree =
+            gitwork::tree_of(work.path(), &merge).map_err(|error| failed(error.to_string()))?;
+        gitwork::push_commit(work.path(), &remote, &merge, &branch, None)
+            .map_err(|error| failed(error.to_string()))?;
+        Ok(Some(MergeFacts {
+            merge_commit: merge,
+            publication_head: decided.publication_head.clone(),
+            target_branch: branch,
+            target: decided.publication.target.as_str().to_owned(),
+            merged_tree,
+            result_tree_digest: decided.result_tree_digest.clone(),
+            changed_paths: decided.changed_paths.clone(),
+            redeploy_obligations: self.bars.redeploy_obligations(&decided.changed_paths),
+        }))
     }
 
     /// Detects and verifies a merge the operator already performed
@@ -693,7 +839,21 @@ impl Engine {
         // workflow, in which case the approval releases the *record* of
         // that merge instead of performing a second one.
         let adopted = if decided.pinned_base != decided.target_head {
-            let Some(facts) = self.adopt_operator_merge(&decided)? else {
+            if let Some(facts) = self.adopt_operator_merge(&decided)? {
+                decided.verdict.reasons.push(format!(
+                    "merge.adopted-operator-merge:{}",
+                    facts.merge_commit
+                ));
+                Some(facts)
+            } else if self.allow_disjoint_base_drift
+                && let Some(facts) = self.perform_disjoint_merge(&decided, now)?
+            {
+                decided.verdict.reasons.push(format!(
+                    "merge.disjoint-base-merge:{}..{}",
+                    decided.pinned_base, decided.target_head
+                ));
+                Some(facts)
+            } else {
                 return Err(refused(format!(
                     "approval {approval_id} is consumed but the merge refused: publication {} was \
                      built on base {}, which is no longer the head of {}",
@@ -701,12 +861,7 @@ impl Engine {
                     decided.pinned_base,
                     self.bars.target_branch()
                 )));
-            };
-            decided.verdict.reasons.push(format!(
-                "merge.adopted-operator-merge:{}",
-                facts.merge_commit
-            ));
-            Some(facts)
+            }
         } else {
             None
         };

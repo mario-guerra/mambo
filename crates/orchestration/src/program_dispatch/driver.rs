@@ -173,10 +173,11 @@ pub async fn program_dispatch_step_with_autonomy(
 }
 
 /// Default and maximum bounded DAG concurrency for `program_dispatch`.
-/// Clamped to `1..=2` so independent disjoint tickets overlap planning and
-/// execution without starving laptop Docker Desktop RAM/CPU.
+/// Defaults to `2` (safe for heavy Rust builds on a laptop); configurable up
+/// to `4` via `MAMBO_PROGRAM_MAX_CONCURRENCY` for lightweight TS/Next.js epics
+/// whose sandboxes spend most of their wall time waiting on LLM HTTP responses.
 const DEFAULT_PROGRAM_MAX_CONCURRENCY: usize = 2;
-const HARD_CAP_PROGRAM_MAX_CONCURRENCY: usize = 2;
+const HARD_CAP_PROGRAM_MAX_CONCURRENCY: usize = 4;
 
 fn program_max_concurrency() -> usize {
     std::env::var("MAMBO_PROGRAM_MAX_CONCURRENCY")

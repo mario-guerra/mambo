@@ -294,7 +294,16 @@ pub fn decomposition_instruction(
          in an earlier route ticket MUST be wired by the ticket that introduces them \
          or by the final integration ticket. Browser E2E tests MUST navigate to the \
          real application entry point (`/`) rather than only a synthetic test-harness \
-         page.{}",
+         page.\n\
+         - CONTRACT-FIRST FAN-OUT: whenever the program DAG fans out into two or \
+         more parallel lanes, their common upstream foundation ticket MUST commit \
+         every cross-lane type, closed enum, API request/response envelope, error \
+         code, exported seam signature, and canonical golden fixture into a \
+         dedicated shared contracts module (such as `lib/contracts/` or \
+         `crates/contracts/`) BEFORE any parallel lane starts. Downstream parallel \
+         tickets MUST import those contract types and golden fixtures verbatim, \
+         MUST NOT redeclare shared seam types locally, and MUST NOT modify the \
+         shared contracts module during parallel fan-out.{}",
         sandbox::committed_toolchain().planning_prompt_block()
     );
     if !named_invariants.is_empty() {
@@ -3194,8 +3203,9 @@ None. The widget fixture stubs no external boundary.
             None,
         );
         assert!(!instruction.contains("INVARIANT STAMPING"));
+        assert!(instruction.contains("CONTRACT-FIRST FAN-OUT"));
         assert!(instruction.ends_with(&format!(
-            "page.{}",
+            "parallel fan-out.{}",
             sandbox::committed_toolchain().planning_prompt_block()
         )));
     }
