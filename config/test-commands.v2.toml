@@ -126,3 +126,28 @@ cwd = "products/video-call-evaluation-v4"
 [[repositories."mario-guerra/mambo".commands]]
 argv = ["pnpm", "run", "lint"]
 cwd = "products/video-call-evaluation-v4"
+
+# video-call-evaluation-v5 (program 01a2b8f8-e483-73de-8b1b-ec28a3167381 /
+# MAMBO-57569-01-F1): four product commands registered by the foundation
+# ticket, install first so every build/test/lint run starts from the locked
+# dependency set. The product root owns its pnpm-lock.yaml and resolves its
+# dependencies deterministically via `pnpm install --frozen-lockfile
+# --ignore-workspace`; `--ignore-workspace` keeps the install from walking
+# out of the product root and creating workspace artifacts above it. `test`
+# runs the committed Vitest suite only and needs no browser.
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "install", "--frozen-lockfile", "--ignore-workspace"]
+cwd = "products/video-call-evaluation-v5"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "build"]
+cwd = "products/video-call-evaluation-v5"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "test"]
+cwd = "products/video-call-evaluation-v5"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "lint"]
+cwd = "products/video-call-evaluation-v5"
