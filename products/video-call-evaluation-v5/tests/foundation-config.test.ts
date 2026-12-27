@@ -177,7 +177,12 @@ describe("placeholder entry point", () => {
   });
 
   it("ships no api route handlers", async () => {
-    expect(await findRouteHandlers(APP_ROOT)).toEqual([]);
+    // Foundation pinned the placeholder shell with no route handlers. The
+    // A1 readiness lane (MAMBO-57569-02-F2) adds exactly one route; any other
+    // route handler is still rejected.
+    expect(await findRouteHandlers(APP_ROOT)).toEqual([
+      "app/api/readiness/route.ts",
+    ]);
   });
 });
 
