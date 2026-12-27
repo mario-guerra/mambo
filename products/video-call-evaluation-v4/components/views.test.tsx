@@ -87,7 +87,16 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ReadinessDecision, SourceState } from "../lib/contracts";
+import type { LimitView, ReadinessDecision, SourceState } from "../lib/contracts";
+import type {
+  ConnectionState,
+  InterviewSourceKind,
+} from "./interview/InterviewView";
+import {
+  connectionStateLabel,
+  formatInterviewClock,
+  InterviewView,
+} from "./interview/InterviewView";
 import type { SetupSelection, SetupSourceKind } from "./setup/SetupView";
 import { SetupView } from "./setup/SetupView";
 import type { FailureSurface, NextActionKind } from "./states/StateView";
@@ -1202,6 +1211,465 @@ describe("SetupView", () => {
       fireEvent.click(
         screen.getByRole("button", { name: "Enable microphone" }),
       ),
+    ).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MAMBO-4752-11-F3 — active interview view, warnings, and end action
+//
+// Verified against the pinned-base tree 9b70bac:
+// - `lib/contracts/index.ts:124-131` declares `LimitView` with
+//   `elapsedSeconds`, `durationSeconds`, `trustedSpendDollars`,
+//   `spendCapDollars` and `warning: "none" | "time" | "spend" | "both"`;
+//   `lib/spend/authority.ts:319` formats participant-facing dollars as
+//   dollar-only strings, so the view prints them verbatim.
+// - `lib/contracts/index.ts:134-141` declares the closed seven-value
+//   `SourceState` union; `components/states/StateView.tsx:140-146` exports
+//   `sourceStateLabel`, which these suites exercise through the production
+//   `InterviewView`.
+// - Connection vocabulary `"not_started" | "connected" | "degraded" | "lost"`
+//   is the committed repository vocabulary
+//   (`docs/tickets/01a2a939-049d-7552-bbe7-640ad83af06a/spec.md:252`).
+// - Epic `docs/epics/MAMBO-E-03-rehearsal-v4.md:114-115` requires the active
+//   view to show authoritative elapsed time, duration bound, trusted spend and
+//   cap in dollars, source state, warning state, connection state and end
+//   action, with the 80% warning visible and accessibly announced; AC-14 at
+//   `:235` and AC-21 at `:242`.
+// - `vitest.config.ts:28` collects `components/**/*.test.{ts,tsx}`, so this
+//   suite runs under the registered `pnpm run test`.
+// ---------------------------------------------------------------------------
+
+function limitView(overrides: Partial<LimitView> = {}): LimitView {
+  return {
+    elapsedSeconds: 125,
+    durationSeconds: 600,
+    trustedSpendDollars: "$0.42",
+    spendCapDollars: "$3",
+    inFlightAttributableDollars: "$0",
+    warning: "none",
+    cutoffReached: false,
+    ...overrides,
+  };
+}
+
+function interviewSourceStates(
+  overrides: Partial<Record<InterviewSourceKind, SourceState>> = {},
+): Record<InterviewSourceKind, SourceState> {
+  return {
+    microphone: "active",
+    camera: "not_requested",
+    screen: "not_requested",
+    ...overrides,
+  };
+}
+
+function renderInterview(
+  overrides: {
+    limits?: Partial<LimitView>;
+    sourceStates?: Partial<Record<InterviewSourceKind, SourceState>>;
+    connectionState?: ConnectionState;
+    endAllowed?: boolean;
+    onEnd?: () => void;
+  } = {},
+) {
+  return render(
+    <InterviewView
+      limits={limitView(overrides.limits)}
+      sourceStates={interviewSourceStates(overrides.sourceStates)}
+      connectionState={overrides.connectionState ?? "connected"}
+      endAllowed={overrides.endAllowed ?? true}
+      onEnd={overrides.onEnd}
+    />,
+  );
+}
+
+const ALL_CONNECTION_STATES: readonly ConnectionState[] = [
+  "not_started",
+  "connected",
+  "degraded",
+  "lost",
+];
+
+describe("InterviewView", () => {
+  it("renders supplied elapsed and duration as mm:ss from supplied seconds only", () => {
+    const { container } = renderInterview({
+      limits: { elapsedSeconds: 125, durationSeconds: 600 },
+    });
+
+    expect(
+      container.querySelector("[data-elapsed-seconds]")?.textContent,
+    ).toBe("02:05");
+    expect(
+      container.querySelector("[data-duration-seconds]")?.textContent,
+    ).toBe("10:00");
+    expect(
+      container
+        .querySelector("[data-elapsed-seconds]")
+        ?.getAttribute("data-elapsed-seconds"),
+    ).toBe("125");
+    expect(
+      container
+        .querySelector("[data-duration-seconds]")
+        ?.getAttribute("data-duration-seconds"),
+    ).toBe("600");
+  });
+
+  it("formats boundary supplied seconds as mm:ss and fails closed on unusable values", () => {
+    const cases: ReadonlyArray<readonly [number, string]> = [
+      [0, "00:00"],
+      [59, "00:59"],
+      [60, "01:00"],
+      [899, "14:59"],
+      [900, "15:00"],
+      [3600, "60:00"],
+      [-1, "--:--"],
+      [Number.NaN, "--:--"],
+      [Number.POSITIVE_INFINITY, "--:--"],
+    ];
+
+    for (const [seconds, expected] of cases) {
+      expect(formatInterviewClock(seconds)).toBe(expected);
+      const { container, unmount } = renderInterview({
+        limits: { elapsedSeconds: seconds, durationSeconds: seconds },
+      });
+      expect(
+        container.querySelector("[data-elapsed-seconds]")?.textContent,
+      ).toBe(expected);
+      expect(
+        container.querySelector("[data-duration-seconds]")?.textContent,
+      ).toBe(expected);
+      unmount();
+    }
+  });
+
+  it("renders trusted spend and spend cap verbatim in supplied dollars", () => {
+    const { container } = renderInterview({
+      limits: { trustedSpendDollars: "$1.42", spendCapDollars: "$5" },
+    });
+
+    expect(container.querySelector("[data-trusted-spend]")?.textContent).toBe(
+      "$1.42",
+    );
+    expect(container.querySelector("[data-spend-cap]")?.textContent).toBe("$5");
+    // No cent-reformatted or unit-converted duplicate is introduced.
+    expect(container.textContent).not.toContain("142");
+    expect(container.textContent).not.toContain("cents");
+  });
+
+  it("renders inconsistent dollar amounts verbatim without clamping or recomputing", () => {
+    const { container } = renderInterview({
+      limits: {
+        trustedSpendDollars: "$4.99",
+        spendCapDollars: "$1",
+        warning: "none",
+      },
+    });
+
+    expect(container.querySelector("[data-trusted-spend]")?.textContent).toBe(
+      "$4.99",
+    );
+    expect(container.querySelector("[data-spend-cap]")?.textContent).toBe("$1");
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("fails closed when a supplied dollar amount is empty or not a string", () => {
+    const empty = renderInterview({
+      limits: { trustedSpendDollars: "   ", spendCapDollars: "$3" },
+    });
+    expect(
+      empty.container.querySelector("[data-trusted-spend]")?.textContent,
+    ).toBe("Unavailable");
+    expect(empty.container.querySelector("[data-spend-cap]")?.textContent).toBe(
+      "$3",
+    );
+    empty.unmount();
+
+    const malformed = render(
+      <InterviewView
+        limits={
+          limitView({
+            spendCapDollars: null as unknown as string,
+          })
+        }
+        sourceStates={interviewSourceStates()}
+        connectionState="connected"
+        endAllowed
+      />,
+    );
+    expect(
+      malformed.container.querySelector("[data-spend-cap]")?.textContent,
+    ).toBe("Unavailable");
+  });
+
+  it("derives no warning from elapsed time or spend when the supplied warning is none", () => {
+    const { container } = renderInterview({
+      limits: {
+        elapsedSeconds: 599,
+        durationSeconds: 600,
+        trustedSpendDollars: "$2.99",
+        spendCapDollars: "$3",
+        warning: "none",
+        cutoffReached: true,
+      },
+    });
+
+    // 99.8% elapsed and 99.7% spend would cross the 80% threshold, yet the
+    // supplied "none" warning is consumed verbatim and nothing is announced.
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(
+      container.querySelector('[aria-label="Session limit warning"]'),
+    ).toBeNull();
+    expect(container.textContent).not.toContain("approaching");
+  });
+
+  it("announces a supplied warning even when elapsed time and spend are zero", () => {
+    renderInterview({
+      limits: {
+        elapsedSeconds: 0,
+        durationSeconds: 900,
+        trustedSpendDollars: "$0",
+        spendCapDollars: "$5",
+        warning: "both",
+      },
+    });
+
+    const region = screen.getByRole("status");
+    expect(region.textContent).toContain(
+      "Time is approaching the session duration limit.",
+    );
+    expect(region.textContent).toContain(
+      "Spend is approaching the session spend cap.",
+    );
+  });
+
+  it("renders the time warning visibly and in an accessible live region", () => {
+    renderInterview({ limits: { warning: "time" } });
+
+    const region = screen.getByRole("status", {
+      name: "Session limit warning",
+    });
+    expect(region.getAttribute("aria-live")).toBe("polite");
+    expect(region.getAttribute("aria-atomic")).toBe("true");
+    expect(region.getAttribute("data-warning")).toBe("time");
+    expect(region.textContent).toContain(
+      "Time is approaching the session duration limit.",
+    );
+    expect(region.textContent).not.toContain(
+      "Spend is approaching the session spend cap.",
+    );
+  });
+
+  it("renders the spend warning visibly and in an accessible live region", () => {
+    renderInterview({ limits: { warning: "spend" } });
+
+    const region = screen.getByRole("status", {
+      name: "Session limit warning",
+    });
+    expect(region.getAttribute("aria-live")).toBe("polite");
+    expect(region.getAttribute("data-warning")).toBe("spend");
+    expect(region.textContent).toContain(
+      "Spend is approaching the session spend cap.",
+    );
+    expect(region.textContent).not.toContain(
+      "Time is approaching the session duration limit.",
+    );
+  });
+
+  it("renders both warning messages for the both warning state", () => {
+    renderInterview({ limits: { warning: "both" } });
+
+    const region = screen.getByRole("status", {
+      name: "Session limit warning",
+    });
+    expect(region.getAttribute("data-warning")).toBe("both");
+    expect(within(region).getAllByRole("listitem")).toHaveLength(2);
+  });
+
+  it("renders no warning content when the warning state is none", () => {
+    const { container } = renderInterview({ limits: { warning: "none" } });
+
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(container.querySelector("[data-warning]")).toBeNull();
+    expect(container.textContent).not.toContain("approaching");
+  });
+
+  it("fails closed for an unrecognized runtime warning state", () => {
+    renderInterview({
+      limits: { warning: "reserved" as unknown as LimitView["warning"] },
+    });
+
+    const region = screen.getByRole("status", {
+      name: "Session limit warning",
+    });
+    expect(region.getAttribute("data-warning")).toBe("reserved");
+    expect(region.textContent).toContain(
+      "The supplied limit warning state is not one of the declared warning states.",
+    );
+  });
+
+  it("renders every source status truthfully through the shared source-state mapping", () => {
+    for (const kind of ["microphone", "camera", "screen"] as const) {
+      for (const state of ALL_SOURCE_STATES) {
+        const { container, unmount } = renderInterview({
+          sourceStates: { [kind]: state },
+        });
+        const cell = container.querySelector(`[data-source-state="${kind}"]`);
+        expect(cell?.textContent).toBe(sourceStateLabel(state).label);
+        unmount();
+      }
+    }
+  });
+
+  it("renders distinct independent source statuses for microphone, camera, and screen", () => {
+    const { container } = renderInterview({
+      sourceStates: {
+        microphone: "active",
+        camera: "denied",
+        screen: "unavailable",
+      },
+    });
+
+    expect(
+      container.querySelector('[data-source-state="microphone"]')?.textContent,
+    ).toBe("Active");
+    expect(
+      container.querySelector('[data-source-state="camera"]')?.textContent,
+    ).toBe("Denied");
+    expect(
+      container.querySelector('[data-source-state="screen"]')?.textContent,
+    ).toBe("Unavailable");
+  });
+
+  it("fails closed for an unrecognized runtime source state", () => {
+    const { container } = renderInterview({
+      sourceStates: {
+        microphone: "transmitting" as unknown as SourceState,
+      },
+    });
+
+    expect(
+      container.querySelector('[data-source-state="microphone"]')?.textContent,
+    ).toBe("Unknown");
+  });
+
+  it("renders each declared connection state truthfully and fails closed on unknown", () => {
+    for (const state of ALL_CONNECTION_STATES) {
+      const { container, unmount } = renderInterview({
+        connectionState: state,
+      });
+      expect(
+        container.querySelector("[data-connection-state]")?.textContent,
+      ).toBe(connectionStateLabel(state));
+      expect(
+        container.querySelector("[data-connection]")?.getAttribute(
+          "data-connection",
+        ),
+      ).toBe(state);
+      unmount();
+    }
+
+    const { container } = renderInterview({
+      connectionState: "half_open" as unknown as ConnectionState,
+    });
+    expect(
+      container.querySelector("[data-connection-state]")?.textContent,
+    ).toBe("Unknown");
+    expect(
+      container.querySelector("[data-connection]")?.getAttribute(
+        "data-connection",
+      ),
+    ).toBe("half_open");
+  });
+
+  it("enables the End action only when endAllowed is true and invokes onEnd", () => {
+    const onEnd = vi.fn();
+    renderInterview({ endAllowed: true, onEnd });
+    const enabled = screen.getByRole("button", {
+      name: "End interview",
+    }) as HTMLButtonElement;
+    expect(enabled.disabled).toBe(false);
+    fireEvent.click(enabled);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("disables the End action when endAllowed is false and does not invoke onEnd", () => {
+    const onEnd = vi.fn();
+    renderInterview({ endAllowed: false, onEnd });
+    const disabled = screen.getByRole("button", {
+      name: "End interview",
+    }) as HTMLButtonElement;
+    expect(disabled.disabled).toBe(true);
+    fireEvent.click(disabled);
+    expect(onEnd).not.toHaveBeenCalled();
+  });
+
+  it("does not derive the End gate from limits, warnings, or cutoff state", () => {
+    const onEnd = vi.fn();
+    // Expired-looking limits with an authoritative false gate stay disabled.
+    const blocked = renderInterview({
+      limits: {
+        elapsedSeconds: 900,
+        durationSeconds: 900,
+        trustedSpendDollars: "$3",
+        spendCapDollars: "$3",
+        warning: "both",
+        cutoffReached: true,
+      },
+      endAllowed: false,
+      onEnd,
+    });
+    expect(
+      blocked.container.querySelector("[data-end-action]")?.hasAttribute("disabled"),
+    ).toBe(true);
+    expect(onEnd).not.toHaveBeenCalled();
+    blocked.unmount();
+
+    // Fresh limits with an authoritative true gate are enabled.
+    const allowed = renderInterview({
+      limits: {
+        elapsedSeconds: 0,
+        durationSeconds: 900,
+        trustedSpendDollars: "$0",
+        spendCapDollars: "$5",
+        warning: "none",
+        cutoffReached: false,
+      },
+      endAllowed: true,
+    });
+    expect(
+      allowed.container
+        .querySelector("[data-end-action]")
+        ?.hasAttribute("disabled"),
+    ).toBe(false);
+  });
+
+  it("treats a non-boolean endAllowed as not allowed and tolerates an omitted handler", () => {
+    const onEnd = vi.fn();
+    const { container, unmount } = render(
+      <InterviewView
+        limits={limitView()}
+        sourceStates={interviewSourceStates()}
+        connectionState="connected"
+        endAllowed={undefined as unknown as boolean}
+        onEnd={onEnd}
+      />,
+    );
+    expect(
+      container.querySelector("[data-end-action]")?.hasAttribute("disabled"),
+    ).toBe(true);
+    unmount();
+
+    render(
+      <InterviewView
+        limits={limitView()}
+        sourceStates={interviewSourceStates()}
+        connectionState="connected"
+        endAllowed
+      />,
+    );
+    expect(() =>
+      fireEvent.click(screen.getByRole("button", { name: "End interview" })),
     ).not.toThrow();
   });
 });
