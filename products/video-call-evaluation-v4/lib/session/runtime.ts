@@ -61,6 +61,20 @@ export const SNAPSHOT_ROUTE_TEST_SEAMS_GLOBAL_KEYS: readonly string[] =
     "__MAMBO_4752_RECOVERY_SNAPSHOT_ROUTE_TEST_SEAMS__",
   ]);
 
+/**
+ * Route-local test-seam keys installed by the C14 retrieval route suites
+ * (report and evidence retrieval). The shared server clock honors these keys
+ * alongside the recovery/snapshot/create/lifecycle route seams so an injected
+ * deterministic instant drives C4 session expiry and retention expiry alike.
+ */
+export const RETRIEVAL_ROUTE_TEST_SEAMS_GLOBAL_KEYS: readonly string[] =
+  Object.freeze([
+    "__MAMBO_4752_RETRIEVAL_TEST_SEAMS__",
+    "__MAMBO_4752_RETRIEVAL_ROUTE_TEST_SEAMS__",
+    "__MAMBO_4752_RETENTION_TEST_SEAMS__",
+    "__MAMBO_4752_RETENTION_ROUTE_TEST_SEAMS__",
+  ]);
+
 /** Fixed-window recovery attempts used by the shared recovery authority. */
 const SHARED_RECOVERY_RATE_LIMIT_MAX_ATTEMPTS = 10;
 
@@ -144,6 +158,7 @@ export function runtimeNowMs(): number {
   return (
     readSeamNowMsFromKeys(RECOVERY_ROUTE_TEST_SEAMS_GLOBAL_KEYS) ??
     readSeamNowMsFromKeys(SNAPSHOT_ROUTE_TEST_SEAMS_GLOBAL_KEYS) ??
+    readSeamNowMsFromKeys(RETRIEVAL_ROUTE_TEST_SEAMS_GLOBAL_KEYS) ??
     readSeamNowMs(CREATE_ROUTE_TEST_SEAMS_GLOBAL_KEY) ??
     readSeamNowMs(LIFECYCLE_ROUTE_TEST_SEAMS_GLOBAL_KEY) ??
     Date.now()
