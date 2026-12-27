@@ -88,6 +88,8 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ReadinessDecision, SourceState } from "../lib/contracts";
+import type { SetupSelection, SetupSourceKind } from "./setup/SetupView";
+import { SetupView } from "./setup/SetupView";
 import type { FailureSurface, NextActionKind } from "./states/StateView";
 import { sourceStateLabel, StateView } from "./states/StateView";
 
@@ -590,6 +592,616 @@ describe("StateView next-action wiring", () => {
     render(<StateView surface={{ surface: "connection_lost" }} />);
     expect(() =>
       fireEvent.click(screen.getByRole("button", { name: "Retry connection" })),
+    ).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MAMBO-4752-11-F2 — participant setup view and readiness gate
+//
+// Verified against the pinned-base tree 49df257:
+// - `lib/contracts/index.ts:57-64` declares `CreateSessionRequest` with
+//   `durationMinutes: 5 | 10 | 15` (`:59`), `spendCapDollars: 1 | 2 | 3 | 4 |
+//   5` (`:60`), optional `presetId?: string` (`:61`), `topic: string` (`:62`)
+//   and `sourceSelection: { camera: boolean; screen: boolean }` (`:63`);
+//   `docs/tickets/01a2a98d-6aac-7612-868b-8798da0bc650/spec.md:283-289`
+//   documents defaults 10 minutes and $3 and a required microphone.
+// - `lib/contracts/index.ts:38-55` declares `ReadinessDecision` with
+//   `capturePermitted` at `:42` and `reasonCodes` at `:43`;
+//   `components/states/StateView.tsx:140-146` exports `sourceStateLabel` and
+//   `:280-302` renders the supplied reason codes for `provider_blocked`.
+// - Epic `docs/epics/MAMBO-E-03-rehearsal-v4.md:50` requires the disclosure
+//   items and ordering; AC-02 at `:223` requires disclosure before enabled
+//   capture controls with independent microphone/camera/screen; AC-29 at
+//   `:250` fixes the choices and dollar-only dollars.
+// - `vitest.config.ts:28` collects `components/**/*.test.{ts,tsx}`; these
+//   suites exercise the production `SetupView` with stubbed authoritative
+//   readiness and source states and no new dependency.
+// ---------------------------------------------------------------------------
+
+function permittedReadiness(
+  overrides: Partial<ReadinessDecision> = {},
+): ReadinessDecision {
+  return readinessDecision({
+    state: "supported",
+    capturePermitted: true,
+    reasonCodes: ["READINESS_SUPPORTED"],
+    ...overrides,
+  });
+}
+
+function setupSourceStates(
+  overrides: Partial<Record<SetupSourceKind, SourceState>> = {},
+): Record<SetupSourceKind, SourceState> {
+  return {
+    microphone: "not_requested",
+    camera: "not_requested",
+    screen: "not_requested",
+    ...overrides,
+  };
+}
+
+function lastSelection(mock: {
+  mock: { calls: unknown[][] };
+}): SetupSelection {
+  const calls = mock.mock.calls;
+  return calls[calls.length - 1][0] as SetupSelection;
+}
+
+describe("SetupView", () => {
+  it("renders exactly the 5/10/15-minute duration choices with default 10", () => {
+    render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+      />,
+    );
+
+    const group = screen.getByRole("group", { name: "Duration" });
+    const radios = within(group).getAllByRole("radio") as HTMLInputElement[];
+    expect(radios).toHaveLength(3);
+    expect(radios.map((radio) => radio.value)).toEqual(["5", "10", "15"]);
+    expect(
+      radios.map((radio) =>
+        (radio.closest("label")?.textContent ?? "").trim(),
+      ),
+    ).toEqual(["5 minutes", "10 minutes", "15 minutes"]);
+    expect(radios.filter((radio) => radio.checked)).toHaveLength(1);
+    expect(radios.find((radio) => radio.checked)?.value).toBe("10");
+  });
+
+  it("renders exactly the $1-$5 spend-cap choices with default $3 in dollars only", () => {
+    const { container } = render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+      />,
+    );
+
+    const group = screen.getByRole("group", { name: "Spend cap (dollars)" });
+    const radios = within(group).getAllByRole("radio") as HTMLInputElement[];
+    expect(radios).toHaveLength(5);
+    expect(radios.map((radio) => radio.value)).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
+    const labels = radios.map((radio) =>
+      (radio.closest("label")?.textContent ?? "").trim(),
+    );
+    expect(labels).toEqual(["$1", "$2", "$3", "$4", "$5"]);
+    expect(radios.filter((radio) => radio.checked)).toHaveLength(1);
+    expect(radios.find((radio) => radio.checked)?.value).toBe("3");
+    expect(
+      (radios.find((radio) => radio.checked)?.closest("label")?.textContent ??
+        "").trim(),
+    ).toBe("$3");
+
+    const text = container.textContent ?? "";
+    expect(text).not.toMatch(/cent/i);
+    expect(text).not.toMatch(/¢/);
+    const dollarAmounts = text.match(/\$\d+(?:\.\d+)?/g) ?? [];
+    expect(new Set(dollarAmounts)).toEqual(
+      new Set(["$1", "$2", "$3", "$4", "$5"]),
+    );
+    expect(text).not.toMatch(/\$\d+\.\d+/);
+  });
+
+  it("honors a supplied initial selection and fails closed to defaults on malformed values", () => {
+    const first = render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+        initialSelection={{
+          topic: "architecture review",
+          presetId: "technical",
+          durationMinutes: 15,
+          spendCapDollars: 5,
+          sourceSelection: { camera: true, screen: true },
+        }}
+      />,
+    );
+    expect((screen.getByLabelText("Topic") as HTMLInputElement).value).toBe(
+      "architecture review",
+    );
+    expect(
+      (
+        screen.getByLabelText(
+          "Interview preset (optional)",
+        ) as HTMLInputElement
+      ).value,
+    ).toBe("technical");
+    expect(
+      (screen.getByRole("radio", { name: "15 minutes" }) as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("radio", { name: "$5" }) as HTMLInputElement).checked,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("checkbox", { name: /camera/i }) as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("checkbox", { name: /screen/i }) as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+    first.unmount();
+
+    render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+        initialSelection={{
+          durationMinutes: 7 as unknown as 10,
+          spendCapDollars: 9 as unknown as 3,
+          sourceSelection: { camera: "yes" as unknown as boolean },
+        }}
+      />,
+    );
+    expect(
+      (screen.getByRole("radio", { name: "10 minutes" }) as HTMLInputElement)
+        .checked,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("radio", { name: "$3" }) as HTMLInputElement).checked,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("checkbox", { name: /camera/i }) as HTMLInputElement)
+        .checked,
+    ).toBe(false);
+    expect(
+      (screen.getByRole("checkbox", { name: /screen/i }) as HTMLInputElement)
+        .checked,
+    ).toBe(false);
+  });
+
+  it("renders the disclosure region before every capture control in DOM order", () => {
+    for (const readiness of [
+      permittedReadiness(),
+      readinessDecision({
+        state: "blocked",
+        capturePermitted: false,
+        reasonCodes: ["SIG_INVALID"],
+      }),
+    ]) {
+      const { container, unmount } = render(
+        <SetupView
+          readiness={readiness}
+          sourceStates={setupSourceStates()}
+        />,
+      );
+      const disclosure = container.querySelector(
+        '[data-disclosure-region="true"]',
+      );
+      expect(disclosure).not.toBeNull();
+      const captureControls = Array.from(
+        container.querySelectorAll("[data-capture-control]"),
+      );
+      expect(captureControls).toHaveLength(3);
+      const selectionControls = Array.from(
+        container.querySelectorAll("[data-source-selection]"),
+      );
+      expect(selectionControls).toHaveLength(3);
+      for (const control of [...captureControls, ...selectionControls]) {
+        expect(disclosure?.contains(control)).toBe(false);
+        expect(
+          (disclosure as Element).compareDocumentPosition(control) &
+            Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+      }
+      unmount();
+    }
+  });
+
+  it("discloses every required setup item truthfully", () => {
+    const readiness = permittedReadiness({
+      binding: {
+        org: "org-fixture",
+        project: "project-fixture",
+        model: "model-fixture",
+        transportContract: "transport-fixture",
+      },
+      providerPosture: { summary: "provider-posture-fixture" },
+    });
+    const { container } = render(
+      <SetupView
+        readiness={readiness}
+        sourceStates={setupSourceStates()}
+      />,
+    );
+    const disclosure = container.querySelector(
+      '[data-disclosure-region="true"]',
+    );
+    const text = disclosure?.textContent ?? "";
+    expect(text).toMatch(/microphone \(required\)/i);
+    expect(text).toMatch(/camera \(optional\)/i);
+    expect(text).toMatch(/screen \(optional\)/i);
+    expect(text).toMatch(/provider destination/i);
+    expect(text).toContain("model-fixture");
+    expect(text).toContain("transport-fixture");
+    expect(text).toMatch(/purpose/i);
+    expect(text).toMatch(/transient processing/i);
+    expect(text).toMatch(/not stored/i);
+    expect(text).toMatch(/application retention/i);
+    expect(text).toMatch(/24 hours/i);
+    expect(text).toMatch(/90 days/i);
+    expect(text).toMatch(/provider data-control posture/i);
+    expect(text).toContain("provider-posture-fixture");
+  });
+
+  it("disables every capture control when capturePermitted is false and renders supplied reason codes", () => {
+    const onRequestSource = vi.fn();
+    const readiness = readinessDecision({
+      state: "blocked",
+      capturePermitted: false,
+      reasonCodes: ["SIG_INVALID", "PRIVACY_POSTURE_UNSUPPORTED"],
+    });
+    const { container } = render(
+      <SetupView
+        readiness={readiness}
+        sourceStates={setupSourceStates()}
+        onRequestSource={onRequestSource}
+      />,
+    );
+
+    const controls = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("[data-capture-control]"),
+    );
+    expect(controls).toHaveLength(3);
+    for (const control of controls) {
+      expect(control.disabled).toBe(true);
+      fireEvent.click(control);
+    }
+    expect(onRequestSource).not.toHaveBeenCalled();
+
+    for (const checkbox of Array.from(
+      container.querySelectorAll<HTMLInputElement>(
+        '[data-source-selection="camera"], [data-source-selection="screen"]',
+      ),
+    )) {
+      expect(checkbox.disabled).toBe(true);
+    }
+
+    const blocked = container.querySelector(
+      '[data-readiness-blocked="true"]',
+    );
+    expect(blocked).not.toBeNull();
+    const renderedCodes = Array.from(
+      (blocked as Element).querySelectorAll("[data-detail-code]"),
+    ).map((element) => element.getAttribute("data-detail-code"));
+    expect(renderedCodes).toEqual([
+      "SIG_INVALID",
+      "PRIVACY_POSTURE_UNSUPPORTED",
+    ]);
+    expect(blocked?.textContent).toMatch(/signature could not be validated/i);
+    expect(blocked?.textContent).toMatch(
+      /privacy posture is not supported/i,
+    );
+    expect(blocked?.textContent).not.toMatch(
+      /reports the provider as supported/i,
+    );
+  });
+
+  it("treats capturePermitted as opaque truth without recomputing readiness", () => {
+    const contradictedBlocked = readinessDecision({
+      state: "supported",
+      capturePermitted: false,
+      reasonCodes: ["EXPIRY_INSUFFICIENT"],
+    });
+    const blockedRender = render(
+      <SetupView
+        readiness={contradictedBlocked}
+        sourceStates={setupSourceStates()}
+      />,
+    );
+    const blocked = blockedRender.container.querySelector(
+      '[data-readiness-blocked="true"]',
+    );
+    expect(blocked).not.toBeNull();
+    const blockedCodes = Array.from(
+      (blocked as Element).querySelectorAll("[data-detail-code]"),
+    ).map((element) => element.getAttribute("data-detail-code"));
+    expect(blockedCodes).toEqual(["EXPIRY_INSUFFICIENT"]);
+    for (const control of Array.from(
+      blockedRender.container.querySelectorAll<HTMLButtonElement>(
+        "[data-capture-control]",
+      ),
+    )) {
+      expect(control.disabled).toBe(true);
+    }
+    blockedRender.unmount();
+
+    const contradictedPermitted = readinessDecision({
+      state: "blocked",
+      capturePermitted: true,
+      reasonCodes: ["REVOKED"],
+    });
+    const permittedRender = render(
+      <SetupView
+        readiness={contradictedPermitted}
+        sourceStates={setupSourceStates()}
+      />,
+    );
+    expect(
+      permittedRender.container.querySelector('[data-readiness-blocked="true"]'),
+    ).toBeNull();
+    for (const control of Array.from(
+      permittedRender.container.querySelectorAll<HTMLButtonElement>(
+        "[data-capture-control]",
+      ),
+    )) {
+      expect(control.disabled).toBe(false);
+    }
+  });
+
+  it("enables capture only when permitted and the source is not active or requesting", () => {
+    const onRequestSource = vi.fn();
+    const states = setupSourceStates({
+      microphone: "active",
+      camera: "requesting",
+      screen: "not_requested",
+    });
+    const { container } = render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={states}
+        onRequestSource={onRequestSource}
+      />,
+    );
+    const control = (kind: SetupSourceKind): HTMLButtonElement =>
+      container.querySelector(
+        `[data-capture-control="${kind}"]`,
+      ) as HTMLButtonElement;
+
+    expect(control("microphone").disabled).toBe(true);
+    expect(control("camera").disabled).toBe(true);
+    expect(control("screen").disabled).toBe(false);
+    fireEvent.click(control("microphone"));
+    fireEvent.click(control("camera"));
+    expect(onRequestSource).not.toHaveBeenCalled();
+    fireEvent.click(control("screen"));
+    expect(onRequestSource).toHaveBeenCalledTimes(1);
+    expect(onRequestSource).toHaveBeenCalledWith("screen");
+  });
+
+  it("leaves capture enableable for non-busy declared source states and displays truthful source labels", () => {
+    for (const state of [
+      "not_requested",
+      "denied",
+      "ended",
+      "unavailable",
+      "blocked",
+    ] as const) {
+      const { container, unmount } = render(
+        <SetupView
+          readiness={permittedReadiness()}
+          sourceStates={setupSourceStates({ camera: state })}
+        />,
+      );
+      const cameraControl = container.querySelector(
+        '[data-capture-control="camera"]',
+      ) as HTMLButtonElement;
+      expect(cameraControl.disabled).toBe(false);
+      const label = container.querySelector('[data-source-state="camera"]');
+      expect(label?.textContent).toBe(sourceStateLabel(state).label);
+      unmount();
+    }
+
+    const labeled = render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates({
+          microphone: "active",
+          camera: "denied",
+          screen: "unavailable",
+        })}
+      />,
+    );
+    expect(
+      labeled.container.querySelector('[data-source-state="microphone"]')
+        ?.textContent,
+    ).toBe("Active");
+    expect(
+      labeled.container.querySelector('[data-source-state="camera"]')
+        ?.textContent,
+    ).toBe("Denied");
+    expect(
+      labeled.container.querySelector('[data-source-state="screen"]')
+        ?.textContent,
+    ).toBe("Unavailable");
+  });
+
+  it("marks microphone required and keeps camera and screen selections independent", () => {
+    const onSelectionChange = vi.fn();
+    render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    const microphone = screen.getByRole("checkbox", {
+      name: /microphone \(required\)/i,
+    }) as HTMLInputElement;
+    const camera = screen.getByRole("checkbox", {
+      name: /camera \(optional\)/i,
+    }) as HTMLInputElement;
+    const screenShare = screen.getByRole("checkbox", {
+      name: /screen \(optional\)/i,
+    }) as HTMLInputElement;
+
+    expect(microphone.checked).toBe(true);
+    expect(microphone.disabled).toBe(true);
+    expect(microphone.getAttribute("aria-required")).toBe("true");
+    expect(camera.checked).toBe(false);
+    expect(screenShare.checked).toBe(false);
+
+    fireEvent.click(camera);
+    expect(camera.checked).toBe(true);
+    expect(screenShare.checked).toBe(false);
+    expect(microphone.checked).toBe(true);
+    expect(lastSelection(onSelectionChange).sourceSelection).toEqual({
+      camera: true,
+      screen: false,
+    });
+
+    fireEvent.click(screenShare);
+    expect(camera.checked).toBe(true);
+    expect(screenShare.checked).toBe(true);
+    expect(lastSelection(onSelectionChange).sourceSelection).toEqual({
+      camera: true,
+      screen: true,
+    });
+
+    fireEvent.click(camera);
+    expect(camera.checked).toBe(false);
+    expect(screenShare.checked).toBe(true);
+    expect(microphone.checked).toBe(true);
+    expect(lastSelection(onSelectionChange).sourceSelection).toEqual({
+      camera: false,
+      screen: true,
+    });
+  });
+
+  it("invokes onSelectionChange with the complete next selection for every control", () => {
+    const onSelectionChange = vi.fn();
+    render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    const topic = screen.getByLabelText("Topic") as HTMLInputElement;
+    const preset = screen.getByLabelText(
+      "Interview preset (optional)",
+    ) as HTMLInputElement;
+
+    fireEvent.change(topic, { target: { value: "design review" } });
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      topic: "design review",
+      durationMinutes: 10,
+      spendCapDollars: 3,
+      sourceSelection: { camera: false, screen: false },
+    });
+
+    fireEvent.change(preset, { target: { value: "behavioral" } });
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      topic: "design review",
+      presetId: "behavioral",
+      durationMinutes: 10,
+      spendCapDollars: 3,
+      sourceSelection: { camera: false, screen: false },
+    });
+
+    fireEvent.change(preset, { target: { value: "" } });
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      topic: "design review",
+      durationMinutes: 10,
+      spendCapDollars: 3,
+      sourceSelection: { camera: false, screen: false },
+    });
+    expect(lastSelection(onSelectionChange)).not.toHaveProperty("presetId");
+
+    const durationGroup = screen.getByRole("group", { name: "Duration" });
+    fireEvent.click(
+      within(durationGroup).getByRole("radio", { name: "15 minutes" }),
+    );
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      topic: "design review",
+      durationMinutes: 15,
+      spendCapDollars: 3,
+      sourceSelection: { camera: false, screen: false },
+    });
+
+    const spendGroup = screen.getByRole("group", {
+      name: "Spend cap (dollars)",
+    });
+    fireEvent.click(within(spendGroup).getByRole("radio", { name: "$5" }));
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      topic: "design review",
+      durationMinutes: 15,
+      spendCapDollars: 5,
+      sourceSelection: { camera: false, screen: false },
+    });
+  });
+
+  it("does not invoke onSelectionChange when a default choice is re-selected", () => {
+    const onSelectionChange = vi.fn();
+    render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    const durationGroup = screen.getByRole("group", { name: "Duration" });
+    fireEvent.click(
+      within(durationGroup).getByRole("radio", { name: "10 minutes" }),
+    );
+    const spendGroup = screen.getByRole("group", {
+      name: "Spend cap (dollars)",
+    });
+    fireEvent.click(within(spendGroup).getByRole("radio", { name: "$3" }));
+    expect(onSelectionChange).not.toHaveBeenCalled();
+  });
+
+  it("invokes onRequestSource with the activated source and tolerates omitted handlers", () => {
+    const onRequestSource = vi.fn();
+    const first = render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+        onRequestSource={onRequestSource}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Enable microphone" }));
+    expect(onRequestSource).toHaveBeenLastCalledWith("microphone");
+    fireEvent.click(screen.getByRole("button", { name: "Enable camera" }));
+    expect(onRequestSource).toHaveBeenLastCalledWith("camera");
+    fireEvent.click(screen.getByRole("button", { name: "Enable screen" }));
+    expect(onRequestSource).toHaveBeenLastCalledWith("screen");
+    expect(onRequestSource).toHaveBeenCalledTimes(3);
+    first.unmount();
+
+    render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+      />,
+    );
+    expect(() =>
+      fireEvent.change(screen.getByLabelText("Topic"), {
+        target: { value: "no handler" },
+      }),
+    ).not.toThrow();
+    expect(() =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Enable microphone" }),
+      ),
     ).not.toThrow();
   });
 });
