@@ -1,5 +1,5 @@
 /**
- * Allowlist structured logger — component C11 (MAMBO-4752-12-F2).
+ * Allowlist structured logger — component C11 (MAMBO-4752-12-F2/F3).
  *
  * VERIFIED-FACTS (read directly from the pinned-base tree before this module
  * was written; every citation is `path:line` in this repository):
@@ -51,6 +51,12 @@
  * disrupt product flows. All state is process-local; there is no filesystem
  * persistence, no network client, no external telemetry vendor, and no
  * console output.
+ *
+ * F3 composition: `createInMemoryLogSink` provides a bounded in-process ring
+ * sink that exposes retained validated records for inspection, and
+ * `createObservability` wires one logger, metrics registry, and sink together.
+ * The dependency direction is one-way: this module imports `metrics.ts`, and
+ * `metrics.ts` never imports this module.
  */
 
 import type {
@@ -62,6 +68,7 @@ import type {
   SettlementState,
   SourceState,
 } from "../contracts";
+import { createMetricsRegistry } from "./metrics";
 import type { MetricsRegistry } from "./metrics";
 
 /**
@@ -397,4 +404,127 @@ export function createLogger(options: CreateLoggerOptions): Logger {
   }
 
   return { log };
+}
+
+/** Default ring capacity for `createInMemoryLogSink` when none is supplied. */
+const DEFAULT_IN_MEMORY_LOG_SINK_CAPACITY = 128;
+
+export type InMemoryLogSinkOptions = {
+  /** Maximum number of records retained; oldest records are evicted first. */
+  readonly capacity?: number;
+};
+
+/**
+ * Bounded in-process ring sink. `write` stores a copy of the validated record
+ * and evicts the oldest record once `capacity` is exceeded. `records` exposes
+ * a fresh copy of the retained records in insertion order for inspection;
+ * mutating the returned array or records never changes sink state.
+ */
+export type InMemoryLogSink = LogSink & {
+  readonly capacity: number;
+  readonly size: number;
+  readonly records: readonly AllowlistedLogRecord[];
+  clear(): void;
+};
+
+function resolveSinkCapacity(value: unknown): number {
+  if (value === undefined) {
+    return DEFAULT_IN_MEMORY_LOG_SINK_CAPACITY;
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new TypeError(
+      "createInMemoryLogSink option `capacity` must be a positive safe integer",
+    );
+  }
+  if (value < 1) {
+    throw new RangeError(
+      "createInMemoryLogSink option `capacity` must be at least 1",
+    );
+  }
+  return value;
+}
+
+/**
+ * Create a bounded in-process ring sink over validated allowlist records.
+ * The sink performs no I/O, no persistence, and no serialization; it stores
+ * only shallow copies of the records it is given, in memory.
+ */
+export function createInMemoryLogSink(
+  options?: InMemoryLogSinkOptions,
+): InMemoryLogSink {
+  if (
+    options !== undefined &&
+    (typeof options !== "object" || options === null || Array.isArray(options))
+  ) {
+    throw new TypeError("createInMemoryLogSink options must be an object");
+  }
+  const capacity = resolveSinkCapacity(options?.capacity);
+  const stored: AllowlistedLogRecord[] = [];
+
+  function write(record: AllowlistedLogRecord): void {
+    stored.push({ ...record });
+    if (stored.length > capacity) {
+      stored.splice(0, stored.length - capacity);
+    }
+  }
+
+  function snapshotRecords(): readonly AllowlistedLogRecord[] {
+    return stored.map((record) => ({ ...record }));
+  }
+
+  function clear(): void {
+    stored.length = 0;
+  }
+
+  return {
+    capacity,
+    get size(): number {
+      return stored.length;
+    },
+    get records(): readonly AllowlistedLogRecord[] {
+      return snapshotRecords();
+    },
+    write,
+    clear,
+  };
+}
+
+export type ObservabilityOptions = {
+  /** Ring capacity of the composed in-memory sink. */
+  readonly sinkCapacity?: number;
+  /** Optional injected server clock returning a strict ISO-8601 UTC instant. */
+  readonly now?: () => string;
+};
+
+/**
+ * Product observability composition: one wired logger, metrics registry, and
+ * bounded in-memory sink. Each call returns isolated instances; no lifecycle,
+ * route, relay, evaluation, or component call site is modified by composing
+ * this module.
+ */
+export type Observability = {
+  readonly logger: Logger;
+  readonly metrics: MetricsRegistry;
+  readonly sink: InMemoryLogSink;
+};
+
+/**
+ * Compose the allowlist logger, typed metrics registry, and bounded in-memory
+ * sink into one wired observability instance. Logging through `logger` writes
+ * accepted records to the returned `sink` and increments redaction rejections
+ * on the returned `metrics` registry.
+ */
+export function createObservability(
+  options?: ObservabilityOptions,
+): Observability {
+  if (
+    options !== undefined &&
+    (typeof options !== "object" || options === null || Array.isArray(options))
+  ) {
+    throw new TypeError("createObservability options must be an object");
+  }
+  const sink = createInMemoryLogSink({ capacity: options?.sinkCapacity });
+  const metrics = createMetricsRegistry();
+  const logger = createLogger({ sink, metrics, now: options?.now });
+  return { logger, metrics, sink };
 }

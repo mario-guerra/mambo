@@ -58,14 +58,23 @@ import type {
   MetricsRegistryErrorCode,
   MetricsSnapshot,
 } from "./metrics";
-import { ALLOWLISTED_LOG_FIELDS, createLogger } from "./logger";
+import {
+  ALLOWLISTED_LOG_FIELDS,
+  createInMemoryLogSink,
+  createLogger,
+  createObservability,
+} from "./logger";
 import type {
   AllowlistedLogEventInput,
   AllowlistedLogRecord,
   CreateLoggerOptions,
+  InMemoryLogSink,
+  InMemoryLogSinkOptions,
   Logger,
   LoggerMetricIncrement,
   LogSink,
+  Observability,
+  ObservabilityOptions,
 } from "./logger";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -1874,15 +1883,18 @@ describe("allowlist structured logger", () => {
     expect(redactionRejections(harness.metrics)).toBe(1);
   });
 
-  it("imports only the verified shared vocabulary and metrics type, with no I/O or serialization", () => {
+  it("imports only the verified shared vocabulary and the metrics registry module, with no I/O or serialization", () => {
     const source = readFileSync(resolve(HERE, "logger.ts"), "utf8");
 
     const importSpecifiers = [
       ...source.matchAll(/\bfrom\s+["']([^"']+)["']/g),
     ].map((match) => match[1]);
-    expect(importSpecifiers).toEqual(["../contracts", "./metrics"]);
-    expect(source.match(/^\s*import\b/gm)).toHaveLength(2);
+    expect(importSpecifiers).toEqual(["../contracts", "./metrics", "./metrics"]);
+    expect(source.match(/^\s*import\b/gm)).toHaveLength(3);
     expect(source.match(/^\s*import type\s*\{/gm)).toHaveLength(2);
+    expect(source).toMatch(
+      /^\s*import\s*\{\s*createMetricsRegistry\s*\}\s*from\s*"\.\/metrics";/m,
+    );
     expect(source).not.toMatch(/\brequire\s*\(/);
     expect(source).not.toMatch(/\bimport\s*\(/);
 
@@ -1917,5 +1929,894 @@ describe("allowlist structured logger", () => {
     for (const pattern of forbiddenSourcePatterns) {
       expect(code).not.toMatch(pattern);
     }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* MAMBO-4752-12-F3 — ring sink, composition, cross-domain zero-leak matrices */
+/* -------------------------------------------------------------------------- */
+
+function makeLogRecord(
+  overrides: Partial<AllowlistedLogRecord> = {},
+): AllowlistedLogRecord {
+  return {
+    ...BASE_LOG_EVENT,
+    server_timestamp: FIXED_LOG_CLOCK,
+    ...overrides,
+  };
+}
+
+const PROHIBITED_FIXTURE_MARKER = "synthetic-prohibited-fixture-marker";
+
+type ProhibitedFieldClass = {
+  readonly prohibitedClass: string;
+  readonly canonical: string;
+  readonly aliases: readonly string[];
+  readonly caseVariants: readonly string[];
+};
+
+/**
+ * Every prohibited log-field class from the spec observability section, with
+ * canonical key, alias keys, and case variants. Any key outside the exact
+ * fourteen-field allowlist must drop the whole event.
+ */
+const PROHIBITED_FIELD_CLASS_MATRIX: readonly ProhibitedFieldClass[] = [
+  {
+    prohibitedClass: "raw_media",
+    canonical: "raw_media",
+    aliases: ["rawMedia", "media_bytes", "media_payload"],
+    caseVariants: ["RAW_MEDIA", "RawMedia"],
+  },
+  {
+    prohibitedClass: "frame_bytes",
+    canonical: "frame_bytes",
+    aliases: ["frameBytes", "video_frame", "frame_payload"],
+    caseVariants: ["FRAME_BYTES", "FrameBytes"],
+  },
+  {
+    prohibitedClass: "unredacted_transcript",
+    canonical: "unredacted_transcript",
+    aliases: ["transcript", "unredactedTranscript", "transcript_text"],
+    caseVariants: ["UNREDACTED_TRANSCRIPT", "UnredactedTranscript"],
+  },
+  {
+    prohibitedClass: "topic_text",
+    canonical: "topic",
+    aliases: ["topic_text", "topicText", "session_topic"],
+    caseVariants: ["TOPIC", "Topic"],
+  },
+  {
+    prohibitedClass: "report_text",
+    canonical: "report_text",
+    aliases: ["reportText", "report_body", "report_summary"],
+    caseVariants: ["REPORT_TEXT", "ReportText"],
+  },
+  {
+    prohibitedClass: "evidence_summary_text",
+    canonical: "evidence_summary_text",
+    aliases: ["evidenceSummaryText", "evidence_summary", "evidence_text"],
+    caseVariants: ["EVIDENCE_SUMMARY_TEXT", "EvidenceSummaryText"],
+  },
+  {
+    prohibitedClass: "provider_credentials",
+    canonical: "provider_credentials",
+    aliases: ["providerCredentials", "api_key", "apiKey"],
+    caseVariants: ["PROVIDER_CREDENTIALS", "ProviderCredentials"],
+  },
+  {
+    prohibitedClass: "signing_material",
+    canonical: "signing_material",
+    aliases: ["signingMaterial", "signing_key", "signingKey"],
+    caseVariants: ["SIGNING_MATERIAL", "SigningMaterial"],
+  },
+  {
+    prohibitedClass: "session_secret",
+    canonical: "session_secret",
+    aliases: ["sessionSecret", "session_token", "sessionToken"],
+    caseVariants: ["SESSION_SECRET", "SessionSecret"],
+  },
+  {
+    prohibitedClass: "capability_value",
+    canonical: "capability",
+    aliases: ["capability_value", "capabilityValue", "capability_secret"],
+    caseVariants: ["CAPABILITY", "Capability"],
+  },
+  {
+    prohibitedClass: "capability_hash",
+    canonical: "capability_hash",
+    aliases: ["capabilityHash", "capability_digest", "capabilityDigest"],
+    caseVariants: ["CAPABILITY_HASH", "CapabilityHash"],
+  },
+  {
+    prohibitedClass: "recovery_value",
+    canonical: "recovery_value",
+    aliases: ["recoveryValue", "recovery_token", "recoveryToken"],
+    caseVariants: ["RECOVERY_VALUE", "RecoveryValue"],
+  },
+  {
+    prohibitedClass: "cookie",
+    canonical: "cookie",
+    aliases: ["cookies", "set_cookie", "setCookie"],
+    caseVariants: ["COOKIE", "Cookie"],
+  },
+  {
+    prohibitedClass: "attestation_body",
+    canonical: "attestation_body",
+    aliases: ["attestationBody", "attestation_payload", "attestation"],
+    caseVariants: ["ATTESTATION_BODY", "AttestationBody"],
+  },
+  {
+    prohibitedClass: "attestation_signature",
+    canonical: "attestation_signature",
+    aliases: ["attestationSignature", "attestation_sig", "attestationSig"],
+    caseVariants: ["ATTESTATION_SIGNATURE", "AttestationSignature"],
+  },
+  {
+    prohibitedClass: "direct_identifier",
+    canonical: "direct_identifier",
+    aliases: ["directIdentifier", "email", "participant_email", "full_name"],
+    caseVariants: ["DIRECT_IDENTIFIER", "DirectIdentifier"],
+  },
+];
+
+type ProhibitedVariant = {
+  readonly variant: string;
+  readonly event: unknown;
+};
+
+function prohibitedFieldVariants(
+  base: AllowlistedLogEventInput,
+  fieldClass: ProhibitedFieldClass,
+): ProhibitedVariant[] {
+  const value = `${PROHIBITED_FIXTURE_MARKER}:${fieldClass.prohibitedClass}`;
+  const variants: ProhibitedVariant[] = [];
+
+  for (const key of [
+    fieldClass.canonical,
+    ...fieldClass.aliases,
+    ...fieldClass.caseVariants,
+  ]) {
+    variants.push({
+      variant: `top-level:${key}`,
+      event: { ...base, [key]: value },
+    });
+  }
+
+  const primaryCaseVariant = fieldClass.caseVariants[0]!;
+  variants.push(
+    {
+      variant: `nested-allowlisted-canonical:${fieldClass.canonical}`,
+      event: { ...base, outcome: { [fieldClass.canonical]: value } },
+    },
+    {
+      variant: `nested-allowlisted-case:${primaryCaseVariant}`,
+      event: { ...base, outcome: { [primaryCaseVariant]: value } },
+    },
+    {
+      variant: `nested-allowlisted-alias:${fieldClass.aliases[0]!}`,
+      event: { ...base, limit_state: { [fieldClass.aliases[0]!]: value } },
+    },
+    {
+      variant: `nested-container:${fieldClass.canonical}`,
+      event: { ...base, context: { [fieldClass.canonical]: value } },
+    },
+    {
+      variant: `nested-deep:${fieldClass.canonical}`,
+      event: {
+        ...base,
+        outcome: { nested: { [fieldClass.canonical]: value } },
+      },
+    },
+  );
+
+  return variants;
+}
+
+type CrossDomainProbe = {
+  readonly label: string;
+  readonly event: AllowlistedLogEventInput;
+};
+
+type CrossDomainZeroLeakMatrixEntry = {
+  readonly domain: "lifecycle_or_route" | "relay" | "evaluation";
+  readonly representative: AllowlistedLogEventInput;
+  readonly probes: readonly CrossDomainProbe[];
+};
+
+const LIFECYCLE_PROBE_EVENT: AllowlistedLogEventInput = {
+  event_name: "session.lifecycle.transition",
+  session_correlation_id: "correlation-lifecycle-1",
+  phase: "active",
+  readiness_state: "supported",
+  source_state: "active",
+  limit_state: "none",
+  reservation_state: "reserved",
+  settlement_state: "none",
+  outcome: "started",
+  retry_count: 0,
+};
+
+const ROUTE_PROBE_EVENT: AllowlistedLogEventInput = {
+  event_name: "readiness.blocked",
+  session_correlation_id: "correlation-route-1",
+  phase: "admitted",
+  readiness_state: "blocked",
+  source_state: "not_requested",
+  outcome: "READINESS_BLOCKED",
+  latency_bucket: "lt_100ms",
+  redacted_failure_class: "readiness_blocked",
+};
+
+const RELAY_ACCEPTED_PROBE_EVENT: AllowlistedLogEventInput = {
+  event_name: "relay_envelope_accepted",
+  session_correlation_id: "correlation-relay-1",
+  phase: "active",
+  source_state: "active",
+  limit_state: "none",
+  outcome: "accepted",
+  tariff_id: "tariff-synthetic-1",
+  latency_bucket: "lt_250ms",
+};
+
+const RELAY_REJECTED_PROBE_EVENT: AllowlistedLogEventInput = {
+  event_name: "relay_envelope_rejected",
+  session_correlation_id: "correlation-relay-2",
+  phase: "active",
+  source_state: "active",
+  outcome: "RELAY_ENVELOPE_INVALID",
+  redacted_failure_class: "malformed_envelope",
+};
+
+const EVALUATION_COMPLETED_PROBE_EVENT: AllowlistedLogEventInput = {
+  event_name: "evaluation.completed",
+  session_correlation_id: "correlation-evaluation-1",
+  phase: "report_ready",
+  settlement_state: "settled",
+  outcome: "success",
+  tariff_id: "tariff-synthetic-1",
+  latency_bucket: "lt_1s",
+  retry_count: 1,
+};
+
+const EVALUATION_RETRY_PROBE_EVENT: AllowlistedLogEventInput = {
+  event_name: "evaluation.retry",
+  session_correlation_id: "correlation-evaluation-2",
+  phase: "evaluating",
+  settlement_state: "settled",
+  outcome: "retry_scheduled",
+  retry_count: 2,
+  redacted_failure_class: "provider_timeout",
+};
+
+/**
+ * `cross_domain_zero_leak_matrix` — the three observability domains with a
+ * valid representative event and the probe events that must reject every
+ * prohibited class (canonical, alias, case, and nested variants).
+ */
+const cross_domain_zero_leak_matrix: readonly CrossDomainZeroLeakMatrixEntry[] =
+  [
+    {
+      domain: "lifecycle_or_route",
+      representative: LIFECYCLE_PROBE_EVENT,
+      probes: [
+        { label: "lifecycle.transition", event: LIFECYCLE_PROBE_EVENT },
+        { label: "route.readiness_blocked", event: ROUTE_PROBE_EVENT },
+      ],
+    },
+    {
+      domain: "relay",
+      representative: RELAY_ACCEPTED_PROBE_EVENT,
+      probes: [
+        { label: "relay.envelope_accepted", event: RELAY_ACCEPTED_PROBE_EVENT },
+        { label: "relay.envelope_rejected", event: RELAY_REJECTED_PROBE_EVENT },
+      ],
+    },
+    {
+      domain: "evaluation",
+      representative: EVALUATION_COMPLETED_PROBE_EVENT,
+      probes: [
+        {
+          label: "evaluation.completed",
+          event: EVALUATION_COMPLETED_PROBE_EVENT,
+        },
+        { label: "evaluation.retry", event: EVALUATION_RETRY_PROBE_EVENT },
+      ],
+    },
+  ];
+
+const PROHIBITED_FIELD_CLASSES_SAMPLE = PROHIBITED_FIELD_CLASS_MATRIX.map(
+  (fieldClass) => fieldClass.canonical,
+);
+
+describe("in-memory log sink", () => {
+  it("stores records in insertion order up to capacity and evicts the oldest first", () => {
+    const sink = createInMemoryLogSink({ capacity: 3 });
+
+    expect(sink.capacity).toBe(3);
+    expect(sink.size).toBe(0);
+    expect(sink.records).toEqual([]);
+
+    for (let index = 0; index < 5; index += 1) {
+      sink.write(makeLogRecord({ event_name: `event-${index}` }));
+    }
+
+    expect(sink.size).toBe(3);
+    expect(sink.records.map((record) => record.event_name)).toEqual([
+      "event-2",
+      "event-3",
+      "event-4",
+    ]);
+
+    sink.write(makeLogRecord({ event_name: "event-5" }));
+    expect(sink.size).toBe(3);
+    expect(sink.records.map((record) => record.event_name)).toEqual([
+      "event-3",
+      "event-4",
+      "event-5",
+    ]);
+
+    sink.clear();
+    expect(sink.size).toBe(0);
+    expect(sink.records).toEqual([]);
+
+    sink.write(makeLogRecord({ event_name: "event-after-clear" }));
+    expect(sink.records.map((record) => record.event_name)).toEqual([
+      "event-after-clear",
+    ]);
+  });
+
+  it("defaults to a bounded positive capacity and rejects invalid capacity options", () => {
+    const defaultSink = createInMemoryLogSink();
+    expect(Number.isSafeInteger(defaultSink.capacity)).toBe(true);
+    expect(defaultSink.capacity).toBeGreaterThan(0);
+    expect(createInMemoryLogSink({}).capacity).toBe(defaultSink.capacity);
+
+    for (let index = 0; index < defaultSink.capacity + 2; index += 1) {
+      defaultSink.write(makeLogRecord({ event_name: `default-${index}` }));
+    }
+    expect(defaultSink.size).toBe(defaultSink.capacity);
+    expect(defaultSink.records[0]!.event_name).toBe("default-2");
+    expect(defaultSink.records.at(-1)!.event_name).toBe(
+      `default-${defaultSink.capacity + 1}`,
+    );
+
+    expect(() => createInMemoryLogSink({ capacity: 0 })).toThrow(RangeError);
+    expect(() => createInMemoryLogSink({ capacity: -1 })).toThrow(RangeError);
+    expect(() => createInMemoryLogSink({ capacity: 1.5 })).toThrow(TypeError);
+    expect(() => createInMemoryLogSink({ capacity: Number.NaN })).toThrow(
+      TypeError,
+    );
+    expect(() => createInMemoryLogSink({ capacity: Number.POSITIVE_INFINITY })).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      createInMemoryLogSink({ capacity: "3" as unknown as number }),
+    ).toThrow(TypeError);
+    expect(() =>
+      createInMemoryLogSink({ capacity: null as unknown as number }),
+    ).toThrow(TypeError);
+    expect(() =>
+      createInMemoryLogSink(null as unknown as InMemoryLogSinkOptions),
+    ).toThrow(TypeError);
+    expect(() =>
+      createInMemoryLogSink([] as unknown as InMemoryLogSinkOptions),
+    ).toThrow(TypeError);
+  });
+
+  it("returns fresh copies so callers cannot mutate retained records", () => {
+    const sink = createInMemoryLogSink({ capacity: 2 });
+    const written = makeLogRecord({ event_name: "original" });
+
+    sink.write(written);
+    (written as { event_name: string }).event_name = "mutated-input";
+    expect(sink.records[0]!.event_name).toBe("original");
+
+    const view = sink.records as AllowlistedLogRecord[];
+    expect(view).not.toBe(sink.records);
+    view.push(makeLogRecord({ event_name: "injected-view" }));
+    (view[0] as { event_name: string }).event_name = "mutated-view";
+
+    expect(sink.size).toBe(1);
+    expect(sink.records).toHaveLength(1);
+    expect(sink.records[0]!.event_name).toBe("original");
+  });
+
+  it("stores only accepted records when wired through createObservability", () => {
+    const observability = createObservability({
+      sinkCapacity: 2,
+      now: () => FIXED_LOG_CLOCK,
+    });
+
+    observability.logger.log(LIFECYCLE_PROBE_EVENT);
+    observability.logger.log(RELAY_ACCEPTED_PROBE_EVENT);
+    expect(observability.sink.size).toBe(2);
+    expect(redactionRejections(observability.metrics)).toBe(0);
+
+    for (const fieldClass of PROHIBITED_FIELD_CLASSES_SAMPLE) {
+      observability.logger.log(
+        asLogInput({
+          ...EVALUATION_COMPLETED_PROBE_EVENT,
+          [fieldClass]: `${PROHIBITED_FIXTURE_MARKER}:${fieldClass}`,
+        }),
+      );
+    }
+    expect(redactionRejections(observability.metrics)).toBe(
+      PROHIBITED_FIELD_CLASSES_SAMPLE.length,
+    );
+    expect(observability.sink.size).toBe(2);
+    expect(observability.sink.records.map((record) => record.event_name)).toEqual([
+      "session.lifecycle.transition",
+      "relay_envelope_accepted",
+    ]);
+
+    observability.logger.log(EVALUATION_COMPLETED_PROBE_EVENT);
+    expect(observability.sink.size).toBe(2);
+    expect(observability.sink.records.map((record) => record.event_name)).toEqual([
+      "relay_envelope_accepted",
+      "evaluation.completed",
+    ]);
+    expect(JSON.stringify(observability.sink.records)).not.toContain(
+      PROHIBITED_FIXTURE_MARKER,
+    );
+  });
+});
+
+describe("observability composition", () => {
+  it("returns isolated wired logger, metrics registry, and bounded sink instances", () => {
+    const first = createObservability({
+      sinkCapacity: 2,
+      now: () => FIXED_LOG_CLOCK,
+    });
+    const second = createObservability({
+      sinkCapacity: 2,
+      now: () => FIXED_LOG_CLOCK,
+    });
+
+    expectTypeOf(first).toEqualTypeOf<Observability>();
+    expectTypeOf(first.logger).toEqualTypeOf<Logger>();
+    expectTypeOf(first.metrics).toEqualTypeOf<MetricsRegistry>();
+    expectTypeOf(first.sink).toEqualTypeOf<InMemoryLogSink>();
+
+    expect(first).not.toBe(second);
+    expect(first.logger).not.toBe(second.logger);
+    expect(first.metrics).not.toBe(second.metrics);
+    expect(first.sink).not.toBe(second.sink);
+    expect(first.sink.capacity).toBe(2);
+
+    first.logger.log(LIFECYCLE_PROBE_EVENT);
+    expect(first.sink.size).toBe(1);
+    expect(second.sink.size).toBe(0);
+    expect(redactionRejections(first.metrics)).toBe(0);
+    expect(redactionRejections(second.metrics)).toBe(0);
+
+    first.logger.log(
+      asLogInput({ ...LIFECYCLE_PROBE_EVENT, cookie: "synthetic-cookie" }),
+    );
+    expect(first.sink.size).toBe(1);
+    expect(redactionRejections(first.metrics)).toBe(1);
+    expect(redactionRejections(second.metrics)).toBe(0);
+
+    second.logger.log(
+      asLogInput({ ...RELAY_ACCEPTED_PROBE_EVENT, topic: "synthetic-topic" }),
+    );
+    expect(second.sink.size).toBe(0);
+    expect(redactionRejections(second.metrics)).toBe(1);
+    expect(redactionRejections(first.metrics)).toBe(1);
+  });
+
+  it("wires the composed logger to the returned registry and sink with no metric mutation on acceptance", () => {
+    const observability = createObservability({ now: () => FIXED_LOG_CLOCK });
+
+    observability.logger.log(ROUTE_PROBE_EVENT);
+    observability.logger.log(EVALUATION_RETRY_PROBE_EVENT);
+
+    expect(observability.sink.records).toEqual([
+      { ...ROUTE_PROBE_EVENT, server_timestamp: FIXED_LOG_CLOCK },
+      { ...EVALUATION_RETRY_PROBE_EVENT, server_timestamp: FIXED_LOG_CLOCK },
+    ]);
+    expect(observability.metrics.snapshot()).toEqual(
+      createMetricsRegistry().snapshot(),
+    );
+
+    observability.logger.log(
+      asLogInput({ ...ROUTE_PROBE_EVENT, direct_identifier: "synthetic-id" }),
+    );
+
+    expect(observability.sink.records).toHaveLength(2);
+    const snapshot = observability.metrics.snapshot();
+    expect(
+      snapshot.metrics
+        .filter((metric) => metric.series.length > 0)
+        .map((metric) => metric.name),
+    ).toEqual(["redaction_rejections_total"]);
+    expect(scalarSeries(snapshot, "redaction_rejections_total")).toEqual([
+      { labels: {}, value: 1 },
+    ]);
+  });
+
+  it("validates composition options and surfaces invalid clock options", () => {
+    expect(() =>
+      createObservability(null as unknown as ObservabilityOptions),
+    ).toThrow(TypeError);
+    expect(() =>
+      createObservability([] as unknown as ObservabilityOptions),
+    ).toThrow(TypeError);
+    expect(() =>
+      createObservability({ sinkCapacity: 0 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      createObservability({
+        now: "not-a-function" as unknown as () => string,
+      }),
+    ).toThrow(TypeError);
+
+    const defaultComposed = createObservability();
+    expect(defaultComposed.sink.capacity).toBeGreaterThan(0);
+    expect(() => defaultComposed.logger.log(ROUTE_PROBE_EVENT)).not.toThrow();
+    expect(defaultComposed.sink.records).toHaveLength(1);
+    expect(defaultComposed.sink.records[0]!.server_timestamp).toMatch(
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+    );
+    expect(redactionRejections(defaultComposed.metrics)).toBe(0);
+  });
+
+  it("contains sink failures without throwing, counting a redaction, or mutating metrics", () => {
+    const metrics = createMetricsRegistry();
+    const before = metrics.snapshot();
+    let writeCalls = 0;
+    const logger = createLogger({
+      sink: {
+        write: () => {
+          writeCalls += 1;
+          throw new Error("synthetic sink failure");
+        },
+      },
+      metrics,
+      now: () => FIXED_LOG_CLOCK,
+    });
+
+    expect(() => logger.log(LIFECYCLE_PROBE_EVENT)).not.toThrow();
+    expect(() => logger.log(EVALUATION_COMPLETED_PROBE_EVENT)).not.toThrow();
+    expect(() => logger.log(RELAY_REJECTED_PROBE_EVENT)).not.toThrow();
+
+    expect(writeCalls).toBe(3);
+    expect(redactionRejections(metrics)).toBe(0);
+    expect(metrics.snapshot()).toEqual(before);
+  });
+
+  it("keeps the dependency direction one-way: metrics.ts never imports logger.ts", () => {
+    const metricsSource = readFileSync(resolve(HERE, "metrics.ts"), "utf8");
+    const metricsSpecifiers = [
+      ...metricsSource.matchAll(/\bfrom\s+["']([^"']+)["']/g),
+    ].map((match) => match[1]);
+    expect(metricsSpecifiers).toEqual(["../contracts"]);
+    expect(metricsSource).not.toMatch(/\brequire\s*\(/);
+    expect(metricsSource).not.toMatch(/\bimport\s*\(/);
+
+    const metricsCode = metricsSource
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+    expect(metricsCode).not.toMatch(/["'][^"']*logger[^"']*["']/);
+    expect(metricsCode).not.toMatch(/\bcreateLogger\b/);
+    expect(metricsCode).not.toMatch(/\bcreateInMemoryLogSink\b/);
+    expect(metricsCode).not.toMatch(/\bcreateObservability\b/);
+
+    const loggerSource = readFileSync(resolve(HERE, "logger.ts"), "utf8");
+    expect(loggerSource).toMatch(
+      /^\s*import\s*\{\s*createMetricsRegistry\s*\}\s*from\s*"\.\/metrics";/m,
+    );
+    expect(loggerSource).not.toMatch(/from\s+["']\.\/logger["']/);
+  });
+});
+
+const LEGAL_LABELED_METRIC_CALLS: readonly {
+  readonly name: MetricName;
+  readonly labels: AllowlistedMetricLabels;
+}[] = [
+  { name: "readiness_blocks_total", labels: { reason: "REVOKED" } },
+  { name: "cutoffs_total", labels: { trigger: "time" } },
+  { name: "cutoffs_total", labels: { trigger: "spend" } },
+  {
+    name: "stale_acquisition_disposals_total",
+    labels: { cause: "generation_stale" },
+  },
+  { name: "recovery_outcomes_total", labels: { outcome: "AUTH_INVALID" } },
+  { name: "relay_terminations_total", labels: { cause: "generation_stale" } },
+  { name: "evaluation_retries_total", labels: { result: "exhausted" } },
+  { name: "invalid_evidence_total", labels: { reason: "cross_session" } },
+  { name: "retention_expiries_total", labels: { class: "evidence" } },
+];
+
+describe("labeled metrics vocabulary enforcement", () => {
+  it("exercises every labeled metric with vocabulary-legal label values", () => {
+    const covered = new Set(
+      LEGAL_LABELED_METRIC_CALLS.map((entry) => entry.name as string),
+    );
+    expect([...covered].sort()).toEqual([...LABELED_COUNTER_NAMES].sort());
+
+    for (const entry of LEGAL_LABELED_METRIC_CALLS) {
+      const registry = createObservability().metrics;
+      unsafe(registry).increment(entry.name, entry.labels);
+
+      const snapshot = registry.snapshot();
+      expect(scalarSeries(snapshot, entry.name)).toEqual([
+        { labels: entry.labels, value: 1 },
+      ]);
+      for (const metric of snapshot.metrics) {
+        if (metric.name === entry.name) {
+          continue;
+        }
+        expect(metric.series).toEqual([]);
+      }
+    }
+  });
+
+  it("rejects illegal label keys, values, and containers without mutating registry state", () => {
+    const allowlistedLabelKeys = [
+      "reason",
+      "trigger",
+      "cause",
+      "outcome",
+      "result",
+      "class",
+    ] as const;
+
+    for (const entry of LEGAL_LABELED_METRIC_CALLS) {
+      const registry = seededRegistry();
+      const labelKey = Object.keys(entry.labels)[0]!;
+      const otherKey =
+        allowlistedLabelKeys.find((key) => key !== labelKey) ?? "reason";
+
+      expectRejectedWithoutMutation(
+        registry,
+        () => unsafe(registry).increment(entry.name),
+        "MISSING_METRIC_LABEL",
+      );
+      expectRejectedWithoutMutation(
+        registry,
+        () =>
+          unsafe(registry).increment(entry.name, {
+            ...entry.labels,
+            [otherKey]: "synthetic-extra",
+          }),
+        "EXTRA_METRIC_LABEL",
+      );
+      expectRejectedWithoutMutation(
+        registry,
+        () =>
+          unsafe(registry).increment(entry.name, {
+            ...entry.labels,
+            [Symbol("label")]: "synthetic-symbol",
+          }),
+        "EXTRA_METRIC_LABEL",
+      );
+      expectRejectedWithoutMutation(
+        registry,
+        () =>
+          unsafe(registry).increment(entry.name, {
+            ...entry.labels,
+            [labelKey]: "",
+          }),
+        "INVALID_METRIC_LABEL_VALUE",
+      );
+      expectRejectedWithoutMutation(
+        registry,
+        () =>
+          unsafe(registry).increment(entry.name, {
+            ...entry.labels,
+            [labelKey]: "   ",
+          }),
+        "INVALID_METRIC_LABEL_VALUE",
+      );
+      expectRejectedWithoutMutation(
+        registry,
+        () =>
+          unsafe(registry).increment(entry.name, {
+            ...entry.labels,
+            [labelKey]: 42,
+          }),
+        "INVALID_METRIC_LABEL_VALUE",
+      );
+      expectRejectedWithoutMutation(
+        registry,
+        () => unsafe(registry).increment(entry.name, null),
+        "INVALID_METRIC_LABELS",
+      );
+      expectRejectedWithoutMutation(
+        registry,
+        () => unsafe(registry).increment(entry.name, []),
+        "INVALID_METRIC_LABELS",
+      );
+
+      if (entry.name === "cutoffs_total") {
+        expectRejectedWithoutMutation(
+          registry,
+          () =>
+            unsafe(registry).increment(entry.name, { trigger: "budget" }),
+          "INVALID_METRIC_LABEL_VALUE",
+        );
+        expectRejectedWithoutMutation(
+          registry,
+          () =>
+            unsafe(registry).increment(entry.name, { trigger: "TIME" }),
+          "INVALID_METRIC_LABEL_VALUE",
+        );
+      }
+    }
+  });
+});
+
+describe("cross_domain_zero_leak_matrix", () => {
+  it("covers the lifecycle-or-route, relay, and evaluation domains", () => {
+    expect(cross_domain_zero_leak_matrix.map((entry) => entry.domain)).toEqual([
+      "lifecycle_or_route",
+      "relay",
+      "evaluation",
+    ]);
+    for (const entry of cross_domain_zero_leak_matrix) {
+      expect(entry.probes.length).toBeGreaterThan(0);
+      for (const probe of entry.probes) {
+        expect(probe.event.event_name.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("drops every prohibited class variant per domain with zero sink records and exactly one rejection per event", () => {
+    let totalDropped = 0;
+
+    for (const domainEntry of cross_domain_zero_leak_matrix) {
+      for (const probe of domainEntry.probes) {
+        const observability = createObservability({
+          sinkCapacity: 8,
+          now: () => FIXED_LOG_CLOCK,
+        });
+        let expectedRejections = 0;
+
+        for (const fieldClass of PROHIBITED_FIELD_CLASS_MATRIX) {
+          const variants = prohibitedFieldVariants(probe.event, fieldClass);
+          expect(variants.length).toBeGreaterThan(5);
+
+          for (const variant of variants) {
+            const payloadSnapshot = JSON.stringify(variant.event);
+            expect(() =>
+              observability.logger.log(asLogInput(variant.event)),
+            ).not.toThrow();
+
+            expectedRejections += 1;
+            totalDropped += 1;
+
+            expect(observability.sink.records).toEqual([]);
+            expect(observability.sink.size).toBe(0);
+            expect(redactionRejections(observability.metrics)).toBe(
+              expectedRejections,
+            );
+            expect(JSON.stringify(variant.event)).toBe(payloadSnapshot);
+          }
+        }
+
+        const snapshot = observability.metrics.snapshot();
+        expect(
+          snapshot.metrics
+            .filter((metric) => metric.series.length > 0)
+            .map((metric) => metric.name),
+        ).toEqual(["redaction_rejections_total"]);
+        expect(scalarSeries(snapshot, "redaction_rejections_total")).toEqual([
+          { labels: {}, value: expectedRejections },
+        ]);
+      }
+    }
+
+    expect(totalDropped).toBeGreaterThanOrEqual(
+      cross_domain_zero_leak_matrix.length *
+        PROHIBITED_FIELD_CLASS_MATRIX.length,
+    );
+  });
+
+  it("emits only allowlisted fields for valid representative events in every domain and serializes cleanly", () => {
+    const allowlisted = new Set<string>(ALLOWLISTED_LOG_FIELDS);
+
+    for (const domainEntry of cross_domain_zero_leak_matrix) {
+      const observability = createObservability({
+        sinkCapacity: 4,
+        now: () => FIXED_LOG_CLOCK,
+      });
+      const input: Record<string, unknown> = {
+        ...domainEntry.representative,
+      };
+
+      observability.logger.log(asLogInput(input));
+
+      expect(redactionRejections(observability.metrics)).toBe(0);
+      expect(observability.sink.size).toBe(1);
+      const records = observability.sink.records;
+      expect(records).toHaveLength(1);
+      const record = records[0]!;
+
+      expect(record).toEqual({
+        ...domainEntry.representative,
+        server_timestamp: FIXED_LOG_CLOCK,
+      });
+      expect(Object.getPrototypeOf(record)).toBe(Object.prototype);
+
+      const keys = Object.keys(record);
+      expect(keys.length).toBeGreaterThanOrEqual(2);
+      for (const key of keys) {
+        expect(allowlisted.has(key)).toBe(true);
+      }
+      for (const value of Object.values(record)) {
+        expect(["string", "number"]).toContain(typeof value);
+        if (typeof value === "string") {
+          expect(value.trim().length).toBeGreaterThan(0);
+        }
+      }
+
+      const serialized = JSON.stringify(record);
+      expect(serialized).not.toContain(PROHIBITED_FIXTURE_MARKER);
+      expect(serialized).not.toContain("[object Object]");
+      expect(serialized).not.toContain("undefined");
+      for (const fieldClass of PROHIBITED_FIELD_CLASS_MATRIX) {
+        expect(serialized).not.toContain(fieldClass.canonical);
+      }
+      const roundTripped: unknown = JSON.parse(serialized);
+      expect(roundTripped).toEqual(record);
+      expect(Object.keys(roundTripped as Record<string, unknown>).sort()).toEqual(
+        [...keys].sort(),
+      );
+
+      input.event_name = "mutated-after-log";
+      expect(observability.sink.records[0]!.event_name).toBe(
+        domainEntry.representative.event_name,
+      );
+      expect(observability.metrics.snapshot()).toEqual(
+        createMetricsRegistry().snapshot(),
+      );
+    }
+  });
+
+  it("serializes a minimal accepted event without placeholder or absent optional fields", () => {
+    const observability = createObservability({ now: () => FIXED_LOG_CLOCK });
+    observability.logger.log({ event_name: "session.minimal" });
+
+    const record = observability.sink.records[0]!;
+    expect(record).toEqual({
+      event_name: "session.minimal",
+      server_timestamp: FIXED_LOG_CLOCK,
+    });
+    expect(Object.keys(record)).toEqual(["event_name", "server_timestamp"]);
+    expect(JSON.parse(JSON.stringify(record))).toEqual(record);
+    expect(JSON.stringify(record)).not.toContain("null");
+    expect(JSON.stringify(record)).not.toContain("undefined");
+  });
+
+  it("keeps rejected fixture payloads out of sink records when accepted and rejected events interleave", () => {
+    const observability = createObservability({
+      sinkCapacity: 3,
+      now: () => FIXED_LOG_CLOCK,
+    });
+
+    observability.logger.log(
+      asLogInput({
+        ...LIFECYCLE_PROBE_EVENT,
+        cookie: `${PROHIBITED_FIXTURE_MARKER}:cookie`,
+      }),
+    );
+    observability.logger.log(LIFECYCLE_PROBE_EVENT);
+    observability.logger.log(
+      asLogInput({
+        ...RELAY_ACCEPTED_PROBE_EVENT,
+        raw_media: `${PROHIBITED_FIXTURE_MARKER}:raw_media`,
+      }),
+    );
+    observability.logger.log(EVALUATION_COMPLETED_PROBE_EVENT);
+
+    expect(redactionRejections(observability.metrics)).toBe(2);
+    expect(observability.sink.size).toBe(2);
+    expect(observability.sink.records.map((record) => record.event_name)).toEqual([
+      "session.lifecycle.transition",
+      "evaluation.completed",
+    ]);
+    expect(JSON.stringify(observability.sink.records)).not.toContain(
+      PROHIBITED_FIXTURE_MARKER,
+    );
   });
 });
