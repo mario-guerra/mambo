@@ -109,6 +109,77 @@ export type FailureSurface =
       readonly expiresAt?: string;
     };
 
+/** Semantic alert tone applied to a failure or lifecycle surface. */
+export type SurfaceTone = "rose" | "amber" | "neutral";
+
+/** Static literal Tailwind classes for each semantic surface tone. */
+export type SurfaceToneClasses = {
+  readonly container: string;
+  readonly heading: string;
+  readonly description: string;
+  readonly detail: string;
+  readonly action: string;
+};
+
+/**
+ * Static literal class mapping per tone. Every token is written in full so
+ * Tailwind can scan and emit it; no class name is built from fragments.
+ */
+export const STATE_SURFACE_TONE_CLASSES: Readonly<
+  Record<SurfaceTone, SurfaceToneClasses>
+> = Object.freeze({
+  rose: Object.freeze({
+    container: "border-rose-200 bg-rose-50",
+    heading: "text-rose-900",
+    description: "text-rose-800",
+    detail: "text-rose-700",
+    action:
+      "border-rose-300 bg-white text-rose-700 hover:bg-rose-100 focus-visible:ring-rose-500",
+  }),
+  amber: Object.freeze({
+    container: "border-amber-200 bg-amber-50",
+    heading: "text-amber-900",
+    description: "text-amber-800",
+    detail: "text-amber-700",
+    action:
+      "border-amber-300 bg-white text-amber-700 hover:bg-amber-100 focus-visible:ring-amber-500",
+  }),
+  neutral: Object.freeze({
+    container: "border-slate-200 bg-white",
+    heading: "text-slate-900",
+    description: "text-slate-700",
+    detail: "text-slate-600",
+    action:
+      "border-slate-300 bg-white text-slate-700 hover:bg-slate-100 focus-visible:ring-indigo-500",
+  }),
+});
+
+const STATIC_SURFACE_TONES: Readonly<Record<string, SurfaceTone>> =
+  Object.freeze({
+    permission_denied: "rose",
+    device_unavailable: "rose",
+    provider_blocked: "rose",
+    revoked: "rose",
+    expiry: "rose",
+    unsettled_usage: "rose",
+    recovery_rejected: "rose",
+    evaluation_failed: "rose",
+    expired_report: "rose",
+    connection_lost: "amber",
+    cutoff: "amber",
+  });
+
+/**
+ * Deterministic tone for a surface identifier. Declared surfaces carry their
+ * semantic tone; any unrecognized runtime value fails closed to `neutral`.
+ */
+export function stateSurfaceTone(surface: string): SurfaceTone {
+  if (Object.prototype.hasOwnProperty.call(STATIC_SURFACE_TONES, surface)) {
+    return STATIC_SURFACE_TONES[surface];
+  }
+  return "neutral";
+}
+
 /** Truthful participant-facing label for one `SourceState` value. */
 export type SourceStateLabel = {
   readonly label: string;
@@ -143,6 +214,30 @@ export function sourceStateLabel(state: SourceState): SourceStateLabel {
     return UNKNOWN_SOURCE_STATE_LABEL;
   }
   return label;
+}
+
+/** Static literal badge classes for each declared source state. */
+export const SOURCE_STATE_BADGE_CLASSES: Readonly<Record<SourceState, string>> =
+  Object.freeze({
+    not_requested: "border-slate-200 bg-slate-100 text-slate-600",
+    requesting: "border-indigo-200 bg-indigo-50 text-indigo-700",
+    active: "border-emerald-200 bg-emerald-50 text-emerald-700",
+    denied: "border-rose-200 bg-rose-50 text-rose-700",
+    ended: "border-slate-200 bg-slate-100 text-slate-600",
+    unavailable: "border-rose-200 bg-rose-50 text-rose-700",
+    blocked: "border-rose-200 bg-rose-50 text-rose-700",
+  });
+
+const UNKNOWN_SOURCE_STATE_BADGE_CLASS =
+  "border-slate-200 bg-slate-100 text-slate-600";
+
+/**
+ * Exported mapping from a `SourceState` to its static literal badge classes.
+ * Unrecognized runtime values fail closed to the neutral badge.
+ */
+export function sourceStateBadgeClass(state: SourceState): string {
+  const classes: string | undefined = SOURCE_STATE_BADGE_CLASSES[state];
+  return classes ?? UNKNOWN_SOURCE_STATE_BADGE_CLASS;
 }
 
 const READINESS_REASON_COPY: Readonly<Record<ReadinessReason, string>> =
@@ -459,6 +554,8 @@ export function StateView({ surface, onAction }: StateViewProps) {
   const surfaceKind = (surface as { readonly surface?: unknown }).surface;
   const dataSurface =
     typeof surfaceKind === "string" ? surfaceKind : "unrecognized";
+  const toneClasses =
+    STATE_SURFACE_TONE_CLASSES[stateSurfaceTone(dataSurface)];
   return (
     <section
       role="status"
@@ -466,12 +563,16 @@ export function StateView({ surface, onAction }: StateViewProps) {
       aria-atomic="true"
       aria-label={content.title}
       data-surface={dataSurface}
-      className="max-w-xl rounded-md border border-gray-300 p-6"
+      className={`max-w-xl rounded-xl border p-6 shadow-sm ${toneClasses.container}`}
     >
-      <h2 className="text-xl font-semibold">{content.title}</h2>
-      <p className="mt-3">{content.description}</p>
+      <h2 className={`text-xl font-semibold ${toneClasses.heading}`}>
+        {content.title}
+      </h2>
+      <p className={`mt-3 text-sm ${toneClasses.description}`}>
+        {content.description}
+      </p>
       {content.details.length > 0 ? (
-        <ul className="mt-3 list-disc pl-5">
+        <ul className={`mt-3 list-disc space-y-1 pl-5 text-sm ${toneClasses.detail}`}>
           {content.details.map((detail, index) => (
             <li
               key={`${detail.code ?? "detail"}-${index}`}
@@ -490,6 +591,7 @@ export function StateView({ surface, onAction }: StateViewProps) {
                 type="button"
                 data-next-action={next.kind}
                 onClick={() => onAction?.(next.kind)}
+                className={`rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${toneClasses.action}`}
               >
                 {next.label}
               </button>

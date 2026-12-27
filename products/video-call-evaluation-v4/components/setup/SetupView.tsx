@@ -67,7 +67,11 @@ import type {
   ReadinessDecision,
   SourceState,
 } from "../../lib/contracts";
-import { StateView, sourceStateLabel } from "../states/StateView";
+import {
+  StateView,
+  sourceStateBadgeClass,
+  sourceStateLabel,
+} from "../states/StateView";
 
 /** The three independent capture sources; microphone is required. */
 export type SetupSourceKind = "microphone" | "camera" | "screen";
@@ -280,19 +284,28 @@ export function SetupView({
       aria-labelledby={`${idPrefix}-setup-heading`}
       className="max-w-3xl space-y-6"
     >
-      <h1 id={`${idPrefix}-setup-heading`} className="text-2xl font-semibold">
+      <h1
+        id={`${idPrefix}-setup-heading`}
+        className="text-2xl font-semibold text-slate-900"
+      >
         Set up your rehearsal
       </h1>
 
       <section
         aria-labelledby={`${idPrefix}-selection-heading`}
-        className="space-y-4"
+        className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 shadow-sm"
       >
-        <h2 id={`${idPrefix}-selection-heading`} className="text-xl font-semibold">
+        <h2
+          id={`${idPrefix}-selection-heading`}
+          className="text-xl font-semibold text-slate-900"
+        >
           Rehearsal setup
         </h2>
         <div>
-          <label htmlFor={`${idPrefix}-topic`} className="block font-medium">
+          <label
+            htmlFor={`${idPrefix}-topic`}
+            className="block text-sm font-medium text-slate-700"
+          >
             Topic
           </label>
           <input
@@ -301,13 +314,17 @@ export function SetupView({
             type="text"
             required
             autoComplete="off"
+            placeholder="e.g. System design interview"
             value={selection.topic}
             onChange={handleTopicChange}
-            className="mt-1 w-full rounded border border-gray-300 px-2 py-1"
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           />
         </div>
         <div>
-          <label htmlFor={`${idPrefix}-preset`} className="block font-medium">
+          <label
+            htmlFor={`${idPrefix}-preset`}
+            className="block text-sm font-medium text-slate-700"
+          >
             Interview preset (optional)
           </label>
           <input
@@ -315,43 +332,70 @@ export function SetupView({
             name="presetId"
             type="text"
             autoComplete="off"
+            placeholder="e.g. Behavioral"
             value={selection.presetId ?? ""}
             onChange={handlePresetChange}
-            className="mt-1 w-full rounded border border-gray-300 px-2 py-1"
+            className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
           />
         </div>
         <fieldset>
-          <legend className="font-medium">Duration</legend>
-          <div className="mt-1 flex flex-wrap gap-4">
-            {DURATION_CHOICES.map((minutes) => (
-              <label key={minutes} className="inline-flex items-center gap-2">
-                <input
-                  type="radio"
-                  name={`${idPrefix}-duration`}
-                  value={minutes}
-                  checked={selection.durationMinutes === minutes}
-                  onChange={() => handleDurationChange(minutes)}
-                />
-                {minutes} minutes
-              </label>
-            ))}
+          <legend className="text-sm font-medium text-slate-700">
+            Duration
+          </legend>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {DURATION_CHOICES.map((minutes) => {
+              const selected = selection.durationMinutes === minutes;
+              return (
+                <label
+                  key={minutes}
+                  className={
+                    selected
+                      ? "inline-flex cursor-pointer items-center gap-2 rounded-lg border border-indigo-500 bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700"
+                      : "inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 hover:border-slate-400"
+                  }
+                >
+                  <input
+                    type="radio"
+                    name={`${idPrefix}-duration`}
+                    value={minutes}
+                    checked={selected}
+                    onChange={() => handleDurationChange(minutes)}
+                    className="h-4 w-4 accent-indigo-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
+                  />
+                  {minutes} minutes
+                </label>
+              );
+            })}
           </div>
         </fieldset>
         <fieldset>
-          <legend className="font-medium">Spend cap (dollars)</legend>
-          <div className="mt-1 flex flex-wrap gap-4">
-            {SPEND_CAP_CHOICES.map((dollars) => (
-              <label key={dollars} className="inline-flex items-center gap-2">
-                <input
-                  type="radio"
-                  name={`${idPrefix}-spend-cap`}
-                  value={dollars}
-                  checked={selection.spendCapDollars === dollars}
-                  onChange={() => handleSpendCapChange(dollars)}
-                />
-                {`$${dollars}`}
-              </label>
-            ))}
+          <legend className="text-sm font-medium text-slate-700">
+            Spend cap (dollars)
+          </legend>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {SPEND_CAP_CHOICES.map((dollars) => {
+              const selected = selection.spendCapDollars === dollars;
+              return (
+                <label
+                  key={dollars}
+                  className={
+                    selected
+                      ? "inline-flex cursor-pointer items-center gap-2 rounded-lg border border-indigo-500 bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700"
+                      : "inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700 hover:border-slate-400"
+                  }
+                >
+                  <input
+                    type="radio"
+                    name={`${idPrefix}-spend-cap`}
+                    value={dollars}
+                    checked={selected}
+                    onChange={() => handleSpendCapChange(dollars)}
+                    className="h-4 w-4 accent-indigo-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2"
+                  />
+                  {`$${dollars}`}
+                </label>
+              );
+            })}
           </div>
         </fieldset>
       </section>
@@ -359,15 +403,15 @@ export function SetupView({
       <section
         aria-labelledby={`${idPrefix}-disclosure-heading`}
         data-disclosure-region="true"
-        className="rounded-md border border-gray-300 p-4"
+        className="rounded-xl border border-slate-200 bg-slate-50 p-5"
       >
         <h2
           id={`${idPrefix}-disclosure-heading`}
-          className="text-xl font-semibold"
+          className="text-xl font-semibold text-slate-900"
         >
           Before you enable capture
         </h2>
-        <ul className="mt-2 list-disc space-y-1 pl-5">
+        <ul className="mt-3 list-disc space-y-1.5 pl-5 text-sm text-slate-700">
           {disclosures.map((disclosure, index) => (
             <li key={index}>{disclosure}</li>
           ))}
@@ -382,16 +426,19 @@ export function SetupView({
 
       <section
         aria-labelledby={`${idPrefix}-sources-heading`}
-        className="space-y-3"
+        className="space-y-3 rounded-xl border border-slate-200 bg-white p-6 shadow-sm"
       >
-        <h2 id={`${idPrefix}-sources-heading`} className="text-xl font-semibold">
+        <h2
+          id={`${idPrefix}-sources-heading`}
+          className="text-xl font-semibold text-slate-900"
+        >
           Capture sources
         </h2>
-        <p>
+        <p className="text-sm text-slate-600">
           Microphone is required for an interview. Camera and screen are
           independently optional.
         </p>
-        <ul className="space-y-3">
+        <ul className="grid gap-4 sm:grid-cols-3">
           {SETUP_SOURCE_KINDS.map((kind) => {
             const state = sourceStates[kind];
             const sourceState = sourceStateLabel(state);
@@ -404,10 +451,14 @@ export function SetupView({
                   ? "Camera (optional)"
                   : "Screen (optional)";
             return (
-              <li key={kind} data-source={kind} className="rounded border border-gray-300 p-3">
+              <li
+                key={kind}
+                data-source={kind}
+                className="rounded-xl border border-slate-200 bg-slate-50 p-4 shadow-sm"
+              >
                 <div>
                   {kind === "microphone" ? (
-                    <label className="inline-flex items-center gap-2">
+                    <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800">
                       <input
                         type="checkbox"
                         data-source-selection="microphone"
@@ -415,11 +466,12 @@ export function SetupView({
                         disabled
                         readOnly
                         aria-required="true"
+                        className="h-4 w-4 rounded border-slate-300 accent-indigo-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
                       />
                       {label}
                     </label>
                   ) : (
-                    <label className="inline-flex items-center gap-2">
+                    <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800">
                       <input
                         type="checkbox"
                         data-source-selection={kind}
@@ -428,21 +480,27 @@ export function SetupView({
                         onChange={(event) =>
                           handleSourceSelectionChange(kind, event.target.checked)
                         }
+                        className="h-4 w-4 rounded border-slate-300 accent-indigo-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
                       />
                       {label}
                     </label>
                   )}
                 </div>
-                <p className="mt-1">
+                <p className="mt-3 text-xs text-slate-500">
                   <span>Source state: </span>
-                  <span data-source-state={kind}>{sourceState.label}</span>
+                  <span
+                    data-source-state={kind}
+                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${sourceStateBadgeClass(state)}`}
+                  >
+                    {sourceState.label}
+                  </span>
                 </p>
                 <button
                   type="button"
                   data-capture-control={kind}
                   disabled={captureControlDisabled}
                   onClick={() => onRequestSource?.(kind)}
-                  className="mt-2 rounded border border-gray-400 px-3 py-1 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="mt-3 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
                 >
                   Enable {kind}
                 </button>
