@@ -63,6 +63,7 @@ import type {
   TransmissionProofFixture,
 } from "../evidence/validity";
 import { CapabilityChain } from "../capability/chain";
+import type { ConsumeResult } from "../capability/chain";
 import {
   ALLOWLISTED_LOG_FIELDS,
   createInMemoryLogSink,
@@ -71,6 +72,21 @@ import {
 import { createMetricsRegistry } from "../observability/metrics";
 import type { MetricsRegistry } from "../observability/metrics";
 import { SessionRepository } from "../session/repository";
+import {
+  SpendAuthority,
+  STUCK_RESERVATION_THRESHOLD_MS,
+} from "../spend/authority";
+import type {
+  ProviderUsageEvent,
+  TariffEntry,
+  TariffLookup,
+} from "../spend/authority";
+import { parseSessionInstantMs } from "../session/lifecycle";
+import type {
+  LifecycleAction,
+  SessionRecord,
+  TransitionOutcome,
+} from "../session/lifecycle";
 import {
   DEFAULT_GENERATION_TIMEOUT_MS,
   EVALUATION_LOG_EVENT_NAME,
@@ -2668,56 +2684,71 @@ describe("requestEvaluation — generation failure mapping", () => {
   });
 
   it("maps a generator timeout to EVALUATION_GENERATION_FAILED with retryAllowed from nextRetryCount", async () => {
-    const harness = createEngineHarness({
-      generationTimeoutMs: 5,
-      generate: () => new Promise(() => {}),
-    });
-    const response = await requestEvaluation(
-      engineCommand(),
-      harness.dependencies,
-    );
-    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
-    expect(response.retryCount).toBe(1);
-    expect(response.retryAllowed).toBe(true);
-    expect(harness.generateCalls).toHaveLength(1);
+    vi.useFakeTimers();
+    try {
+      const harness = createEngineHarness({
+        generationTimeoutMs: 5,
+        generate: () => new Promise(() => {}),
+      });
+      const pending = requestEvaluation(engineCommand(), harness.dependencies);
+      await vi.advanceTimersByTimeAsync(5);
+      const response = await pending;
+      expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+      expect(response.retryCount).toBe(1);
+      expect(response.retryAllowed).toBe(true);
+      expect(harness.generateCalls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("maps a timeout on the second retry attempt to retryCount 2 with retryAllowed false", async () => {
-    const harness = createEngineHarness({
-      snapshot: engineSnapshot({
-        phase: "evaluation_failed",
-        settlementState: "settled",
-        retryCount: 1,
-      }),
-      generationTimeoutMs: 5,
-      generate: () => new Promise(() => {}),
-    });
-    const response = await requestEvaluation(
-      engineCommand({ kind: "retry" }),
-      harness.dependencies,
-    );
-    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
-    expect(response.retryCount).toBe(2);
-    expect(response.retryAllowed).toBe(false);
-    expect(harness.generateCalls).toHaveLength(1);
+    vi.useFakeTimers();
+    try {
+      const harness = createEngineHarness({
+        snapshot: engineSnapshot({
+          phase: "evaluation_failed",
+          settlementState: "settled",
+          retryCount: 1,
+        }),
+        generationTimeoutMs: 5,
+        generate: () => new Promise(() => {}),
+      });
+      const pending = requestEvaluation(
+        engineCommand({ kind: "retry" }),
+        harness.dependencies,
+      );
+      await vi.advanceTimersByTimeAsync(5);
+      const response = await pending;
+      expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+      expect(response.retryCount).toBe(2);
+      expect(response.retryAllowed).toBe(false);
+      expect(harness.generateCalls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("observes a late rejection after timeout without an unhandled rejection", async () => {
-    let rejectLate!: (reason: unknown) => void;
-    const harness = createEngineHarness({
-      generationTimeoutMs: 5,
-      generate: () =>
-        new Promise((_, reject) => {
-          rejectLate = reject;
-        }),
-    });
-    const response = await requestEvaluation(
-      engineCommand(),
-      harness.dependencies,
-    );
-    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
-    rejectLate(new Error("late failure"));
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    vi.useFakeTimers();
+    try {
+      let rejectLate!: (reason: unknown) => void;
+      const harness = createEngineHarness({
+        generationTimeoutMs: 5,
+        generate: () =>
+          new Promise((_, reject) => {
+            rejectLate = reject;
+          }),
+      });
+      const pending = requestEvaluation(engineCommand(), harness.dependencies);
+      await vi.advanceTimersByTimeAsync(5);
+      const response = await pending;
+      expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+      rejectLate(new Error("late failure"));
+      await vi.advanceTimersByTimeAsync(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   const malformedOutputs: Array<{ label: string; output: unknown }> = [
@@ -3546,6 +3577,986 @@ describe("evaluation module entry point — exported contract and no HTTP surfac
     ];
     for (const pattern of forbiddenSourcePatterns) {
       expect(code, `forbidden source pattern ${pattern}`).not.toMatch(pattern);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MAMBO-4752-14-NOMINALROUTE — nominal accepted-end route matrix.
+//
+// Drives the production session repository, capability chain, lifecycle
+// machine, spend/settlement authority, evaluation engine, and report builder
+// through both accepted-end branches (trusted settlement and explicit
+// release) to report_ready, plus the SC6 blocking assertions (stuck and
+// unsettled blocking, both authorization branches, retry maximum, blocked
+// excess retry, and nominal completion). Every instant comes from an injected
+// clock, every capability and report id comes from an injected deterministic
+// factory, the generator seam is an offline stub, and no real timer or sleep
+// is used by this matrix.
+// ---------------------------------------------------------------------------
+
+const NOMINAL_ROUTE_SESSION_ID = "session-nominal-route";
+const NOMINAL_ROUTE_EXPIRES_AT = EXPIRES_AT;
+
+const NOMINAL_ROUTE_TARIFF: TariffEntry = Object.freeze({
+  tariffId: "tariff_audio_in",
+  modality: "audio_in",
+  unit: "second",
+  tariffDecimal: "0.07",
+  effectiveFrom: "2026-05-01",
+  sourceRef: "fixture://tariffs/audio_in",
+});
+
+const NOMINAL_ROUTE_TARIFF_LOOKUP: TariffLookup = (
+  { tariffId, modality, at },
+) =>
+  tariffId === NOMINAL_ROUTE_TARIFF.tariffId &&
+  modality === NOMINAL_ROUTE_TARIFF.modality &&
+  NOMINAL_ROUTE_TARIFF.effectiveFrom <= at
+    ? NOMINAL_ROUTE_TARIFF
+    : undefined;
+
+function deterministicRouteCapabilityFactory(): () => string {
+  let next = 0;
+  return () => `route-capability-${String((next += 1)).padStart(26, "0")}`;
+}
+
+function nominalRouteUsageEvent(
+  sessionId: string,
+  observedAt: string,
+): ProviderUsageEvent {
+  return {
+    schema_version: "usage.v1",
+    providerEventId: "route-usage-1",
+    sessionId,
+    modality: "audio_in",
+    quantity: 10,
+    tariffId: NOMINAL_ROUTE_TARIFF.tariffId,
+    observedAt,
+  };
+}
+
+function snapshotFromSessionRecord(
+  session: SessionRecord,
+): EvaluationSessionSnapshot {
+  return {
+    sessionId: session.sessionId,
+    phase: session.phase,
+    settlementState: session.settlementState,
+    retryCount: session.retryCount,
+    expiresAt: session.expiresAt,
+  };
+}
+
+async function verifyNominalSuccessor(
+  chain: CapabilityChain,
+  sessionId: string,
+  capability: string,
+): Promise<boolean> {
+  const head = await chain.readHeadForRecovery(sessionId);
+  return (
+    head.ok &&
+    head.headCapability !== null &&
+    head.headCapability === capability
+  );
+}
+
+type NominalRouteHarnessOptions = {
+  readonly sessionId?: string;
+  readonly expiresAt?: string;
+  readonly evidence?: readonly EvidenceRecord[];
+  readonly generator?: (input: GeneratorInput) => unknown;
+};
+
+function createNominalRouteHarness(options: NominalRouteHarnessOptions = {}) {
+  const sessionId = options.sessionId ?? NOMINAL_ROUTE_SESSION_ID;
+  const expiresAt = options.expiresAt ?? NOMINAL_ROUTE_EXPIRES_AT;
+  const initialClockMs = parseSessionInstantMs(NOW);
+  if (initialClockMs === null) {
+    throw new Error("nominal route fixed clock is invalid");
+  }
+  let clockMs = initialClockMs;
+  const currentNow = (): string => new Date(clockMs).toISOString();
+
+  const repository = new SessionRepository({ now: currentNow });
+  const chain = new CapabilityChain({
+    now: currentNow,
+    generateCapability: deterministicRouteCapabilityFactory(),
+  });
+
+  const created = repository.createSession({
+    sessionId,
+    bounds: { durationMinutes: 10, spendCapDollars: 3 },
+    expiresAt,
+  });
+  if (!created.ok) {
+    throw new Error(
+      `nominal route session creation failed: ${created.error}`,
+    );
+  }
+
+  const issued = chain.issueInitial(sessionId, { expiresAt });
+  if (!issued.ok) {
+    throw new Error(`nominal route capability issuance failed: ${issued.error}`);
+  }
+
+  const spend = new SpendAuthority({
+    sessionId,
+    durationMinutes: 10,
+    spendCapDollars: 3,
+    startedAt: new Date(initialClockMs),
+    tariffLookup: NOMINAL_ROUTE_TARIFF_LOOKUP,
+  });
+
+  const evidence: readonly EvidenceRecord[] =
+    options.evidence ??
+    [
+      statementRecord({ sessionId, createdAt: NOW, expiresAt }),
+      eventRecord({ sessionId, createdAt: NOW, expiresAt }),
+      visualRecord({ sessionId, createdAt: NOW, expiresAt }),
+    ];
+
+  const evidenceSession: ReportSessionSnapshot = sessionFixture({
+    sessionId,
+    expiresAt,
+    statements: [statementFixture({ sessionId })],
+    events: [eventFixture({ sessionId, expiresAt })],
+    sourceAuthorizations: [
+      cameraAuthorizationFixture({ sessionId, expiresAt }),
+    ],
+    transmissionProofs: [cameraProofFixture({ sessionId })],
+  });
+
+  const sink = createInMemoryLogSink({ capacity: 256 });
+  const metrics = createMetricsRegistry();
+  const logger = createLogger({ sink, metrics, now: currentNow });
+  const generateCalls: GeneratorInput[] = [];
+  const verifyCalls: Array<{ sessionId: string; capability: string }> = [];
+  const persistedAttempts: EvaluationAttemptRecord[] = [];
+
+  let generator =
+    options.generator ??
+    ((input: GeneratorInput) => validGeneratorOutput({ sessionId: input.sessionId }));
+
+  const dependencies: EvaluationDependencies = {
+    getSessionSnapshot: async (targetSessionId) => {
+      const result = repository.getSession(targetSessionId);
+      return result.ok ? snapshotFromSessionRecord(result.session) : null;
+    },
+    verifyCurrentSuccessor: (targetSessionId, submitted) => {
+      verifyCalls.push({ sessionId: targetSessionId, capability: submitted });
+      return verifyNominalSuccessor(chain, targetSessionId, submitted);
+    },
+    evidenceSession,
+    evidenceRecords: evidence,
+    generate: async (input) => {
+      generateCalls.push(input);
+      return (await generator(input)) as GeneratorOutput;
+    },
+    now: currentNow,
+    newId: deterministicIdFactory(),
+    logger,
+    metrics,
+    persistAttempt: (attempt) => {
+      persistedAttempts.push(attempt);
+    },
+  };
+
+  let capability = issued.capability;
+  const capabilityHistory: string[] = [capability];
+  const phaseHistory: string[] = [created.session.phase];
+
+  const session = (): SessionRecord => {
+    const result = repository.getSession(sessionId);
+    if (!result.ok) {
+      throw new Error(`nominal route session read failed: ${result.error}`);
+    }
+    return result.session;
+  };
+
+  const transition = async (
+    action: LifecycleAction,
+  ): Promise<{
+    readonly consume: ConsumeResult;
+    readonly outcome: TransitionOutcome | null;
+  }> => {
+    const committed: { outcome: TransitionOutcome | null } = { outcome: null };
+    const consume = await chain.consume(sessionId, capability, () => {
+      const applied = repository.transition(sessionId, action);
+      committed.outcome = applied;
+      if (!applied.ok) return { ok: false, error: applied.error };
+      return { ok: true };
+    });
+    if (consume.ok) {
+      capability = consume.successor;
+      capabilityHistory.push(consume.successor);
+      phaseHistory.push(session().phase);
+    }
+    return { consume, outcome: committed.outcome };
+  };
+
+  const request = (
+    kind: EvaluationCommand["kind"],
+    capabilityOverride?: string,
+  ): Promise<EvaluationResponse> =>
+    requestEvaluation(
+      {
+        schema_version: EVALUATION_SCHEMA_VERSION,
+        sessionId,
+        capability: capabilityOverride ?? capability,
+        kind,
+      },
+      dependencies,
+    );
+
+  return {
+    sessionId,
+    repository,
+    chain,
+    spend,
+    evidence,
+    evidenceSession,
+    dependencies,
+    sink,
+    metrics,
+    generateCalls,
+    verifyCalls,
+    persistedAttempts,
+    get capability(): string {
+      return capability;
+    },
+    get capabilityHistory(): readonly string[] {
+      return capabilityHistory;
+    },
+    get phaseHistory(): readonly string[] {
+      return phaseHistory;
+    },
+    get nowIso(): string {
+      return currentNow();
+    },
+    advanceClockMs(ms: number): void {
+      clockMs += ms;
+    },
+    setGenerator(next: (input: GeneratorInput) => unknown): void {
+      generator = next;
+    },
+    session,
+    snapshot(): EvaluationSessionSnapshot {
+      return snapshotFromSessionRecord(session());
+    },
+    transition,
+    request,
+  };
+}
+
+type NominalRouteHarness = ReturnType<typeof createNominalRouteHarness>;
+
+async function expectNominalTransition(
+  route: NominalRouteHarness,
+  action: LifecycleAction,
+): Promise<void> {
+  const previous = route.capability;
+  const result = await route.transition(action);
+  expect(result.consume.ok, `lifecycle ${action} must be accepted`).toBe(true);
+  expect(result.outcome?.ok).toBe(true);
+  if (result.consume.ok) {
+    expect(result.consume.successor).not.toBe(previous);
+    expect(result.consume.successor).toBe(route.capability);
+  }
+  if (result.outcome !== null && result.outcome.ok) {
+    expect(result.outcome.toPhase).toBe(route.session().phase);
+  }
+}
+
+async function expectNominalTransitionRejected(
+  route: NominalRouteHarness,
+  action: LifecycleAction,
+  code: string,
+): Promise<void> {
+  const previous = route.capability;
+  const result = await route.transition(action);
+  expect(result.consume.ok).toBe(false);
+  if (!result.consume.ok) {
+    expect(result.consume.error).toBe(code);
+  }
+  if (result.outcome !== null) {
+    expect(result.outcome.ok).toBe(false);
+    if (!result.outcome.ok) expect(result.outcome.error).toBe(code);
+  }
+  expect(route.capability).toBe(previous);
+}
+
+async function driveToSettling(route: NominalRouteHarness): Promise<void> {
+  await expectNominalTransition(route, "start");
+  expect(route.session()).toMatchObject({
+    phase: "active",
+    settlementState: "none",
+    relayAuthorized: true,
+  });
+  await expectNominalTransition(route, "end");
+  expect(route.session()).toMatchObject({ phase: "ending" });
+  await expectNominalTransition(route, "provider_stop_confirmed");
+  expect(route.session()).toMatchObject({
+    phase: "settling",
+    settlementState: "pending",
+  });
+}
+
+async function driveToTrustedSettlement(
+  route: NominalRouteHarness,
+): Promise<void> {
+  await driveToSettling(route);
+  const began = route.spend.beginSettlement(new Date(route.nowIso));
+  expect(began).toMatchObject({
+    ok: true,
+    state: "pending",
+    reason: "pending_started",
+  });
+  route.advanceClockMs(10_000);
+  const usage = route.spend.applyUsageEvent(
+    nominalRouteUsageEvent(route.sessionId, route.nowIso),
+  );
+  expect(usage.accepted).toBe(true);
+  if (usage.accepted) expect(usage.entry.chargeCents).toBe(70);
+  const decided = route.spend.settle(new Date(route.nowIso), {
+    usageComplete: true,
+  });
+  expect(decided).toMatchObject({
+    ok: true,
+    state: "settled",
+    reason: "trusted_usage",
+  });
+  expect(route.spend.isEvaluationAuthorized()).toBe(true);
+  expect(
+    route.spend.deriveLimits(new Date(route.nowIso)).evaluationAuthorized,
+  ).toBe(true);
+  await expectNominalTransition(route, "settle");
+  expect(route.session()).toMatchObject({
+    phase: "settled",
+    settlementState: "settled",
+  });
+}
+
+async function driveToExplicitRelease(
+  route: NominalRouteHarness,
+): Promise<void> {
+  await driveToSettling(route);
+  const began = route.spend.beginSettlement(new Date(route.nowIso));
+  expect(began).toMatchObject({
+    ok: true,
+    state: "pending",
+    reason: "pending_started",
+  });
+  const released = route.spend.releaseExplicitly(new Date(route.nowIso), {
+    usageComplete: true,
+  });
+  expect(released).toMatchObject({
+    ok: true,
+    state: "released",
+    reason: "zero_trusted_usage",
+  });
+  expect(route.spend.isEvaluationAuthorized()).toBe(true);
+  expect(
+    route.spend.deriveLimits(new Date(route.nowIso)).evaluationAuthorized,
+  ).toBe(true);
+  await expectNominalTransition(route, "release");
+  expect(route.session()).toMatchObject({
+    phase: "released",
+    settlementState: "released",
+  });
+}
+
+function expectNominalReportValid(
+  route: NominalRouteHarness,
+  report: Report,
+): void {
+  expect(report.schema_version).toBe("report.v1");
+  expect(report.sessionId).toBe(route.sessionId);
+  expect(report.createdAt).toBe(route.nowIso);
+  expect(report.expiresAt).toBe(route.session().expiresAt);
+  expect(report.fairnessBoundary).toBe(FAIRNESS_BOUNDARY_TEXT);
+  expect(report.rehearsalDisclaimer).toBe(REHEARSAL_DISCLAIMER_TEXT);
+  expect(Array.isArray(report.limitations)).toBe(true);
+  expect(report.strengths.length).toBeGreaterThan(0);
+  expect(report.opportunities.length).toBeGreaterThan(0);
+  expect(report.nextActions.length).toBeGreaterThan(0);
+  for (const item of [
+    ...report.strengths,
+    ...report.opportunities,
+    ...report.nextActions,
+  ]) {
+    expect(["observation", "coaching_item", "next_action"]).toContain(
+      item.kind,
+    );
+    expect(item.evidenceIds.length).toBeGreaterThan(0);
+    expect(item.evidenceLinks).toEqual(
+      evidenceLinksFor(item.evidenceIds, route.sessionId),
+    );
+  }
+  for (const record of route.evidence) {
+    expect(
+      validateEvidenceRecord(record, route.evidenceSession, route.nowIso).ok,
+    ).toBe(true);
+  }
+  const validated = validateReport(
+    report,
+    route.evidence,
+    route.evidenceSession,
+    route.nowIso,
+  );
+  expect(validated.ok).toBe(true);
+  if (validated.ok) expect(validated.value).toEqual(report);
+}
+
+function recordNominalExpiryTrace(
+  route: NominalRouteHarness,
+  trace: string[],
+): void {
+  const session = route.session();
+  trace.push(
+    JSON.stringify({
+      sessionExpiresAt: session.expiresAt,
+      evidenceExpiresAt: route.evidence.map((record) => record.expiresAt),
+    }),
+  );
+}
+
+function expectNominalExpiryTrace(
+  route: NominalRouteHarness,
+  trace: readonly string[],
+  expectedSessionExpiresAt: string,
+): void {
+  const evidenceExpiresAt = route.evidence.map((record) => record.expiresAt);
+  for (const expiresAt of evidenceExpiresAt) {
+    expect(expiresAt).toBe(expectedSessionExpiresAt);
+  }
+  expect(route.session().expiresAt).toBe(expectedSessionExpiresAt);
+  const expected = JSON.stringify({
+    sessionExpiresAt: expectedSessionExpiresAt,
+    evidenceExpiresAt,
+  });
+  expect(trace.length).toBeGreaterThan(1);
+  for (const entry of trace) {
+    expect(entry).toBe(expected);
+  }
+  for (const input of route.generateCalls) {
+    expect(input.expiresAt).toBe(expectedSessionExpiresAt);
+    for (const record of input.evidence) {
+      expect(record.expiresAt).toBe(expectedSessionExpiresAt);
+    }
+  }
+}
+
+describe("SC6 nominal accepted-end route — production session, lifecycle, settlement, evaluation, and report path", () => {
+  const acceptedEndBranches = [
+    {
+      label: "trusted settlement",
+      finalPhase: "settled",
+      finalSettlementState: "settled",
+      drive: driveToTrustedSettlement,
+    },
+    {
+      label: "explicit release",
+      finalPhase: "released",
+      finalSettlementState: "released",
+      drive: driveToExplicitRelease,
+    },
+  ] as const;
+
+  for (const branch of acceptedEndBranches) {
+    it(`reaches report_ready through settling to ${branch.label} with all validations passing`, async () => {
+      const route = createNominalRouteHarness();
+      const expiryTrace: string[] = [];
+      recordNominalExpiryTrace(route, expiryTrace);
+
+      await branch.drive(route);
+      expect(route.session()).toMatchObject({
+        phase: branch.finalPhase,
+        settlementState: branch.finalSettlementState,
+        retryCount: 0,
+      });
+      recordNominalExpiryTrace(route, expiryTrace);
+
+      const response = await route.request("initial");
+      const report = expectReportReady(response);
+      expect(response.retryCount).toBe(0);
+      expect(response.retryAllowed).toBe(false);
+      expectNominalReportValid(route, report);
+
+      // The engine reports readiness but never fabricates the lifecycle
+      // completion transition: the session is still settled/released.
+      expect(route.session()).toMatchObject({
+        phase: branch.finalPhase,
+        settlementState: branch.finalSettlementState,
+        retryCount: 0,
+      });
+      await expectNominalTransitionRejected(
+        route,
+        "evaluation_succeeded",
+        "ILLEGAL_TRANSITION",
+      );
+      recordNominalExpiryTrace(route, expiryTrace);
+
+      await expectNominalTransition(route, "request_evaluation");
+      expect(route.session()).toMatchObject({
+        phase: "evaluating",
+        settlementState: branch.finalSettlementState,
+        retryCount: 0,
+      });
+      await expectNominalTransition(route, "evaluation_succeeded");
+      expect(route.session()).toMatchObject({
+        phase: "report_ready",
+        settlementState: branch.finalSettlementState,
+        retryCount: 0,
+      });
+      recordNominalExpiryTrace(route, expiryTrace);
+      expectNominalExpiryTrace(route, expiryTrace, NOMINAL_ROUTE_EXPIRES_AT);
+    });
+  }
+
+  it("blocks a stuck reservation with EVALUATION_PREREQ_UNSETTLED before verification or generation", async () => {
+    const route = createNominalRouteHarness();
+    await driveToSettling(route);
+    const began = route.spend.beginSettlement(new Date(route.nowIso));
+    expect(began).toMatchObject({
+      ok: true,
+      state: "pending",
+      reason: "pending_started",
+    });
+    expect(
+      route.spend.deriveLimits(new Date(route.nowIso)).stuckReservation,
+    ).toBe(false);
+
+    route.advanceClockMs(STUCK_RESERVATION_THRESHOLD_MS - 1);
+    expect(route.spend.detectStuckReservation(new Date(route.nowIso))).toBe(
+      false,
+    );
+    expect(
+      route.spend.deriveLimits(new Date(route.nowIso)).stuckReservation,
+    ).toBe(false);
+
+    route.advanceClockMs(1);
+    expect(route.spend.detectStuckReservation(new Date(route.nowIso))).toBe(
+      true,
+    );
+    expect(
+      route.spend.deriveLimits(new Date(route.nowIso)).stuckReservation,
+    ).toBe(true);
+    expect(
+      route.spend.deriveLimits(new Date(route.nowIso)).evaluationAuthorized,
+    ).toBe(false);
+    expect(route.session()).toMatchObject({
+      phase: "settling",
+      settlementState: "pending",
+    });
+
+    const response = await route.request("initial");
+    const error = expectRejected(response, "EVALUATION_PREREQ_UNSETTLED");
+    expect(error).toBeInstanceOf(EvaluationError);
+    expect(response.retryCount).toBe(0);
+    expect(response.retryAllowed).toBe(false);
+    expect(route.verifyCalls).toHaveLength(0);
+    expect(route.generateCalls).toHaveLength(0);
+    expect(route.persistedAttempts).toHaveLength(0);
+  });
+
+  it("blocks an unsettled session with EVALUATION_PREREQ_UNSETTLED before verification or generation", async () => {
+    const route = createNominalRouteHarness();
+    await driveToSettling(route);
+    const began = route.spend.beginSettlement(new Date(route.nowIso));
+    expect(began.ok).toBe(true);
+
+    const defective = route.spend.applyUsageEvent({
+      ...nominalRouteUsageEvent(route.sessionId, route.nowIso),
+      modality: "video_in",
+    } as unknown as ProviderUsageEvent);
+    expect(defective.accepted).toBe(false);
+    if (!defective.accepted) {
+      expect(defective.error).toBe("USAGE_UNSUPPORTED");
+    }
+
+    const decided = route.spend.settle(new Date(route.nowIso), {
+      usageComplete: true,
+    });
+    expect(decided).toMatchObject({
+      ok: true,
+      state: "blocked_unsettled",
+      reason: "usage_defect",
+    });
+    expect(route.spend.isEvaluationAuthorized()).toBe(false);
+
+    await expectNominalTransition(route, "unsettle");
+    expect(route.session()).toMatchObject({
+      phase: "unsettled",
+      settlementState: "blocked_unsettled",
+    });
+
+    const response = await route.request("initial");
+    expectRejected(response, "EVALUATION_PREREQ_UNSETTLED");
+    expect(response.retryCount).toBe(0);
+    expect(response.retryAllowed).toBe(false);
+    expect(route.verifyCalls).toHaveLength(0);
+    expect(route.generateCalls).toHaveLength(0);
+    expect(route.persistedAttempts).toHaveLength(0);
+    await expectNominalTransitionRejected(
+      route,
+      "request_evaluation",
+      "ILLEGAL_TRANSITION",
+    );
+    expect(route.session().phase).toBe("unsettled");
+  });
+
+  it("rejects a stale or missing successor with EVALUATION_SUCCESSION_REQUIRED before any generation call", async () => {
+    const route = createNominalRouteHarness();
+    await driveToTrustedSettlement(route);
+    const current = route.capability;
+    const stale = route.capabilityHistory.at(-2);
+    expect(stale).toBeDefined();
+    if (stale === undefined) return;
+
+    const staleResponse = await route.request("initial", stale);
+    const staleError = expectRejected(
+      staleResponse,
+      "EVALUATION_SUCCESSION_REQUIRED",
+    );
+    expect(staleError).toBeInstanceOf(EvaluationError);
+    expect(staleResponse.retryCount).toBe(0);
+    expect(staleResponse.retryAllowed).toBe(false);
+    expect(route.verifyCalls).toHaveLength(1);
+    expect(route.generateCalls).toHaveLength(0);
+    expect(route.persistedAttempts).toHaveLength(0);
+
+    const revoked = await route.chain.revokeSession(route.sessionId);
+    expect(revoked.ok).toBe(true);
+    const missingHeadResponse = await route.request("initial", current);
+    expectRejected(missingHeadResponse, "EVALUATION_SUCCESSION_REQUIRED");
+    expect(route.verifyCalls).toHaveLength(2);
+    expect(route.generateCalls).toHaveLength(0);
+    expect(route.persistedAttempts).toHaveLength(0);
+
+    const unissuedResponse = await route.request(
+      "initial",
+      "CAPABILITY-NEVER-ISSUED-BY-THIS-CHAIN-000000001",
+    );
+    expectRejected(unissuedResponse, "EVALUATION_SUCCESSION_REQUIRED");
+    expect(route.generateCalls).toHaveLength(0);
+    expect(route.session()).toMatchObject({
+      phase: "settled",
+      settlementState: "settled",
+      retryCount: 0,
+    });
+  });
+
+  it("allows the first retry at retryCount 1 and completes the accepted retry route", async () => {
+    const route = createNominalRouteHarness();
+    await driveToTrustedSettlement(route);
+    route.setGenerator(() => {
+      throw new Error("provider unavailable");
+    });
+    const initialFailure = await route.request("initial");
+    expectEvaluationFailed(initialFailure, "EVALUATION_GENERATION_FAILED");
+    expect(initialFailure.retryCount).toBe(1);
+    expect(initialFailure.retryAllowed).toBe(true);
+
+    await expectNominalTransition(route, "request_evaluation");
+    await expectNominalTransition(route, "evaluation_failed");
+    expect(route.session()).toMatchObject({
+      phase: "evaluation_failed",
+      settlementState: "settled",
+      retryCount: 1,
+    });
+
+    route.setGenerator((input) =>
+      validGeneratorOutput({ sessionId: input.sessionId }),
+    );
+    const retryResponse = await route.request("retry");
+    const report = expectReportReady(retryResponse);
+    expect(retryResponse.retryCount).toBe(1);
+    expect(retryResponse.retryAllowed).toBe(false);
+    expect(report.retryCount).toBe(1);
+    expect(report.expiresAt).toBe(route.session().expiresAt);
+    expectNominalReportValid(route, report);
+    const retryInput = route.generateCalls.at(-1);
+    expect(retryInput).toMatchObject({
+      sessionId: route.sessionId,
+      kind: "retry",
+      retryCount: 1,
+      expiresAt: route.session().expiresAt,
+    });
+
+    // A report_ready response must not fabricate the report_ready phase.
+    expect(route.session()).toMatchObject({
+      phase: "evaluation_failed",
+      retryCount: 1,
+    });
+    await expectNominalTransition(route, "retry_evaluation");
+    expect(route.session()).toMatchObject({
+      phase: "evaluating",
+      retryCount: 1,
+    });
+    await expectNominalTransition(route, "evaluation_succeeded");
+    expect(route.session()).toMatchObject({
+      phase: "report_ready",
+      settlementState: "settled",
+      retryCount: 1,
+    });
+  });
+
+  it("blocks the excess retry at retryCount 2 with EVALUATION_RETRY_EXHAUSTED before any generation call", async () => {
+    const route = createNominalRouteHarness();
+    await driveToTrustedSettlement(route);
+    route.setGenerator(() => {
+      throw new Error("provider unavailable");
+    });
+
+    const initialFailure = await route.request("initial");
+    expectEvaluationFailed(initialFailure, "EVALUATION_GENERATION_FAILED");
+    expect(initialFailure.retryCount).toBe(1);
+    expect(initialFailure.retryAllowed).toBe(true);
+    await expectNominalTransition(route, "request_evaluation");
+    await expectNominalTransition(route, "evaluation_failed");
+    expect(route.session().retryCount).toBe(1);
+
+    const retryFailure = await route.request("retry");
+    expectEvaluationFailed(retryFailure, "EVALUATION_GENERATION_FAILED");
+    expect(retryFailure.retryCount).toBe(2);
+    expect(retryFailure.retryAllowed).toBe(false);
+    await expectNominalTransition(route, "retry_evaluation");
+    await expectNominalTransition(route, "evaluation_failed");
+    expect(route.session()).toMatchObject({
+      phase: "evaluation_failed",
+      settlementState: "settled",
+      retryCount: 2,
+    });
+
+    await expectNominalTransitionRejected(
+      route,
+      "retry_evaluation",
+      "EVALUATION_RETRY_EXHAUSTED",
+    );
+    expect(route.session().retryCount).toBe(2);
+
+    const generateCallsBefore = route.generateCalls.length;
+    const verifyCallsBefore = route.verifyCalls.length;
+    const persistedBefore = route.persistedAttempts.length;
+    const blockedResponse = await route.request("retry");
+    const blockedError = expectRejected(
+      blockedResponse,
+      "EVALUATION_RETRY_EXHAUSTED",
+    );
+    expect(blockedError).toBeInstanceOf(EvaluationError);
+    expect(blockedResponse.retryCount).toBe(2);
+    expect(blockedResponse.retryAllowed).toBe(false);
+    expect("report" in blockedResponse).toBe(false);
+    expect(route.verifyCalls).toHaveLength(verifyCallsBefore + 1);
+    expect(route.generateCalls).toHaveLength(generateCallsBefore);
+    expect(route.persistedAttempts).toHaveLength(persistedBefore);
+    expect(route.session()).toMatchObject({
+      phase: "evaluation_failed",
+      retryCount: 2,
+    });
+  });
+
+  const generationFailureCases: Array<{
+    readonly label: string;
+    readonly generator: (input: GeneratorInput) => unknown;
+  }> = [
+    {
+      label: "a generator failure",
+      generator: () => {
+        throw new Error("provider offline");
+      },
+    },
+    {
+      label: "malformed generator output",
+      generator: (input) => ({
+        sessionId: input.sessionId,
+        strengths: "not-an-array",
+      }),
+    },
+  ];
+
+  for (const failureCase of generationFailureCases) {
+    it(`maps ${failureCase.label} to evaluation_failed with no report-durable artifact and no success status`, async () => {
+      const route = createNominalRouteHarness({
+        generator: failureCase.generator,
+      });
+      await driveToTrustedSettlement(route);
+
+      const response = await route.request("initial");
+      const error = expectEvaluationFailed(
+        response,
+        "EVALUATION_GENERATION_FAILED",
+      );
+      expect(error).toBeInstanceOf(EvaluationError);
+      expect(response.retryCount).toBe(1);
+      expect(response.retryAllowed).toBe(true);
+      expect("report" in response).toBe(false);
+      expect(route.generateCalls).toHaveLength(1);
+
+      expect(route.persistedAttempts).toHaveLength(1);
+      const attempt = route.persistedAttempts[0]!;
+      expect(attempt).toEqual({
+        sessionId: route.sessionId,
+        kind: "initial",
+        outcome: "evaluation_failed",
+        retryCount: 1,
+        retryAllowed: true,
+      });
+      expect(Object.keys(attempt).sort()).toEqual(
+        ["sessionId", "kind", "outcome", "retryCount", "retryAllowed"].sort(),
+      );
+      expect("reportId" in attempt).toBe(false);
+      expect("report" in attempt).toBe(false);
+      expect(JSON.stringify(response)).not.toContain("reportId");
+
+      expect(route.session()).toMatchObject({
+        phase: "settled",
+        settlementState: "settled",
+        retryCount: 0,
+      });
+      await expectNominalTransitionRejected(
+        route,
+        "evaluation_succeeded",
+        "ILLEGAL_TRANSITION",
+      );
+      expect(route.session()).toMatchObject({
+        phase: "settled",
+        settlementState: "settled",
+        retryCount: 0,
+      });
+    });
+  }
+
+  it("leaves session.expiresAt and every evidence expiresAt byte-identical across the failure and exhausted-retry route trace", async () => {
+    const expiresAt = "2026-05-01T18:00:00.000Z";
+    const route = createNominalRouteHarness({ expiresAt });
+    const expireTrace: string[] = [];
+    recordNominalExpiryTrace(route, expireTrace);
+
+    await expectNominalTransition(route, "start");
+    recordNominalExpiryTrace(route, expireTrace);
+    await expectNominalTransition(route, "end");
+    recordNominalExpiryTrace(route, expireTrace);
+    await expectNominalTransition(route, "provider_stop_confirmed");
+    recordNominalExpiryTrace(route, expireTrace);
+
+    const began = route.spend.beginSettlement(new Date(route.nowIso));
+    expect(began.ok).toBe(true);
+    route.advanceClockMs(10_000);
+    const usage = route.spend.applyUsageEvent(
+      nominalRouteUsageEvent(route.sessionId, route.nowIso),
+    );
+    expect(usage.accepted).toBe(true);
+    const decided = route.spend.settle(new Date(route.nowIso), {
+      usageComplete: true,
+    });
+    expect(decided.state).toBe("settled");
+    await expectNominalTransition(route, "settle");
+    recordNominalExpiryTrace(route, expireTrace);
+
+    route.setGenerator(() => {
+      throw new Error("provider unavailable");
+    });
+    const initialFailure = await route.request("initial");
+    expectEvaluationFailed(initialFailure, "EVALUATION_GENERATION_FAILED");
+    recordNominalExpiryTrace(route, expireTrace);
+
+    await expectNominalTransition(route, "request_evaluation");
+    recordNominalExpiryTrace(route, expireTrace);
+    await expectNominalTransition(route, "evaluation_failed");
+    recordNominalExpiryTrace(route, expireTrace);
+
+    const retryFailure = await route.request("retry");
+    expectEvaluationFailed(retryFailure, "EVALUATION_GENERATION_FAILED");
+    recordNominalExpiryTrace(route, expireTrace);
+
+    await expectNominalTransition(route, "retry_evaluation");
+    recordNominalExpiryTrace(route, expireTrace);
+    await expectNominalTransition(route, "evaluation_failed");
+    recordNominalExpiryTrace(route, expireTrace);
+
+    const blockedResponse = await route.request("retry");
+    expectRejected(blockedResponse, "EVALUATION_RETRY_EXHAUSTED");
+    recordNominalExpiryTrace(route, expireTrace);
+    expect(route.session()).toMatchObject({
+      phase: "evaluation_failed",
+      retryCount: 2,
+    });
+    expectNominalExpiryTrace(route, expireTrace, expiresAt);
+  });
+
+  it("leaves session.expiresAt and every evidence expiresAt byte-identical across the accepted retry route trace", async () => {
+    const expiresAt = "2026-05-01T18:00:00.000Z";
+    const route = createNominalRouteHarness({ expiresAt });
+    const expireTrace: string[] = [];
+    recordNominalExpiryTrace(route, expireTrace);
+
+    await driveToTrustedSettlement(route);
+    recordNominalExpiryTrace(route, expireTrace);
+
+    route.setGenerator(() => {
+      throw new Error("provider unavailable");
+    });
+    const initialFailure = await route.request("initial");
+    expectEvaluationFailed(initialFailure, "EVALUATION_GENERATION_FAILED");
+    recordNominalExpiryTrace(route, expireTrace);
+    await expectNominalTransition(route, "request_evaluation");
+    recordNominalExpiryTrace(route, expireTrace);
+    await expectNominalTransition(route, "evaluation_failed");
+    recordNominalExpiryTrace(route, expireTrace);
+
+    route.setGenerator((input) =>
+      validGeneratorOutput({ sessionId: input.sessionId }),
+    );
+    const retryResponse = await route.request("retry");
+    const report = expectReportReady(retryResponse);
+    expect(report.expiresAt).toBe(expiresAt);
+    expect(retryResponse.retryCount).toBe(1);
+    expectNominalReportValid(route, report);
+    recordNominalExpiryTrace(route, expireTrace);
+
+    await expectNominalTransition(route, "retry_evaluation");
+    recordNominalExpiryTrace(route, expireTrace);
+    await expectNominalTransition(route, "evaluation_succeeded");
+    recordNominalExpiryTrace(route, expireTrace);
+    expect(route.session()).toMatchObject({
+      phase: "report_ready",
+      retryCount: 1,
+    });
+    expectNominalExpiryTrace(route, expireTrace, expiresAt);
+  });
+
+  async function captureNominalAcceptedEnd(
+    branch: "trusted_settlement" | "explicit_release",
+  ): Promise<string> {
+    const route = createNominalRouteHarness();
+    if (branch === "trusted_settlement") {
+      await driveToTrustedSettlement(route);
+    } else {
+      await driveToExplicitRelease(route);
+    }
+    const response = await route.request("initial");
+    expectReportReady(response);
+    await expectNominalTransition(route, "request_evaluation");
+    await expectNominalTransition(route, "evaluation_succeeded");
+    return JSON.stringify({
+      phaseHistory: route.phaseHistory,
+      response,
+      persistedAttempts: route.persistedAttempts,
+      generatorInputs: route.generateCalls,
+      session: route.session(),
+    });
+  }
+
+  it("produces byte-identical accepted-end trace and report JSON across repeated deterministic runs", async () => {
+    for (const branch of [
+      "trusted_settlement",
+      "explicit_release",
+    ] as const) {
+      const first = await captureNominalAcceptedEnd(branch);
+      const second = await captureNominalAcceptedEnd(branch);
+      expect(second).toBe(first);
     }
   });
 });
