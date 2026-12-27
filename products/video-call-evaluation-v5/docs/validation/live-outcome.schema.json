@@ -1,0 +1,258 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mambo.invalid/products/video-call-evaluation-v5/docs/validation/live-outcome.schema.json",
+  "title": "Rehearsal v5 live validation outcome",
+  "description": "Strict record of one Rehearsal v5 live validation run. A merge-time artifact carries status \"pending\" with executed=false and liveSuccess=false; only a later operator-produced outcome may carry status \"executed\". Credential values are never recorded.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "status",
+    "executed",
+    "liveSuccess",
+    "recordedAtServer",
+    "executedAtServer",
+    "pendingReason",
+    "environment",
+    "checks",
+    "notes"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "live-outcome.v1"
+    },
+    "status": {
+      "enum": [
+        "pending",
+        "executed"
+      ]
+    },
+    "executed": {
+      "type": "boolean"
+    },
+    "liveSuccess": {
+      "type": "boolean"
+    },
+    "recordedAtServer": {
+      "$ref": "#/$defs/isoTimestamp"
+    },
+    "executedAtServer": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/isoTimestamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pendingReason": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "commit",
+        "runtime",
+        "operator"
+      ],
+      "properties": {
+        "commit": {
+          "$ref": "#/$defs/nonEmptyString"
+        },
+        "runtime": {
+          "enum": [
+            "operator-live-harness"
+          ]
+        },
+        "operator": {
+          "$ref": "#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "checkId",
+          "category",
+          "status",
+          "detail"
+        ],
+        "properties": {
+          "checkId": {
+            "$ref": "#/$defs/nonEmptyString"
+          },
+          "category": {
+            "enum": [
+              "provider",
+              "capture",
+              "evidence",
+              "evaluation",
+              "retention",
+              "recovery"
+            ]
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "passed",
+              "failed"
+            ]
+          },
+          "detail": {
+            "$ref": "#/$defs/nonEmptyString"
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/nonEmptyString"
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "pending"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "executed": {
+            "const": false
+          },
+          "liveSuccess": {
+            "const": false
+          },
+          "executedAtServer": {
+            "type": "null"
+          },
+          "pendingReason": {
+            "$ref": "#/$defs/nonEmptyString"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "const": "pending"
+                }
+              },
+              "required": [
+                "status"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "executed"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "executed": {
+            "const": true
+          },
+          "executedAtServer": {
+            "$ref": "#/$defs/isoTimestamp"
+          },
+          "pendingReason": {
+            "type": "null"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ]
+                }
+              },
+              "required": [
+                "status"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "executed"
+          },
+          "liveSuccess": {
+            "const": true
+          }
+        },
+        "required": [
+          "status",
+          "liveSuccess"
+        ]
+      },
+      "then": {
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "status": {
+                  "const": "passed"
+                }
+              },
+              "required": [
+                "status"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "isoTimestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "nonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    }
+  }
+}

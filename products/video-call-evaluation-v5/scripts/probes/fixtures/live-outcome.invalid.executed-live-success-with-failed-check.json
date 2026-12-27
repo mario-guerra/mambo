@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "live-outcome.v1",
+  "status": "executed",
+  "executed": true,
+  "liveSuccess": true,
+  "recordedAtServer": "2026-01-01T00:00:00.000Z",
+  "executedAtServer": "2026-01-01T00:10:00.000Z",
+  "pendingReason": null,
+  "environment": {
+    "commit": "executed-commit",
+    "runtime": "operator-live-harness",
+    "operator": "operator-one"
+  },
+  "checks": [
+    {
+      "checkId": "provider-transport",
+      "category": "provider",
+      "status": "failed",
+      "detail": "Invalid fixture: live success requires every recorded check to pass."
+    }
+  ],
+  "notes": ["Negative schema fixture."]
+}

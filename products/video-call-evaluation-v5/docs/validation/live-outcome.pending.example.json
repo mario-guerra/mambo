@@ -1,0 +1,44 @@
+{
+  "schemaVersion": "live-outcome.v1",
+  "status": "pending",
+  "executed": false,
+  "liveSuccess": false,
+  "recordedAtServer": "2026-01-01T00:00:00.000Z",
+  "executedAtServer": null,
+  "pendingReason": "Live validation has not been executed. This example records pending live work only and makes no live-success claim.",
+  "environment": {
+    "commit": "pending-commit",
+    "runtime": "operator-live-harness",
+    "operator": "pending-operator"
+  },
+  "checks": [
+    {
+      "checkId": "provider-transport",
+      "category": "provider",
+      "status": "pending",
+      "detail": "Pending live execution of the server-owned provider transport check."
+    },
+    {
+      "checkId": "capture-activation",
+      "category": "capture",
+      "status": "pending",
+      "detail": "Pending live execution of genuine capture activation and synthetic rejection."
+    },
+    {
+      "checkId": "evidence-evaluation",
+      "category": "evidence",
+      "status": "pending",
+      "detail": "Pending live execution of evidence validation and grounded evaluation."
+    },
+    {
+      "checkId": "retention-sweep",
+      "category": "retention",
+      "status": "pending",
+      "detail": "Pending live execution of the deterministic retention sweep."
+    }
+  ],
+  "notes": [
+    "Merge-time artifact: status remains pending until an operator executes the live runbook.",
+    "This file contains no credential values and no live-success claim."
+  ]
+}
