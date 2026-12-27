@@ -12,7 +12,12 @@
     "start": "next start",
     "test": "vitest run",
     "lint": "eslint . --max-warnings=0 && tsc --noEmit",
-    "test:browser": "pnpm install --frozen-lockfile --ignore-workspace && playwright test"
+    "test:browser": "pnpm install --frozen-lockfile --ignore-workspace && playwright test",
+    "probes:compile": "tsc --strict --target ES2022 --module commonjs --moduleResolution node --esModuleInterop --skipLibCheck --lib es2022,dom,dom.iterable --outDir node_modules/.cache/mambo-probes scripts/probes/dry-run.ts scripts/probes/non-dry-run.ts",
+    "probe:dry-run": "pnpm run probes:compile && node node_modules/.cache/mambo-probes/scripts/probes/dry-run.js",
+    "probe:non-dry-run": "pnpm run probes:compile && node node_modules/.cache/mambo-probes/scripts/probes/non-dry-run.js",
+    "probe:schema:positive": "pnpm run probes:compile && node node_modules/.cache/mambo-probes/scripts/probes/dry-run.js --validate-schema docs/live-outcome.pending.example.json",
+    "probe:schema:negative": "pnpm run probes:compile && node node_modules/.cache/mambo-probes/scripts/probes/dry-run.js --validate-schema-reject"
   },
   "dependencies": {
     "next": "16.5.3",
@@ -27,6 +32,7 @@
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.4.0",
+    "ajv": "8.20.0",
     "autoprefixer": "10.4.21",
     "eslint": "9.39.5",
     "eslint-config-next": "16.5.3",
