@@ -230,3 +230,104 @@ Acceptance/bar-intent notes for this member:
   elapsed time under 20,000 ms using injected clocks; `evaluation.test.ts:945-984`
   statically verifies the module imports only the three verified product
   modules and uses no forbidden API.
+
+## 8 — Final verification record (MAMBO-4752-14-NOMINALROUTE)
+
+Appended by MAMBO-4752-14-NOMINALROUTE after adding the nominal accepted-end
+route test matrix to `products/video-call-evaluation-v4/lib/evaluation/evaluation.test.ts`.
+Every claim and pass status below is recorded in this committed document only;
+no claim is transmitted out of band. Access date: 2026-12-27. All executed
+commands ran from `products/video-call-evaluation-v4` against the tree
+committed by this take.
+
+### 8.1 Route-matrix import ledger (module specifier -> symbol -> file:line)
+
+Production modules are consumed unmodified except for the offline generator
+seam injected through `EvaluationDependencies.generate`; no domain module was
+edited by this take.
+
+| Module specifier | Exported symbol | Definition file:line | Test usage |
+|---|---|---|---|
+| `../session/repository` | `SessionRepository` | `lib/session/repository.ts:69` | `evaluation.test.ts:74`, `:3681`, `:3769` |
+| `../session/repository` | `createSession`, `getSession`, `transition` | `lib/session/repository.ts:157`, `:237`, `:263` | `evaluation.test.ts:3687`, `:3743`, `:3777` |
+| `../capability/chain` | `CapabilityChain` | `lib/capability/chain.ts:236` | `evaluation.test.ts:65`, `:3682` |
+| `../capability/chain` | `issueInitial`, `consume`, `revokeSession`, `readHeadForRecovery` | `lib/capability/chain.ts:283`, `:357`, `:393`, `:406` | `evaluation.test.ts:3698`, `:3777`, `:3651`, `:4229` |
+| `../session/lifecycle` | `parseSessionInstantMs` | `lib/session/lifecycle.ts:175` | `evaluation.test.ts:84`, `:3674` |
+| `../session/lifecycle` | `LIFECYCLE_TRANSITION_TABLE`, `applyTransition`, `canRetryEvaluation` | `lib/session/lifecycle.ts:275`, `:385`, `:367` | consumed transitively via `SessionRepository.transition` at `evaluation.test.ts:3777` |
+| `../spend/authority` | `SpendAuthority` | `lib/spend/authority.ts:337` | `evaluation.test.ts:75-78`, `:3703` |
+| `../spend/authority` | `beginSettlement`, `settle`, `releaseExplicitly`, `detectStuckReservation`, `deriveLimits`, `isEvaluationAuthorized` | `lib/spend/authority.ts:571`, `:606`, `:638`, `:684`, `:519`, `:693` | `evaluation.test.ts:3905-3968`, `:4117-4208` |
+| `../spend/authority` | `STUCK_RESERVATION_THRESHOLD_MS` | `lib/spend/authority.ts:182` | `evaluation.test.ts:77`, `:4130` |
+| `./engine` | `requestEvaluation` | `lib/evaluation/engine.ts:839` | `evaluation.test.ts:90-96`, `:3798` |
+| `./reportBuilder` | `validateReport`, `validateEvidenceRecord`, `FAIRNESS_BOUNDARY_TEXT`, `REHEARSAL_DISCLAIMER_TEXT` | `lib/evaluation/reportBuilder.ts:1073`, `:542`, `:101`, `:108` | `evaluation.test.ts:33-45`, `:3969-4009` |
+
+### 8.2 Nominal accepted-end route matrix
+
+The SC6 matrix lives at `evaluation.test.ts:4050-4562`:
+
+- Trusted-settlement and explicit-release accepted-end branches through the
+  production session repository, capability chain, lifecycle machine, spend
+  authority, `requestEvaluation`, and report builder to `report_ready`, with
+  `validateReport` and `validateEvidenceRecord` passing on the composed report
+  (`evaluation.test.ts:4050-4116`).
+- Stuck-reservation blocking at the 60,000 ms boundary and unsettled blocking
+  reject with `EVALUATION_PREREQ_UNSETTLED` before successor verification or
+  any generation call (`evaluation.test.ts:4117-4208`).
+- Stale, revoked/missing-head, and unissued successors reject with
+  `EVALUATION_SUCCESSION_REQUIRED` before any generation call
+  (`evaluation.test.ts:4209-4249`).
+- Retry maximum: the first retry at authoritative `retryCount` 1 succeeds and
+  reaches `report_ready` (`evaluation.test.ts:4250-4304`); the excess retry at
+  authoritative `retryCount` 2 is rejected with `EVALUATION_RETRY_EXHAUSTED`
+  before any generation call and through the lifecycle table
+  (`evaluation.test.ts:4305-4379`).
+- Generator failure and malformed generator output both map to
+  `evaluation_failed`/`EVALUATION_GENERATION_FAILED` with no report-durable
+  artifact (persisted attempt carries no `reportId` or report) and no
+  `report_ready` phase emitted without the required lifecycle transitions
+  (`evaluation.test.ts:4360-4430`).
+- Failure, exhausted-retry, and accepted-retry route traces leave the session
+  `expiresAt` and every evidence record/input `expiresAt` byte-identical
+  (`evaluation.test.ts:4431-4551`).
+- Injected deterministic clocks, capability factory, and report-id factory
+  produce byte-identical accepted-end trace and report JSON across repeated
+  fresh runs (`evaluation.test.ts:4552-4562`); `vi.useFakeTimers()` replaces
+  the three engine timeout tests' timers (`evaluation.test.ts:2686-2755`) and
+  `setTimeout`/sleep is absent from the suite.
+
+### 8.3 Registered toolchain runs and pass status
+
+Commands registered for `products/video-call-evaluation-v4` in
+`config/test-commands.v2.toml:114-128` were executed in order with
+`cwd = "products/video-call-evaluation-v4"`; every command exited 0:
+
+| Step | Command | Result |
+|---|---|---|
+| deterministic install | `pnpm install --frozen-lockfile --ignore-workspace` | exit 0 — "Lockfile is up to date, resolution step is skipped / Already up to date"; no dependency added |
+| build | `pnpm run build` | exit 0 — Next.js 16.5.3 production build compiled successfully, TypeScript check finished, five static pages generated |
+| test | `pnpm run test` | exit 0 — `Test Files  21 passed (21)`, `Tests  1353 passed (1353)` |
+| lint | `pnpm run lint` | exit 0 — `eslint . --max-warnings=0 && tsc --noEmit` passed with no warnings or errors |
+
+Focused deterministic repeated-run evidence:
+
+- `pnpm exec vitest run lib/evaluation/evaluation.test.ts` run twice: both
+  exit 0 with `Test Files  1 passed (1)` and `Tests  195 passed (195)`, using
+  the committed Vitest configuration without any harness edit.
+- `pnpm exec vitest list lib/evaluation/evaluation.test.ts` run twice produced
+  byte-identical enumerations (`sha256
+  704408a33e8c30e81502a954d2759721eb99bfe0e306628cc761c235087bf2e9` for both
+  runs; 108 listed describe/test entries covering the instantiated 195 tests).
+- No real timer or sleep remains in the suite: the three engine timeout cases
+  use `vi.useFakeTimers()`/`vi.advanceTimersByTimeAsync` and all route-matrix
+  instants come from the injected `clockMs` clock with injected capability and
+  id factories.
+
+### 8.4 Scope, locked files, and dependency statement
+
+- Modified paths only: `lib/evaluation/evaluation.test.ts` and this appended
+  section of `docs/reports/mambo-4752-14-verified-facts.md`.
+- No locked path was created, modified, or deleted (`.lockedfiles:5-18`; the
+  product `docs/reports/` and `lib/evaluation/` paths match none of the globs).
+- No dependency was added or installed beyond the committed
+  `pnpm-lock.yaml`; no harness, CI, or verification registry was edited; no
+  test was deleted, renamed, skipped, ignored, or weakened and no
+  lint-suppression attribute was added.
