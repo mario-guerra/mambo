@@ -568,6 +568,17 @@ impl ProgramQueue {
 /// makes a crashed-and-restarted dispatch workflow resume rather than
 /// restart.
 pub fn derive_queue(facts: &ProgramDispatchFacts) -> Result<ProgramQueue, ProgramDispatchRefusal> {
+    derive_queue_with_limit(facts, 1)
+}
+
+/// Queue derivation allowing up to `max_in_flight` concurrent running members
+/// (bounded DAG parallelism; `max_in_flight == 1` preserves the strict serial
+/// invariant of [`derive_queue`]).
+pub fn derive_queue_with_limit(
+    facts: &ProgramDispatchFacts,
+    max_in_flight: usize,
+) -> Result<ProgramQueue, ProgramDispatchRefusal> {
+    let max_in_flight = max_in_flight.max(1);
     if facts.authority.members.is_empty() {
         return Err(ProgramDispatchRefusal::NoMembers);
     }
@@ -604,7 +615,7 @@ pub fn derive_queue(facts: &ProgramDispatchFacts) -> Result<ProgramQueue, Progra
         .filter(|(_, status)| matches!(status, MemberStatus::Running { .. }))
         .map(|(id, _)| id.clone())
         .collect();
-    if live.len() > 1 {
+    if live.len() > max_in_flight {
         return Err(ProgramDispatchRefusal::ConcurrentLineages { member_ids: live });
     }
 
@@ -640,6 +651,60 @@ pub fn derive_queue(facts: &ProgramDispatchFacts) -> Result<ProgramQueue, Progra
     })
 }
 
+fn normalize_deliverable_path(path: &str) -> &str {
+    path.trim().trim_start_matches("./").trim_end_matches('/')
+}
+
+fn deliverable_paths_overlap(a: &str, b: &str) -> bool {
+    let a = normalize_deliverable_path(a);
+    let b = normalize_deliverable_path(b);
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
+}
+
+/// Fail-closed disjointness predicate for bounded parallel DAG dispatch:
+/// returns `true` only when both `candidate_id` and every `live_id` carry
+/// non-empty declared deliverable paths with zero path equality or directory
+/// prefix overlap.
+fn deliverables_disjoint(
+    facts: &ProgramDispatchFacts,
+    candidate_id: &str,
+    live_ids: &[&str],
+) -> bool {
+    let Some(candidate) = facts
+        .feature_tickets
+        .iter()
+        .find(|ft| ft.member_id == candidate_id)
+    else {
+        return false;
+    };
+    if candidate.ticket.deliverable_paths.is_empty() {
+        return false;
+    }
+    for live_id in live_ids {
+        let Some(live) = facts
+            .feature_tickets
+            .iter()
+            .find(|ft| ft.member_id == *live_id)
+        else {
+            return false;
+        };
+        if live.ticket.deliverable_paths.is_empty() {
+            return false;
+        }
+        for cp in &candidate.ticket.deliverable_paths {
+            for lp in &live.ticket.deliverable_paths {
+                if deliverable_paths_overlap(cp, lp) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Derives exactly ONE next action for a program (ticket §2). Evaluation
 /// order encodes the ticket's own precedence: a recorded operator pause
 /// first, then the serial invariant, then completion, then the ready set
@@ -647,7 +712,21 @@ pub fn derive_queue(facts: &ProgramDispatchFacts) -> Result<ProgramQueue, Progra
 pub fn derive(
     facts: &ProgramDispatchFacts,
 ) -> Result<ProgramDispatchDecision, ProgramDispatchRefusal> {
-    let queue = derive_queue(facts)?;
+    derive_with_concurrency(facts, 1)
+}
+
+/// Bounded-concurrency derivation: allows up to `max_in_flight` members to
+/// run concurrently when their DAG dependencies are merged and their
+/// declared deliverable paths are strictly disjoint. Budget reservation
+/// sums all currently in-flight members alongside the candidate; if a
+/// secondary parallel dispatch would exceed the envelope while another
+/// member is still in flight, it awaits instead of falsely parking.
+pub fn derive_with_concurrency(
+    facts: &ProgramDispatchFacts,
+    max_in_flight: usize,
+) -> Result<ProgramDispatchDecision, ProgramDispatchRefusal> {
+    let max_in_flight = max_in_flight.max(1);
+    let queue = derive_queue_with_limit(facts, max_in_flight)?;
 
     // Seam checks before any dispatch (MAMBO-V2-05, spec §3/§6): a
     // mutually inconsistent feature-ticket set refuses fail-closed with
@@ -658,17 +737,43 @@ pub fn derive(
     if facts.paused {
         return Ok(ProgramDispatchDecision::Paused);
     }
-    if let Some((member_id, planning_request_id)) = queue.in_flight() {
+
+    let live: Vec<(&str, Uuid)> = queue
+        .statuses
+        .iter()
+        .filter_map(|(id, status)| match status {
+            MemberStatus::Running {
+                planning_request_id,
+            } => Some((id.as_str(), *planning_request_id)),
+            _ => None,
+        })
+        .collect();
+
+    if live.len() >= max_in_flight {
+        let (member_id, planning_request_id) = live[0];
         return Ok(ProgramDispatchDecision::Await {
             member_id: member_id.to_owned(),
             planning_request_id,
         });
     }
-    if queue.statuses.iter().all(|(_, status)| status.is_merged()) {
+    if live.is_empty() && queue.statuses.iter().all(|(_, status)| status.is_merged()) {
         return Ok(ProgramDispatchDecision::Complete);
     }
 
-    if let Some(member_id) = queue.ready.first() {
+    let live_ids: Vec<&str> = live.iter().map(|(id, _)| *id).collect();
+    let in_flight_reserved_usd: f64 = live_ids
+        .iter()
+        .filter_map(|id| facts.authority.members.iter().find(|m| m.id == *id))
+        .map(|m| m.budget_usd)
+        .sum();
+    let effective_envelope_usd = facts.effective_envelope_usd();
+
+    let candidate_id = queue
+        .ready
+        .iter()
+        .find(|id| live_ids.is_empty() || deliverables_disjoint(facts, id, &live_ids));
+
+    if let Some(member_id) = candidate_id {
         let member = facts
             .authority
             .members
@@ -679,8 +784,14 @@ pub fn derive(
         // would-exceed dispatch parks the program instead of truncating.
         // The bound is the intake envelope plus every recorded operator
         // budget grant (a rejected disposition on a budget-envelope park).
-        let effective_envelope_usd = facts.effective_envelope_usd();
-        if facts.spent_usd + member.budget_usd > effective_envelope_usd {
+        if facts.spent_usd + in_flight_reserved_usd + member.budget_usd > effective_envelope_usd {
+            if !live.is_empty() {
+                let (running_id, planning_request_id) = live[0];
+                return Ok(ProgramDispatchDecision::Await {
+                    member_id: running_id.to_owned(),
+                    planning_request_id,
+                });
+            }
             return Ok(ProgramDispatchDecision::Park {
                 reason: ParkReason::BudgetEnvelope {
                     member_id: member_id.clone(),
@@ -706,6 +817,13 @@ pub fn derive(
             ),
             member_tier: member.risk_tier,
             approval,
+        });
+    }
+
+    if let Some((member_id, planning_request_id)) = live.first().copied() {
+        return Ok(ProgramDispatchDecision::Await {
+            member_id: member_id.to_owned(),
+            planning_request_id,
         });
     }
 
@@ -1739,5 +1857,71 @@ mod tests {
             (facts.session_sub_envelope_usd("EPIC-02") - SESSION_SUB_ENVELOPE_DEFAULT_USD).abs()
                 < f64::EPSILON
         );
+    }
+
+    #[test]
+    fn bounded_concurrency_dispatches_disjoint_member_and_holds_overlapping_member() {
+        // Two independent members (no DAG edge between EPIC-01 and EPIC-02).
+        let mut f = facts(Vec::new());
+        f.edges.clear();
+        f.lineages.push(MemberLineage {
+            member_id: "EPIC-01".to_owned(),
+            attempt: 0,
+            planning_request_id: derive_member_planning_request_id(f.program_id, "EPIC-01", 0),
+            state: MemberLineageState::Running,
+        });
+
+        // Disjoint deliverable paths: EPIC-02 dispatches concurrently when N=2.
+        f.feature_tickets = vec![
+            feature(
+                "EPIC-01",
+                "products/v4/lib/auth",
+                "auth: api",
+                "none: standalone",
+            ),
+            feature(
+                "EPIC-02",
+                "products/v4/lib/ui",
+                "ui: views",
+                "none: standalone",
+            ),
+        ];
+        let decision = derive_with_concurrency(&f, 2).expect("disjoint member dispatches");
+        assert_eq!(dispatched(&decision), "EPIC-02");
+
+        // Serial default (N=1) still awaits EPIC-01.
+        let serial = derive(&f).expect("serial awaits");
+        assert!(matches!(
+            serial,
+            ProgramDispatchDecision::Await { ref member_id, .. } if member_id == "EPIC-01"
+        ));
+
+        // Overlapping deliverable paths: holds EPIC-02 and awaits EPIC-01.
+        f.feature_tickets[1] = feature(
+            "EPIC-02",
+            "products/v4/lib/auth/login.ts",
+            "ui: views",
+            "none: standalone",
+        );
+        let overlap = derive_with_concurrency(&f, 2).expect("overlap awaits");
+        assert!(matches!(
+            overlap,
+            ProgramDispatchDecision::Await { ref member_id, .. } if member_id == "EPIC-01"
+        ));
+
+        // Disjoint paths but secondary budget would exceed envelope: awaits
+        // instead of falsely parking the running program.
+        f.feature_tickets[1] = feature(
+            "EPIC-02",
+            "products/v4/lib/ui",
+            "ui: views",
+            "none: standalone",
+        );
+        f.envelope_budget_usd = 3.0; // EPIC-01 (2.0) + EPIC-02 (2.0) > 3.0
+        let budget_wait = derive_with_concurrency(&f, 2).expect("budget awaits");
+        assert!(matches!(
+            budget_wait,
+            ProgramDispatchDecision::Await { ref member_id, .. } if member_id == "EPIC-01"
+        ));
     }
 }

@@ -511,6 +511,27 @@ pub fn build_instructions(
             );
         }
     }
+    match stage_name {
+        "review" => {
+            instructions.push_str(
+                "\n## Tool-use efficiency\n\
+                 If a pre-packed candidate diff is attached below, read it first \
+                 instead of running `git diff` or reading unchanged files one by one. \
+                 Only inspect workspace files for surrounding context not visible in \
+                 the diff, and batch independent reads into a single turn.\n",
+            );
+        }
+        "code" | "fix" => {
+            instructions.push_str(
+                "\n## Tool-use efficiency\n\
+                 Batch independent file reads and edits into single turns. During \
+                 iteration, run targeted tests (for example `pnpm vitest run <file>` \
+                 or `cargo test -p <crate>`) rather than full workspace builds; run \
+                 the full build, lint, and test suite once before your final commit.\n",
+            );
+        }
+        _ => {}
+    }
     if matches!(stage_name, "code" | "fix") {
         instructions.push_str(
             "\n## Mandatory final step: acceptance-criteria self-audit\n\
@@ -523,6 +544,47 @@ pub fn build_instructions(
         );
     }
     instructions
+}
+
+/// Maximum bytes of unified diff inlined directly into a `review` stage's
+/// initial instructions so the reviewer does not burn turns running
+/// `git diff` / `cat` on every changed file.
+pub const REVIEW_INLINE_DIFF_CAP_BYTES: usize = 64 * 1024;
+
+/// Appends a bounded pre-packed unified diff section to `review` stage
+/// instructions. Empty diffs are a no-op; diffs exceeding `max_bytes` are
+/// truncated on a valid UTF-8 boundary with an explicit notice so the
+/// reviewer knows to inspect remaining files in `/workspace`.
+pub fn append_review_diff(instructions: &mut String, diff_bytes: &[u8], max_bytes: usize) {
+    if diff_bytes.is_empty() || max_bytes == 0 {
+        return;
+    }
+    let text = String::from_utf8_lossy(diff_bytes);
+    let truncated = text.len() > max_bytes;
+    let body = if truncated {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text.as_ref()
+    };
+    instructions.push_str(
+        "\n## Pre-packed candidate diff (`git diff <pinned_base>..HEAD`)\n\
+         ```diff\n",
+    );
+    instructions.push_str(body);
+    if !body.ends_with('\n') {
+        instructions.push('\n');
+    }
+    instructions.push_str("```\n");
+    if truncated {
+        instructions.push_str(&format!(
+            "[Diff truncated at {max_bytes} bytes (full diff is {} bytes); inspect remaining files in {CONTAINER_WORKSPACE} as needed.]\n",
+            text.len()
+        ));
+    }
 }
 
 /// One parsed, validated command from a `test-command.v2` payload.
@@ -1288,6 +1350,24 @@ mod tests {
         ] {
             assert!(parse_test_commands(bad).is_err(), "accepted: {bad:?}");
         }
+    }
+
+    #[test]
+    fn append_review_diff_inlines_bounded_diff_and_marks_truncation() {
+        let mut instructions = String::from("BASE");
+        append_review_diff(&mut instructions, b"", 1024);
+        assert_eq!(instructions, "BASE");
+
+        append_review_diff(&mut instructions, b"diff --git a/a.ts b/a.ts\n+ok\n", 1024);
+        assert!(instructions.contains("Pre-packed candidate diff"));
+        assert!(instructions.contains("+ok"));
+        assert!(!instructions.contains("truncated"));
+
+        let mut capped = String::from("BASE");
+        let big = "x".repeat(200);
+        append_review_diff(&mut capped, big.as_bytes(), 64);
+        assert!(capped.contains("Diff truncated at 64 bytes"));
+        assert!(capped.contains("full diff is 200 bytes"));
     }
 
     #[test]

@@ -139,6 +139,9 @@ SANDBOX_IMAGE="$(extract_plane_a_value sandbox_image reference)"
     echo "ERROR: cannot read pinned Plane A image references from $PLANE_A_CONFIG" >&2
     exit 1
 }
+# Keep the loopback Plane A registry and egress network running so digest-pinned
+# pulls survive Docker Desktop restarts without connection-refused errors.
+docker compose -f "$REPO_ROOT/infra/plane-a/docker-compose.yml" up -d
 if docker image inspect "$PROXY_IMAGE" >/dev/null 2>&1; then
     echo "    proxy image present ($PROXY_IMAGE)"
 else

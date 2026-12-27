@@ -35,10 +35,17 @@ services:
   # reference; a Docker image ID is not an acceptable substitute.
   registry:
     image: docker.io/library/registry@sha256:6c5666b861f3505b116bb9aa9b25175e71210414bd010d92035ff64018f9457e
+    restart: unless-stopped
     ports:
       - "127.0.0.1:5010:5000"
+    volumes:
+      - registry-data:/var/lib/registry
     networks:
       - egress
+
+volumes:
+  registry-data:
+    name: mambo-plane-a-registry-data
 
 networks:
   # Egress-capable side of every per-stage dual-homed proxy. Stage

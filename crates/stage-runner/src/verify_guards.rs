@@ -960,14 +960,18 @@ pub fn package_json_toolchain_findings(
 
 /// Conservative monorepo affected-target filter for deterministic `test` and
 /// `verify` commands:
-/// - If `touched_paths` is empty or ANY touched path is outside `products/<name>/`
-///   (e.g. `crates/`, `config/`, `contracts/`, `infra/`, root files), returns
-///   `commands` unchanged so cross-cutting changes run the full matrix.
+/// - If `touched_paths` is empty, returns `commands` unchanged.
 /// - If EVERY touched path lives under one or more `products/<name>/`
 ///   directories, keeps commands with `always_keep(cmd)` true, repo-root
 ///   commands (`cwd == "."` or `""`), and commands whose `cwd` is under one of
 ///   those touched `products/<name>` roots — skipping unrelated archived
 ///   products and the Rust workspace.
+/// - If EVERY touched path lives under `crates/`, keeps commands with
+///   `always_keep(cmd)` true, repo-root commands, and commands whose `cwd` is
+///   `crates` or under `crates/` — skipping unrelated `products/*` suites.
+/// - Any other touch (cross-cutting, `config/`, `contracts/`, `infra/`, root
+///   files) returns `commands` unchanged so cross-cutting changes run the full
+///   matrix.
 /// - If filtering would leave zero commands, falls back to the full list
 ///   (fail-closed: never silently skip all checks).
 #[must_use]
@@ -979,6 +983,20 @@ pub fn scope_commands_to_touched_products<T>(
 ) -> Vec<T> {
     if touched_paths.is_empty() {
         return commands;
+    }
+    let all_crates = touched_paths.iter().all(|path| path.starts_with("crates/"));
+    if all_crates {
+        let matches_crates = |cmd: &T| {
+            if always_keep(cmd) {
+                return true;
+            }
+            let cwd = cwd_of(cmd).trim_end_matches('/');
+            cwd.is_empty() || cwd == "." || cwd == "crates" || cwd.starts_with("crates/")
+        };
+        if !commands.iter().any(&matches_crates) {
+            return commands;
+        }
+        return commands.into_iter().filter(matches_crates).collect();
     }
     let mut touched_products: BTreeSet<String> = BTreeSet::new();
     for path in touched_paths {
@@ -1889,6 +1907,16 @@ cwd = "products/app"
         );
         assert_eq!(v4_only.len(), 1);
         assert_eq!(v4_only[0].cwd, "products/v4");
+
+        // Crates-only diff runs only crates (skips product suites).
+        let crates_only = super::scope_commands_to_touched_products(
+            cmds.clone(),
+            |c| &c.cwd,
+            |_| false,
+            &["crates/stage-runner/src/verify_guards.rs".into()],
+        );
+        assert_eq!(crates_only.len(), 1);
+        assert_eq!(crates_only[0].cwd, "crates");
 
         // Any touch outside products/ runs the full matrix.
         let cross_cutting = super::scope_commands_to_touched_products(

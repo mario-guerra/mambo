@@ -29,7 +29,7 @@
 set -euo pipefail
 
 PROGRAM_ID="${1:?usage: auto-advance.sh <program-id> [poll-seconds]}"
-POLL_SECONDS="${2:-150}"
+POLL_SECONDS="${2:-15}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$REPO_ROOT/infra/compose/.env"

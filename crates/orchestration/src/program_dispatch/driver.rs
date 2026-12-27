@@ -172,6 +172,20 @@ pub async fn program_dispatch_step_with_autonomy(
     result
 }
 
+/// Default and maximum bounded DAG concurrency for `program_dispatch`.
+/// Clamped to `1..=2` so independent disjoint tickets overlap planning and
+/// execution without starving laptop Docker Desktop RAM/CPU.
+const DEFAULT_PROGRAM_MAX_CONCURRENCY: usize = 2;
+const HARD_CAP_PROGRAM_MAX_CONCURRENCY: usize = 2;
+
+fn program_max_concurrency() -> usize {
+    std::env::var("MAMBO_PROGRAM_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, HARD_CAP_PROGRAM_MAX_CONCURRENCY))
+        .unwrap_or(DEFAULT_PROGRAM_MAX_CONCURRENCY)
+}
+
 async fn program_dispatch_step_locked(
     pool: &sqlx::PgPool,
     artifacts: &ArtifactStore,
@@ -180,7 +194,9 @@ async fn program_dispatch_step_locked(
     local_publish_repository: Option<&Path>,
 ) -> Result<ProgramDispatchStep, String> {
     let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
-    let decision = derive(&context.facts).map_err(|refusal| refusal.to_string())?;
+    let max_in_flight = program_max_concurrency();
+    let decision = super::derive_with_concurrency(&context.facts, max_in_flight)
+        .map_err(|refusal| refusal.to_string())?;
     match decision {
         ProgramDispatchDecision::Paused => Ok(ProgramDispatchStep {
             state: DispatchState::Paused,
@@ -297,19 +313,46 @@ async fn await_step(
         record_member_intake(pool, &request).await?;
         Some(DurablePlanRequest { request, revision })
     };
-    // The intra-member progression probe runs only for a submitted member
+    // The intra-member progression probe runs only for submitted members
     // and only when the caller supplied a repository root (no root, no
-    // identity policy, no autonomy — the pre-probe behavior).
+    // identity policy, no autonomy — the pre-probe behavior). When bounded
+    // DAG concurrency has multiple members in flight, probe each running
+    // member so neither stalls waiting on the other.
     let (execution_submission, progression) = match (submitted, repository_root) {
         (true, Some(root)) => {
-            intra_member_progression_probe(
-                pool,
-                context,
-                root,
-                local_publish_repository,
-                planning_request_id,
-            )
-            .await
+            let mut probe_ids = vec![planning_request_id];
+            if let Ok(queue) =
+                super::derive_queue_with_limit(&context.facts, program_max_concurrency())
+            {
+                for (_, status) in queue.statuses {
+                    if let super::MemberStatus::Running {
+                        planning_request_id: other_id,
+                    } = status
+                        && !probe_ids.contains(&other_id)
+                    {
+                        probe_ids.push(other_id);
+                    }
+                }
+            }
+            let mut chosen: (Option<ExecutionRequest>, Option<String>) = (None, None);
+            for probe_id in probe_ids {
+                let res = intra_member_progression_probe(
+                    pool,
+                    context,
+                    root,
+                    local_publish_repository,
+                    probe_id,
+                )
+                .await;
+                if res.0.is_some() {
+                    chosen = res;
+                    break;
+                }
+                if chosen.1.is_none() && res.1.is_some() {
+                    chosen = res;
+                }
+            }
+            chosen
         }
         _ => (None, None),
     };

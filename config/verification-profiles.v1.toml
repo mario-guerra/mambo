@@ -27,6 +27,21 @@ cwd = "crates"
 argv = ["cargo", "test", "--workspace"]
 cwd = "crates"
 
+# Product-scoped verify commands for video-call-evaluation-v4: when a diff
+# touches only products/video-call-evaluation-v4/**, scope_commands_to_touched_products
+# runs these commands instead of compiling and testing all 24 Rust crates.
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "install", "--frozen-lockfile", "--ignore-workspace"]
+cwd = "products/video-call-evaluation-v4"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "lint"]
+cwd = "products/video-call-evaluation-v4"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "test"]
+cwd = "products/video-call-evaluation-v4"
+
 # Mutation plane (MAMBO-3-51, Rust profile only): the pinned cargo-mutants
 # version installed on the execution plane (a tool installation, never a
 # workspace crate dependency) and the directory its scoped runs execute in.

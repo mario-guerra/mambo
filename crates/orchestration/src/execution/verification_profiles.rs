@@ -299,7 +299,7 @@ cwd = "."
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["profile"], "rust");
         let commands = value["commands"].as_array().unwrap();
-        let expected: [(&[&str], &str); 3] = [
+        let expected_rust_prefix: [(&[&str], &str); 3] = [
             (&["cargo", "fmt", "--check"], "crates"),
             (
                 &[
@@ -315,8 +315,8 @@ cwd = "."
             ),
             (&["cargo", "test", "--workspace"], "crates"),
         ];
-        assert_eq!(commands.len(), expected.len());
-        for (command, (argv, cwd)) in commands.iter().zip(expected) {
+        assert!(commands.len() >= expected_rust_prefix.len());
+        for (command, (argv, cwd)) in commands.iter().zip(expected_rust_prefix) {
             let got_argv: Vec<&str> = command["argv"]
                 .as_array()
                 .unwrap()

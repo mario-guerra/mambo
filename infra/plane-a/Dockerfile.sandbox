@@ -357,11 +357,11 @@ RUN set -eux; \
 # shell-free `docker exec` test-stage argv.
 ARG PNPM_VERSION=10.34.10
 ARG PNPM_SHA256=e1e379211d52c551571212c14ec5def5de6634ca3833e522088ae0ef9b796bc9
-# Keep pnpm's content-addressable store outside /workspace so `pnpm install`
-# during deterministic test/verify stages never mutates the git worktree with
-# untracked `.pnpm-store/` files (same image-level ENV discipline as
-# CARGO_TARGET_DIR so shell-free `docker exec` paths inherit it).
-ENV npm_config_store_dir=/tmp/pnpm-store
+# Keep pnpm's content-addressable store in a dedicated cache path outside
+# /workspace so `pnpm install` reuses the shared named volume across
+# containers without mutating the git worktree (same image-level ENV
+# discipline as CARGO_TARGET_DIR so shell-free `docker exec` inherits it).
+ENV npm_config_store_dir=/var/cache/pnpm-store
 RUN set -eux; \
     curl -fsSLo /tmp/pnpm.tgz \
       "https://registry.npmjs.org/pnpm/-/pnpm-${PNPM_VERSION}.tgz"; \
@@ -375,7 +375,9 @@ RUN set -eux; \
 
 # Non-root stage user (N1). Runtime code additionally verifies the image
 # user is non-root before launching a stage container.
-RUN useradd --create-home --uid 10001 --shell /bin/bash sandbox
+RUN useradd --create-home --uid 10001 --shell /bin/bash sandbox \
+    && mkdir -p /var/cache/pnpm-store \
+    && chown sandbox:sandbox /var/cache/pnpm-store
 USER sandbox
 WORKDIR /workspace
 

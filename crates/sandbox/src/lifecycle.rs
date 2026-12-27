@@ -684,7 +684,8 @@ fn start_stage_resources(
     }
 
     // 3. Stage container: internal network ONLY, workspace bind mount
-    //    ONLY, proxy env plus explicit caller env ONLY.
+    //    plus shared content-addressable pnpm store volume, proxy env
+    //    plus explicit caller env ONLY.
     let mut run = to_os(&["run", "-d", "--name"]);
     run.push(OsString::from(&names.sandbox_container));
     run.extend(to_os(&["--network"]));
@@ -694,7 +695,9 @@ fn start_stage_resources(
         "{}:/workspace",
         workspace_path.display()
     )));
+    run.extend(to_os(&["-v", "mambo-pnpm-store:/var/cache/pnpm-store"]));
     run.extend(to_os(&["-w", "/workspace"]));
+    run.extend(to_os(&["-e", "npm_config_store_dir=/var/cache/pnpm-store"]));
     let proxy_endpoint = format!("http://{}:{}", config.proxy().host, config.proxy().port);
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
         run.push(OsString::from("-e"));
@@ -1376,6 +1379,8 @@ verify = ["crates.io"]
         assert!(run_line.contains("-e HTTP_PROXY=http://proxy:3128"));
         assert!(run_line.contains("-e NO_PROXY=localhost,127.0.0.1"));
         assert!(run_line.contains(":/workspace"));
+        assert!(run_line.contains("mambo-pnpm-store:/var/cache/pnpm-store"));
+        assert!(run_line.contains("-e npm_config_store_dir=/var/cache/pnpm-store"));
         assert!(run_line.contains("--label mambo.request_id=r1"));
         assert!(run_line.contains("--label mambo.stage_name=code"));
         assert!(run_line.contains("--label mambo.plane=linux-container"));

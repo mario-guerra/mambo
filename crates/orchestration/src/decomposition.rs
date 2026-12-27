@@ -3195,7 +3195,7 @@ None. The widget fixture stubs no external boundary.
         );
         assert!(!instruction.contains("INVARIANT STAMPING"));
         assert!(instruction.ends_with(&format!(
-            "undeliverable as written.{}",
+            "page.{}",
             sandbox::committed_toolchain().planning_prompt_block()
         )));
     }

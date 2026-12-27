@@ -1642,7 +1642,7 @@ fn execute(
             } else {
                 BTreeMap::new()
             };
-            let instructions = adapters::build_instructions(
+            let mut instructions = adapters::build_instructions(
                 contract.name.as_str(),
                 prepared.skill.as_deref().unwrap_or_default(),
                 &input_names,
@@ -1650,6 +1650,15 @@ fn execute(
                 &declaration_findings,
                 resumed_checkpoint.as_deref(),
             );
+            if stage == ExecStage::Review
+                && let Ok(diff_bytes) = gitops::export_diff(&workspace, &request.pinned_base)
+            {
+                adapters::append_review_diff(
+                    &mut instructions,
+                    &diff_bytes,
+                    adapters::REVIEW_INLINE_DIFF_CAP_BYTES,
+                );
+            }
             deps.events.record(ExecutionEvent::HarnessSelected {
                 harness: request.harness.id().to_owned(),
             });
