@@ -48,10 +48,6 @@ import type {
   ReadinessDecision,
   ReadinessReason,
 } from "../../../lib/contracts";
-import {
-  RecoveryAuthority,
-  type RateLimiter,
-} from "../../../lib/capability/recovery";
 import { PROVIDER_FACT_RECORD } from "../../../lib/provider-facts";
 import {
   evaluateReadiness,
@@ -65,7 +61,7 @@ import type {
 } from "../../../lib/readiness/evaluateReadiness";
 import {
   capabilityChain,
-  runtimeNowIso,
+  recoveryAuthority,
   runtimeNowMs,
   sessionRepository,
 } from "../../../lib/session/runtime";
@@ -76,9 +72,6 @@ const MAX_BODY_BYTES = 32_768;
 
 /** N-05 session-create limit: 6 creates per client per fixed minute. */
 const RATE_LIMIT_MAX_REQUESTS = 6;
-
-/** N-05 recovery limit used to construct the shared recovery authority. */
-const RECOVERY_RATE_LIMIT_MAX_ATTEMPTS = 10;
 
 /** Fixed window length in milliseconds. */
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -170,10 +163,6 @@ function serverNowMs(): number {
   return runtimeNowMs();
 }
 
-function serverNowIso(): string {
-  return runtimeNowIso();
-}
-
 /**
  * Server-owned request signals. A hosting runtime may attach the socket peer
  * address to the request; that is the only connection identity this route
@@ -216,7 +205,6 @@ function resolveClientKey(request: Request): string {
  * server module instance and never leaves process memory.
  */
 const createRateLimitBuckets = new Map<string, FixedWindowBucket>();
-const recoveryRateLimitBuckets = new Map<string, FixedWindowBucket>();
 
 /**
  * Sweep every bucket whose fixed window has ended. Called on each access and
@@ -270,17 +258,6 @@ function checkCreateRateLimit(clientKey: string, nowMs: number): boolean {
     nowMs,
   );
 }
-
-const recoveryRateLimiter: RateLimiter = Object.freeze({
-  admit(sessionId: string): boolean {
-    return checkFixedWindow(
-      recoveryRateLimitBuckets,
-      sessionId,
-      RECOVERY_RATE_LIMIT_MAX_ATTEMPTS,
-      serverNowMs(),
-    );
-  },
-});
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -656,28 +633,6 @@ function deriveAdmissionLimits(
     cutoffReached: limits.cutoffReached,
   };
 }
-
-/**
- * Process-local authorities: the shared C4 session repository and C5
- * capability chain (`lib/session/runtime.ts`) plus the C5 recovery authority
- * bound to both, all driven by the injected server clock. They live exactly
- * as long as the server module.
- */
-const recoveryAuthority = new RecoveryAuthority({
-  chain: capabilityChain,
-  authorityReader: (sessionId) => {
-    const result = sessionRepository.getSession(sessionId);
-    if (!result.ok) return null;
-    const { phase } = result.session;
-    return {
-      phase,
-      recoverable:
-        phase !== "unsettled" && phase !== "expired" && phase !== "lost",
-    };
-  },
-  rateLimiter: recoveryRateLimiter,
-  clock: { now: serverNowIso },
-});
 
 function errorResponse(code: CreateRouteErrorCode): Response {
   const envelope: CreateRouteErrorEnvelope = { error: { code } };

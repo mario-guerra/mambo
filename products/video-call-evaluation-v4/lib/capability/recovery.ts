@@ -371,6 +371,20 @@ export class RecoveryAuthority {
   }
 
   /**
+   * Read-only session-bound recovery-cookie verification shared by the
+   * read-only recovery and snapshot routes. Never consumes, rotates, mutates,
+   * or issues recovery authority and performs no rate limiting (callers own
+   * their route-local limiter). Missing, malformed, wrong-session, revoked,
+   * or expired cookies all fail closed as `false`.
+   */
+  verifyRecoveryCookie(sessionId: string, cookieValue: unknown): boolean {
+    if (!isNonEmptyString(sessionId)) return false;
+    const now = this.readNow();
+    if (now === null) return false;
+    return this.readVerifiedCookie(sessionId, cookieValue, now.ms) !== null;
+  }
+
+  /**
    * Verify recovery authority and return the read-only recovery view.
    * Rate limiting runs before cookie verification; a denied attempt returns
    * `RECOVERY_RATE_LIMITED` without reading or mutating chain state.
@@ -395,7 +409,7 @@ export class RecoveryAuthority {
       return { ok: false, error: "MALFORMED_INPUT" };
     }
 
-    const record = this.verifyCookie(sessionId, cookieValue, now.ms);
+    const record = this.readVerifiedCookie(sessionId, cookieValue, now.ms);
     if (record === null) {
       return { ok: false, error: "RECOVERY_AUTH_INVALID" };
     }
@@ -493,7 +507,7 @@ export class RecoveryAuthority {
     return { phase, headCapability, chainEpoch, expiresAt, recoveredAt };
   }
 
-  private verifyCookie(
+  private readVerifiedCookie(
     sessionId: string,
     cookieValue: unknown,
     nowMs: number,
