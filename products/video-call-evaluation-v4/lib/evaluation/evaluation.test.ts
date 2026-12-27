@@ -1,6 +1,7 @@
 /**
- * MAMBO-4752-14-VALIDATIONCORE — evidence grounding, fairness guard, and
- * report builder deterministic suite.
+ * MAMBO-4752-14-VALIDATIONCORE / REPORTCOMPOSITION — evidence grounding,
+ * fairness guard, report composition, expiry ceiling, evidence-link
+ * derivation, and neutral limitation deterministic suite.
  *
  * PHASE-0 VERIFIED FACTS (read from the pinned base f522def before this
  * suite was written; see
@@ -37,26 +38,30 @@ import {
   MAX_EVALUATION_RETRIES,
   NEUTRAL_ABSENCE_LIMITATION_TEXT,
   REHEARSAL_DISCLAIMER_TEXT,
+  REPORT_MAX_AGE_MS,
   validateEvidenceRecord,
   validateReport,
   validateReportItem,
 } from "./reportBuilder";
 import type {
   EvidenceInvalidReason,
+  EvidenceResolver,
   EvidenceValidationResult,
+  GeneratorOutput,
   ProhibitedClass,
-  ReportOutline,
+  Report,
+  ReportItem,
+  ReportItemKind,
+  ReportSessionSnapshot,
   ReportValidationResult,
 } from "./reportBuilder";
 import type {
   EventFixture,
   EvidenceRecord,
-  EvidenceSessionFixture,
   SourceAuthorizationFixture,
   StatementFixture,
   TransmissionProofFixture,
 } from "../evidence/validity";
-import type { Report, ReportItem, ReportItemKind } from "../contracts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SESSION_ID = "session-1";
@@ -125,16 +130,24 @@ function cameraProofFixture(
 }
 
 function sessionFixture(
-  overrides: Partial<EvidenceSessionFixture> = {},
-): EvidenceSessionFixture {
+  overrides: Partial<ReportSessionSnapshot> = {},
+): ReportSessionSnapshot {
   return deepFreeze({
     sessionId: SESSION_ID,
+    expiresAt: EXPIRES_AT,
+    optionalSources: { camera: "active", screen: "active" },
     statements: [statementFixture()],
     events: [eventFixture()],
     sourceAuthorizations: [cameraAuthorizationFixture()],
     transmissionProofs: [cameraProofFixture()],
     ...overrides,
   });
+}
+
+function evidenceResolver(records: readonly EvidenceRecord[]): EvidenceResolver {
+  const byId = new Map<string, EvidenceRecord>();
+  for (const record of records) byId.set(record.evidenceId, record);
+  return (evidenceId) => byId.get(evidenceId);
 }
 
 function statementRecord(overrides: Partial<EvidenceRecord> = {}): EvidenceRecord {
@@ -184,7 +197,7 @@ function visualRecord(overrides: Partial<EvidenceRecord> = {}): EvidenceRecord {
 type InvalidEvidenceCase = {
   readonly reason: EvidenceInvalidReason;
   readonly record: unknown;
-  readonly session: EvidenceSessionFixture;
+  readonly session: ReportSessionSnapshot;
 };
 
 function invalidEvidenceCases(): readonly InvalidEvidenceCase[] {
@@ -244,16 +257,28 @@ function expectInvalidEvidence(
   expect(result.error).toEqual({ code: "EVIDENCE_INVALID", reason });
 }
 
+function evidenceLinksFor(
+  evidenceIds: readonly string[],
+  sessionId: string = SESSION_ID,
+): ReportItem["evidenceLinks"] {
+  return evidenceIds.map((evidenceId) => ({
+    evidenceId,
+    target: { resource: "session_evidence", sessionId, evidenceId },
+  }));
+}
+
 function reportItem(
   kind: string,
   evidenceIds: readonly string[],
   overrides: Partial<ReportItem> = {},
 ): ReportItem {
+  const ids = [...evidenceIds];
   return {
     itemId: "item-1",
     kind: kind as ReportItemKind,
     text: "Opened with a clear summary of the project.",
-    evidenceIds: [...evidenceIds],
+    evidenceIds: ids,
+    evidenceLinks: evidenceLinksFor(ids),
     ...overrides,
   };
 }
@@ -265,9 +290,11 @@ function baseReport(overrides: Partial<Report> = {}): Report {
     sessionId: SESSION_ID,
     createdAt: NOW,
     expiresAt: EXPIRES_AT,
-    strengths: [reportItem("observation", ["evidence-1"])],
-    opportunities: [],
-    nextActions: [],
+    strengths: [reportItem("observation", ["evidence-1"], { itemId: "i-s" })],
+    opportunities: [
+      reportItem("coaching_item", ["evidence-2"], { itemId: "i-o" }),
+    ],
+    nextActions: [reportItem("next_action", ["evidence-3"], { itemId: "i-n" })],
     limitations: [NEUTRAL_ABSENCE_LIMITATION_TEXT],
     fairnessBoundary: FAIRNESS_BOUNDARY_TEXT,
     rehearsalDisclaimer: REHEARSAL_DISCLAIMER_TEXT,
@@ -584,13 +611,13 @@ describe("validateReport — grounding, kind allowlist, and prohibited content",
     const evidence = evidenceRecords();
     const cases: readonly unknown[] = [
       baseReport({ schema_version: "report.v2" as Report["schema_version"] }),
-      baseReport({ expiresAt: "2026-05-02T12:00:00.001Z" }),
       baseReport({ retryCount: MAX_EVALUATION_RETRIES + 1 }),
+      baseReport({ retryCount: -1 }),
+      baseReport({ retryCount: 1.5 }),
       baseReport({ fairnessBoundary: "Custom boundary." }),
       baseReport({ rehearsalDisclaimer: "Practice only." }),
       baseReport({ strengths: "not-an-array" as unknown as ReportItem[] }),
       baseReport({ limitations: [42 as unknown as string] }),
-      { ...baseReport(), sessionId: OTHER_SESSION_ID },
     ];
     for (const report of cases) {
       expectReportInvalid(
@@ -633,7 +660,7 @@ describe("validateReport — grounding, kind allowlist, and prohibited content",
 });
 
 describe("buildReport — injected clock and identifier factory", () => {
-  function outline(overrides: Partial<ReportOutline> = {}): ReportOutline {
+  function outline(overrides: Partial<GeneratorOutput> = {}): GeneratorOutput {
     return {
       sessionId: SESSION_ID,
       strengths: [
@@ -677,7 +704,7 @@ describe("buildReport — injected clock and identifier factory", () => {
 
     const result = buildReport(outline(), {
       session: sessionFixture(),
-      evidence: evidenceRecords(),
+      resolveEvidence: evidenceResolver(evidenceRecords()),
       now,
       newId,
     });
@@ -709,7 +736,7 @@ describe("buildReport — injected clock and identifier factory", () => {
     let generated = 0;
     const dependencies = {
       session: sessionFixture(),
-      evidence: evidenceRecords(),
+      resolveEvidence: evidenceResolver(evidenceRecords()),
       now: () => NOW,
       newId: () => `generated-${(generated += 1)}`,
     };
@@ -755,7 +782,7 @@ describe("buildReport — injected clock and identifier factory", () => {
   it("fails closed on throwing or malformed injected clock and id factory dependencies", () => {
     const baseDeps = {
       session: sessionFixture(),
-      evidence: evidenceRecords(),
+      resolveEvidence: evidenceResolver(evidenceRecords()),
       now: () => NOW,
       newId: () => "report-x",
     };
@@ -787,13 +814,13 @@ describe("buildReport — injected clock and identifier factory", () => {
   it("rejects outlines with malformed groups or accessor properties", () => {
     const deps = {
       session: sessionFixture(),
-      evidence: evidenceRecords(),
+      resolveEvidence: evidenceResolver(evidenceRecords()),
       now: () => NOW,
       newId: () => "report-x",
     };
     expectReportInvalid(
       buildReport(
-        outline({ strengths: "not-an-array" as unknown as ReportOutline["strengths"] }),
+        outline({ strengths: "not-an-array" as unknown as GeneratorOutput["strengths"] }),
         deps,
       ),
       "MALFORMED_INPUT",
@@ -810,11 +837,728 @@ describe("buildReport — injected clock and identifier factory", () => {
     expectReportInvalid(
       buildReport(
         outline({
-          strengths: [accessorItem as unknown as ReportOutline["strengths"][number]],
+          strengths: [accessorItem as unknown as GeneratorOutput["strengths"][number]],
         }),
         deps,
       ),
       "MALFORMED_INPUT",
+    );
+  });
+});
+
+function validGeneratorOutput(
+  overrides: Partial<GeneratorOutput> = {},
+): GeneratorOutput {
+  return {
+    sessionId: SESSION_ID,
+    strengths: [
+      {
+        kind: "observation",
+        text: "Opened with a clear summary of the project.",
+        evidenceIds: ["evidence-1"],
+      },
+    ],
+    opportunities: [
+      {
+        itemId: "provided-item-id",
+        kind: "coaching_item",
+        text: "Ask a focused follow-up question after the summary.",
+        evidenceIds: ["evidence-2"],
+      },
+    ],
+    nextActions: [
+      {
+        kind: "next_action",
+        text: "Rehearse a two-minute project status update.",
+        evidenceIds: ["evidence-3"],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function deterministicIdFactory(): () => string {
+  let next = 0;
+  return () => `generated-${(next += 1)}`;
+}
+
+function buildDependencies(
+  session: ReportSessionSnapshot = sessionFixture(),
+  evidence: readonly EvidenceRecord[] = evidenceRecords(),
+) {
+  return {
+    session,
+    resolveEvidence: evidenceResolver(evidence),
+    now: () => NOW,
+    newId: deterministicIdFactory(),
+  };
+}
+
+function expectNoReportValue(result: ReportValidationResult<unknown>): void {
+  expect("value" in result).toBe(false);
+}
+
+describe("REPORT_MAX_AGE_MS and expiry ceiling", () => {
+  it("caps expiresAt at createdAt + 24 hours when the session outlives the ceiling", () => {
+    expect(REPORT_MAX_AGE_MS).toBe(24 * 60 * 60 * 1000);
+    const session = sessionFixture({
+      expiresAt: "2026-05-05T12:00:00.000Z",
+    });
+    const result = buildReport(validGeneratorOutput(), buildDependencies(session));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.createdAt).toBe(NOW);
+    expect(result.value.expiresAt).toBe(EXPIRES_AT);
+  });
+
+  it("caps expiresAt at the authoritative session expiresAt when that is earlier than 24 hours", () => {
+    const sessionExpiresAt = "2026-05-01T18:00:00.000Z";
+    const session = sessionFixture({ expiresAt: sessionExpiresAt });
+    const result = buildReport(validGeneratorOutput(), buildDependencies(session));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.expiresAt).toBe(sessionExpiresAt);
+  });
+
+  it("rejects a report past the 24-hour ceiling with REPORT_EXPIRY_INVALID", () => {
+    const report = baseReport({ expiresAt: "2026-05-02T12:00:00.001Z" });
+    const result = validateReport(
+      report,
+      evidenceRecords(),
+      sessionFixture(),
+      NOW,
+    );
+    expectReportInvalid(result, "REPORT_EXPIRY_INVALID");
+    expectNoReportValue(result);
+  });
+
+  it("rejects a report past the authoritative session expiresAt with REPORT_EXPIRY_INVALID", () => {
+    const session = sessionFixture({
+      expiresAt: "2026-05-01T18:00:00.000Z",
+    });
+    const result = validateReport(
+      baseReport(),
+      evidenceRecords(),
+      session,
+      NOW,
+    );
+    expectReportInvalid(result, "REPORT_EXPIRY_INVALID");
+    expectNoReportValue(result);
+  });
+
+  it("rejects a report whose expiry is not after its creation with REPORT_EXPIRY_INVALID", () => {
+    const result = validateReport(
+      baseReport({ expiresAt: NOW }),
+      evidenceRecords(),
+      sessionFixture(),
+      NOW,
+    );
+    expectReportInvalid(result, "REPORT_EXPIRY_INVALID");
+    expectNoReportValue(result);
+  });
+
+  it("never recomputes or extends expiresAt on validation or retry", () => {
+    const session = sessionFixture({
+      expiresAt: "2026-05-01T18:00:00.000Z",
+    });
+    const retryZero = buildReport(
+      validGeneratorOutput({ retryCount: 0 }),
+      buildDependencies(session),
+    );
+    const retryTwo = buildReport(
+      validGeneratorOutput({ retryCount: 2 }),
+      buildDependencies(session),
+    );
+    expect(retryZero.ok).toBe(true);
+    expect(retryTwo.ok).toBe(true);
+    if (!retryZero.ok || !retryTwo.ok) return;
+    expect(retryTwo.value.expiresAt).toBe(retryZero.value.expiresAt);
+    expect(retryTwo.value.expiresAt).toBe("2026-05-01T18:00:00.000Z");
+
+    const later = "2026-05-01T13:00:00.000Z";
+    const validated = validateReport(
+      retryTwo.value,
+      evidenceRecords(),
+      session,
+      later,
+    );
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+    expect(validated.value.expiresAt).toBe(retryTwo.value.expiresAt);
+  });
+});
+
+describe("validateReport — section completeness and identity errors", () => {
+  for (const section of [
+    "strengths",
+    "opportunities",
+    "nextActions",
+  ] as const) {
+    it(`rejects an empty ${section} section with REPORT_INCOMPLETE and no partial report`, () => {
+      const report = baseReport({ [section]: [] } as Partial<Report>);
+      const result = validateReport(
+        report,
+        evidenceRecords(),
+        sessionFixture(),
+        NOW,
+      );
+      expectReportInvalid(result, "REPORT_INCOMPLETE");
+      if (result.ok) return;
+      expect(result.error).toMatchObject({
+        code: "REPORT_INCOMPLETE",
+        section,
+        field: `report.${section}`,
+      });
+      expectNoReportValue(result);
+    });
+
+    it(`buildReport rejects an empty generator ${section} section with REPORT_INCOMPLETE`, () => {
+      const result = buildReport(
+        validGeneratorOutput({ [section]: [] } as Partial<GeneratorOutput>),
+        buildDependencies(),
+      );
+      expectReportInvalid(result, "REPORT_INCOMPLETE");
+      expectNoReportValue(result);
+    });
+  }
+
+  it("rejects a report/session identity mismatch with REPORT_SESSION_MISMATCH", () => {
+    const result = validateReport(
+      { ...baseReport(), sessionId: OTHER_SESSION_ID },
+      evidenceRecords(),
+      sessionFixture(),
+      NOW,
+    );
+    expectReportInvalid(result, "REPORT_SESSION_MISMATCH");
+    expectNoReportValue(result);
+  });
+
+  it("rejects a generator session mismatch before composition with REPORT_SESSION_MISMATCH", () => {
+    const now = vi.fn(() => NOW);
+    const newId = vi.fn(() => "report-x");
+    const result = buildReport(
+      validGeneratorOutput({ sessionId: OTHER_SESSION_ID }),
+      {
+        session: sessionFixture(),
+        resolveEvidence: evidenceResolver(evidenceRecords()),
+        now,
+        newId,
+      },
+    );
+    expectReportInvalid(result, "REPORT_SESSION_MISMATCH");
+    expectNoReportValue(result);
+    expect(now).not.toHaveBeenCalled();
+    expect(newId).not.toHaveBeenCalled();
+  });
+
+  it("accepts retryCount within the epic range and rejects values outside it", () => {
+    for (const retryCount of [0, 1, MAX_EVALUATION_RETRIES]) {
+      expect(
+        validateReport(
+          baseReport({ retryCount }),
+          evidenceRecords(),
+          sessionFixture(),
+          NOW,
+        ).ok,
+      ).toBe(true);
+    }
+    for (const retryCount of [-1, MAX_EVALUATION_RETRIES + 1, 1.5]) {
+      expectReportInvalid(
+        validateReport(
+          baseReport({ retryCount }),
+          evidenceRecords(),
+          sessionFixture(),
+          NOW,
+        ),
+        "MALFORMED_INPUT",
+      );
+    }
+  });
+
+  it("rejects malformed session snapshot expiry and optional-source state", () => {
+    expectReportInvalid(
+      validateReport(
+        baseReport(),
+        evidenceRecords(),
+        sessionFixture({ expiresAt: "not-a-timestamp" }),
+        NOW,
+      ),
+      "MALFORMED_INPUT",
+    );
+    expectReportInvalid(
+      validateReport(
+        baseReport(),
+        evidenceRecords(),
+        sessionFixture({
+          optionalSources: { camera: "bogus" as unknown as "active" },
+        }),
+        NOW,
+      ),
+      "MALFORMED_INPUT",
+    );
+  });
+});
+
+describe("evidenceLinks — exact derivation from item evidenceIds", () => {
+  it("composes per-item links with session_evidence target metadata and no route path", () => {
+    const result = buildReport(validGeneratorOutput(), buildDependencies());
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const items = [
+      ...result.value.strengths,
+      ...result.value.opportunities,
+      ...result.value.nextActions,
+    ];
+    expect(items).toHaveLength(3);
+    for (const item of items) {
+      expect(item.evidenceIds).toHaveLength(1);
+      const evidenceId = item.evidenceIds[0];
+      expect(item.evidenceLinks).toEqual([
+        {
+          evidenceId,
+          target: {
+            resource: "session_evidence",
+            sessionId: SESSION_ID,
+            evidenceId,
+          },
+        },
+      ]);
+      expect(Object.keys(item.evidenceLinks[0]).sort()).toEqual([
+        "evidenceId",
+        "target",
+      ]);
+      expect(Object.keys(item.evidenceLinks[0].target).sort()).toEqual([
+        "evidenceId",
+        "resource",
+        "sessionId",
+      ]);
+    }
+    const serialized = JSON.stringify(result.value);
+    expect(serialized).not.toContain("href");
+    expect(serialized).not.toContain("/api/");
+  });
+
+  const badLinkCases: readonly (readonly [string, unknown])[] = [
+    [
+      "missing evidenceLinks",
+      (() => {
+        const item = reportItem("observation", ["evidence-1"]);
+        return { ...item, evidenceLinks: undefined };
+      })(),
+    ],
+    [
+      "extra evidenceLink entry",
+      reportItem("observation", ["evidence-1"], {
+        evidenceLinks: [
+          ...evidenceLinksFor(["evidence-1"]),
+          {
+            evidenceId: "evidence-1",
+            target: {
+              resource: "session_evidence",
+              sessionId: SESSION_ID,
+              evidenceId: "evidence-1",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "mismatched link evidenceId",
+      reportItem("observation", ["evidence-1"], {
+        evidenceLinks: evidenceLinksFor(["evidence-2"]),
+      }),
+    ],
+    [
+      "wrong target resource",
+      reportItem("observation", ["evidence-1"], {
+        evidenceLinks: [
+          {
+            evidenceId: "evidence-1",
+            target: {
+              resource: "session_report" as "session_evidence",
+              sessionId: SESSION_ID,
+              evidenceId: "evidence-1",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "wrong target sessionId",
+      reportItem("observation", ["evidence-1"], {
+        evidenceLinks: evidenceLinksFor(["evidence-1"], OTHER_SESSION_ID),
+      }),
+    ],
+    [
+      "wrong target evidenceId",
+      reportItem("observation", ["evidence-1"], {
+        evidenceLinks: [
+          {
+            evidenceId: "evidence-1",
+            target: {
+              resource: "session_evidence",
+              sessionId: SESSION_ID,
+              evidenceId: "evidence-2",
+            },
+          },
+        ],
+      }),
+    ],
+    [
+      "invented route href on link",
+      reportItem("observation", ["evidence-1"], {
+        evidenceLinks: [
+          {
+            ...evidenceLinksFor(["evidence-1"])[0],
+            href: "/api/sessions/session-1/evidence/evidence-1",
+          } as unknown as ReportItem["evidenceLinks"][number],
+        ],
+      }),
+    ],
+    [
+      "extra field on target",
+      reportItem("observation", ["evidence-1"], {
+        evidenceLinks: [
+          {
+            evidenceId: "evidence-1",
+            target: {
+              resource: "session_evidence",
+              sessionId: SESSION_ID,
+              evidenceId: "evidence-1",
+              href: "/evidence/evidence-1",
+            } as unknown as ReportItem["evidenceLinks"][number]["target"],
+          },
+        ],
+      }),
+    ],
+  ];
+
+  for (const [label, item] of badLinkCases) {
+    it(`rejects ${label} with MALFORMED_INPUT`, () => {
+      const report = baseReport({
+        strengths: [item as ReportItem],
+      });
+      const result = validateReport(
+        report,
+        evidenceRecords(),
+        sessionFixture(),
+        NOW,
+      );
+      expectReportInvalid(result, "MALFORMED_INPUT");
+      expectNoReportValue(result);
+    });
+  }
+
+  it("validateReportItem enforces exact evidence link derivation through the same seam", () => {
+    const valid = validateReportItem(
+      reportItem("observation", ["evidence-1"]),
+      evidenceResolver(evidenceRecords()),
+      sessionFixture(),
+      NOW,
+    );
+    expect(valid.ok).toBe(true);
+    expectReportInvalid(
+      validateReportItem(
+        {
+          itemId: "item-1",
+          kind: "observation",
+          text: "Opened with a clear summary of the project.",
+          evidenceIds: ["evidence-1"],
+        },
+        evidenceResolver(evidenceRecords()),
+        sessionFixture(),
+        NOW,
+      ),
+      "MALFORMED_INPUT",
+    );
+  });
+});
+
+describe("generator output shape validation before composition", () => {
+  const malformedCases: readonly (readonly [string, unknown])[] = [
+    ["non-object output", null],
+    ["array output", []],
+    ["non-array strengths", validGeneratorOutput({
+      strengths: "not-an-array" as unknown as GeneratorOutput["strengths"],
+    })],
+    ["non-array opportunities", validGeneratorOutput({
+      opportunities: 7 as unknown as GeneratorOutput["opportunities"],
+    })],
+    ["non-array nextActions", validGeneratorOutput({
+      nextActions: {} as unknown as GeneratorOutput["nextActions"],
+    })],
+    ["non-array item list entry", validGeneratorOutput({
+      strengths: [42 as unknown as GeneratorOutput["strengths"][number]],
+    })],
+    ["non-string item text", validGeneratorOutput({
+      strengths: [
+        {
+          kind: "observation",
+          text: 42 as unknown as string,
+          evidenceIds: ["evidence-1"],
+        },
+      ],
+    })],
+    ["missing item text", validGeneratorOutput({
+      strengths: [
+        {
+          kind: "observation",
+          evidenceIds: ["evidence-1"],
+        } as unknown as GeneratorOutput["strengths"][number],
+      ],
+    })],
+    ["non-array evidenceIds", validGeneratorOutput({
+      strengths: [
+        {
+          kind: "observation",
+          text: "Grounded claim.",
+          evidenceIds: "evidence-1" as unknown as string[],
+        },
+      ],
+    })],
+    ["non-string evidenceId entry", validGeneratorOutput({
+      strengths: [
+        {
+          kind: "observation",
+          text: "Grounded claim.",
+          evidenceIds: [42 as unknown as string],
+        },
+      ],
+    })],
+    ["non-array limitations", validGeneratorOutput({
+      limitations: "none" as unknown as string[],
+    })],
+    ["non-string limitation", validGeneratorOutput({
+      limitations: [42 as unknown as string],
+    })],
+    ["non-integer retryCount", validGeneratorOutput({
+      retryCount: 1.5,
+    })],
+    ["generator-supplied evidenceLinks", validGeneratorOutput({
+      strengths: [
+        {
+          kind: "observation",
+          text: "Grounded claim.",
+          evidenceIds: ["evidence-1"],
+          evidenceLinks: evidenceLinksFor(["evidence-1"]),
+        } as unknown as GeneratorOutput["strengths"][number],
+      ],
+    })],
+    ["unknown generator field", {
+      ...validGeneratorOutput(),
+      routePath: "/api/sessions/session-1/report",
+    }],
+  ];
+
+  for (const [label, generatorOutput] of malformedCases) {
+    it(`rejects ${label} before composition with MALFORMED_INPUT and no report object`, () => {
+      const now = vi.fn(() => NOW);
+      const newId = vi.fn(() => "generated-1");
+      const result = buildReport(generatorOutput, {
+        session: sessionFixture(),
+        resolveEvidence: evidenceResolver(evidenceRecords()),
+        now,
+        newId,
+      });
+      expectReportInvalid(result, "MALFORMED_INPUT");
+      expectNoReportValue(result);
+      expect(now).not.toHaveBeenCalled();
+      expect(newId).not.toHaveBeenCalled();
+    });
+  }
+});
+
+describe("neutral optional-absence limitation derivation", () => {
+  for (const absentState of [
+    "not_requested",
+    "denied",
+    "unavailable",
+    "blocked",
+  ] as const) {
+    it(`derives the neutral absence limitation when a camera state is ${absentState}`, () => {
+      const session = sessionFixture({
+        optionalSources: { camera: absentState, screen: "active" },
+      });
+      const result = buildReport(validGeneratorOutput(), buildDependencies(session));
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.value.limitations).toEqual([
+        NEUTRAL_ABSENCE_LIMITATION_TEXT,
+      ]);
+    });
+  }
+
+  it("derives one neutral limitation when both optional sources are absent", () => {
+    const session = sessionFixture({
+      optionalSources: { camera: "denied", screen: "unavailable" },
+    });
+    const result = buildReport(validGeneratorOutput(), buildDependencies(session));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.limitations).toEqual([
+      NEUTRAL_ABSENCE_LIMITATION_TEXT,
+    ]);
+  });
+
+  for (const [label, session] of [
+    [
+      "both optional sources active",
+      sessionFixture({
+        optionalSources: { camera: "active", screen: "active" },
+      }),
+    ],
+    [
+      "optional source states missing",
+      sessionFixture({ optionalSources: {} }),
+    ],
+    [
+      "optional source snapshot absent",
+      sessionFixture({ optionalSources: undefined }),
+    ],
+    [
+      "active and ended sources",
+      sessionFixture({
+        optionalSources: { camera: "ended", screen: "requesting" },
+      }),
+    ],
+  ] as readonly (readonly [string, ReportSessionSnapshot])[]) {
+    it(`invents no absence limitation when ${label}`, () => {
+      const result = buildReport(
+        validGeneratorOutput(),
+        buildDependencies(session),
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.value.limitations).toEqual([]);
+      const serialized = JSON.stringify(result.value.limitations);
+      expect(serialized).not.toContain("not used");
+    });
+  }
+
+  it("accepts a generator-provided neutral absence phrase without duplicating the derived phrase", () => {
+    const session = sessionFixture({
+      optionalSources: { camera: "not_requested", screen: "active" },
+    });
+    const result = buildReport(
+      validGeneratorOutput({
+        limitations: [NEUTRAL_ABSENCE_LIMITATION_TEXT],
+      }),
+      buildDependencies(session),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.limitations).toEqual([
+      NEUTRAL_ABSENCE_LIMITATION_TEXT,
+    ]);
+  });
+
+  it("appends the derived neutral limitation deterministically after generator limitations", () => {
+    const session = sessionFixture({
+      optionalSources: { camera: "active", screen: "unavailable" },
+    });
+    const generatorLimitations = [
+      "Assessment is limited to observable rehearsal content.",
+    ];
+    const result = buildReport(
+      validGeneratorOutput({ limitations: generatorLimitations }),
+      buildDependencies(session),
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.limitations).toEqual([
+      ...generatorLimitations,
+      NEUTRAL_ABSENCE_LIMITATION_TEXT,
+    ]);
+  });
+
+  it("rejects generator negative absence claims as prohibited limitation content", () => {
+    const session = sessionFixture({
+      optionalSources: { camera: "not_requested", screen: "active" },
+    });
+    const result = buildReport(
+      validGeneratorOutput({
+        limitations: ["The candidate did not use a camera."],
+      }),
+      buildDependencies(session),
+    );
+    expectReportInvalid(result, "REPORT_PROHIBITED_CONTENT");
+    expectNoReportValue(result);
+  });
+});
+
+describe("prohibited-content scan of every section and deterministic composition", () => {
+  for (const section of [
+    "strengths",
+    "opportunities",
+    "nextActions",
+  ] as const) {
+    it(`scans ${section} item text and rejects prohibited content`, () => {
+      const report = baseReport({
+        [section]: [
+          reportItem("observation", ["evidence-1"], {
+            itemId: "i-prohibited",
+            text: "The candidate has a strong accent.",
+          }),
+        ],
+      } as Partial<Report>);
+      const result = validateReport(
+        report,
+        evidenceRecords(),
+        sessionFixture(),
+        NOW,
+      );
+      expectReportInvalid(result, "REPORT_PROHIBITED_CONTENT");
+      expectNoReportValue(result);
+    });
+  }
+
+  it("produces byte-identical report JSON across repeated runs with identical inputs", () => {
+    const session = sessionFixture({
+      optionalSources: { camera: "not_requested", screen: "active" },
+    });
+    const first = buildReport(
+      validGeneratorOutput({
+        limitations: ["Assessment is limited to observable rehearsal content."],
+      }),
+      buildDependencies(session),
+    );
+    const second = buildReport(
+      validGeneratorOutput({
+        limitations: ["Assessment is limited to observable rehearsal content."],
+      }),
+      buildDependencies(session),
+    );
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    if (!first.ok || !second.ok) return;
+    expect(JSON.stringify(first.value)).toBe(JSON.stringify(second.value));
+  });
+
+  it("consumes the injected evidence resolver and fails closed when it throws or resolves nothing", () => {
+    const requested: string[] = [];
+    const records = evidenceRecords();
+    const resolver: EvidenceResolver = (evidenceId) => {
+      requested.push(evidenceId);
+      return records.find((record) => record.evidenceId === evidenceId);
+    };
+    const ok = validateReport(
+      baseReport(),
+      resolver,
+      sessionFixture(),
+      NOW,
+    );
+    expect(ok.ok).toBe(true);
+    expect(requested).toEqual(
+      expect.arrayContaining(["evidence-1", "evidence-2", "evidence-3"]),
+    );
+
+    const throwing: EvidenceResolver = () => {
+      throw new Error("resolver failure");
+    };
+    expectReportInvalid(
+      validateReport(baseReport(), throwing, sessionFixture(), NOW),
+      "REPORT_ITEM_UNGROUNDED",
     );
   });
 });
@@ -903,13 +1647,25 @@ describe("execution sandbox — spy counters and source dependency scan", () => 
               evidenceIds: ["evidence-1"],
             },
           ],
-          opportunities: [],
-          nextActions: [],
+          opportunities: [
+            {
+              kind: "coaching_item",
+              text: "Ask a focused follow-up question after the summary.",
+              evidenceIds: ["evidence-2"],
+            },
+          ],
+          nextActions: [
+            {
+              kind: "next_action",
+              text: "Rehearse a two-minute project status update.",
+              evidenceIds: ["evidence-3"],
+            },
+          ],
           limitations: [NEUTRAL_ABSENCE_LIMITATION_TEXT],
         },
         {
           session,
-          evidence,
+          resolveEvidence: evidenceResolver(evidence),
           now: () => NOW,
           newId: () => "report-sandbox",
         },
