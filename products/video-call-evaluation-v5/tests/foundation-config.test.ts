@@ -162,17 +162,19 @@ describe("root layout", () => {
   });
 });
 
-describe("placeholder entry point", () => {
-  it("renders a static placeholder without product behavior or network access", () => {
+describe("product entry point", () => {
+  it("renders the wired setup surface without placeholder copy or network access", () => {
     const fetchSpy = vi.fn(() => {
-      throw new Error("the placeholder page must not issue requests");
+      throw new Error("the entry point must not issue requests");
     });
     vi.stubGlobal("fetch", fetchSpy);
 
     const markup = renderToStaticMarkup(createElement(HomePage));
 
     expect(markup).toContain("Rehearsal v5");
-    expect(markup).toContain("Placeholder entry point");
+    expect(markup).toContain("Set up rehearsal");
+    expect(markup).not.toContain("Placeholder entry point");
+    expect(markup.toLowerCase()).not.toContain("placeholder");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
