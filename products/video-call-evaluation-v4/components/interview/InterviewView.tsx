@@ -51,7 +51,10 @@
 "use client";
 
 import type { LimitView, SourceState } from "../../lib/contracts";
-import { sourceStateLabel } from "../states/StateView";
+import {
+  sourceStateBadgeClass,
+  sourceStateLabel,
+} from "../states/StateView";
 
 /** The three independent capture sources shown on the active interview. */
 export type InterviewSourceKind = "microphone" | "camera" | "screen";
@@ -80,6 +83,24 @@ const CONNECTION_STATE_LABELS: Readonly<Record<ConnectionState, string>> =
   });
 
 const UNKNOWN_CONNECTION_STATE_LABEL = "Unknown";
+
+/** Static literal badge classes for each declared connection state. */
+const CONNECTION_STATE_BADGE_CLASSES: Readonly<
+  Record<ConnectionState, string>
+> = Object.freeze({
+  not_started: "border-slate-200 bg-slate-100 text-slate-600",
+  connected: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  degraded: "border-amber-200 bg-amber-50 text-amber-700",
+  lost: "border-rose-200 bg-rose-50 text-rose-700",
+});
+
+const UNKNOWN_CONNECTION_STATE_BADGE_CLASS =
+  "border-slate-200 bg-slate-100 text-slate-600";
+
+function connectionStateBadgeClass(state: ConnectionState): string {
+  const classes: string | undefined = CONNECTION_STATE_BADGE_CLASSES[state];
+  return classes ?? UNKNOWN_CONNECTION_STATE_BADGE_CLASS;
+}
 
 /** Truthful participant-facing label for a supplied connection state. */
 export function connectionStateLabel(state: ConnectionState): string {
@@ -184,30 +205,54 @@ export function InterviewView({
   return (
     <section
       aria-label="Active interview"
-      className="max-w-xl rounded-md border border-gray-300 p-6"
+      className="max-w-xl rounded-xl border border-slate-200 bg-white p-6 shadow-sm"
     >
-      <h2 className="text-xl font-semibold">Active interview</h2>
+      <h2 className="text-xl font-semibold text-slate-900">Active interview</h2>
 
-      <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1">
-        <div>
-          <dt className="font-medium">Elapsed time</dt>
-          <dd data-elapsed-seconds={limits.elapsedSeconds}>
+      <dl className="mt-4 grid grid-cols-2 gap-4">
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+          <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">
+            Elapsed time
+          </dt>
+          <dd
+            data-elapsed-seconds={limits.elapsedSeconds}
+            className="mt-1 text-2xl font-semibold text-slate-900 tabular-nums"
+          >
             {formatInterviewClock(limits.elapsedSeconds)}
           </dd>
         </div>
-        <div>
-          <dt className="font-medium">Duration</dt>
-          <dd data-duration-seconds={limits.durationSeconds}>
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+          <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">
+            Duration
+          </dt>
+          <dd
+            data-duration-seconds={limits.durationSeconds}
+            className="mt-1 text-2xl font-semibold text-slate-900 tabular-nums"
+          >
             {formatInterviewClock(limits.durationSeconds)}
           </dd>
         </div>
-        <div>
-          <dt className="font-medium">Trusted spend</dt>
-          <dd data-trusted-spend>{dollarText(limits.trustedSpendDollars)}</dd>
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+          <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">
+            Trusted spend
+          </dt>
+          <dd
+            data-trusted-spend
+            className="mt-1 text-2xl font-semibold text-slate-900 tabular-nums"
+          >
+            {dollarText(limits.trustedSpendDollars)}
+          </dd>
         </div>
-        <div>
-          <dt className="font-medium">Spend cap</dt>
-          <dd data-spend-cap>{dollarText(limits.spendCapDollars)}</dd>
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
+          <dt className="text-xs font-medium uppercase tracking-wide text-slate-500">
+            Spend cap
+          </dt>
+          <dd
+            data-spend-cap
+            className="mt-1 text-2xl font-semibold text-slate-900 tabular-nums"
+          >
+            {dollarText(limits.spendCapDollars)}
+          </dd>
         </div>
       </dl>
 
@@ -218,9 +263,9 @@ export function InterviewView({
           aria-atomic="true"
           aria-label="Session limit warning"
           data-warning={dataWarning}
-          className="mt-4 rounded border border-amber-400 bg-amber-50 p-3"
+          className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900"
         >
-          <ul className="list-disc pl-5">
+          <ul className="list-disc space-y-1 pl-5">
             {warnings.map((message, index) => (
               <li key={`${dataWarning}-${index}`}>{message}</li>
             ))}
@@ -228,25 +273,42 @@ export function InterviewView({
         </div>
       ) : null}
 
-      <div className="mt-4">
-        <h3 className="font-medium">Capture sources</h3>
-        <ul aria-label="Capture sources">
+      <div className="mt-5">
+        <h3 className="text-sm font-medium text-slate-700">Capture sources</h3>
+        <ul aria-label="Capture sources" className="mt-2 space-y-2">
           {INTERVIEW_SOURCE_KINDS.map((kind) => {
             const state = sourceStates[kind];
             const label = sourceStateLabel(state);
             return (
-              <li key={kind} data-source={kind} className="mt-1">
-                <span>{kind}: </span>
-                <span data-source-state={kind}>{label.label}</span>
+              <li
+                key={kind}
+                data-source={kind}
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm"
+              >
+                <span className="text-slate-700">{kind}: </span>
+                <span
+                  data-source-state={kind}
+                  className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${sourceStateBadgeClass(state)}`}
+                >
+                  {label.label}
+                </span>
               </li>
             );
           })}
         </ul>
       </div>
 
-      <p className="mt-4" data-connection={dataConnection}>
+      <p
+        className="mt-4 flex items-center gap-2 text-sm text-slate-700"
+        data-connection={dataConnection}
+      >
         <span>Connection: </span>
-        <span data-connection-state>{connectionStateLabel(connectionState)}</span>
+        <span
+          data-connection-state
+          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${connectionStateBadgeClass(connectionState)}`}
+        >
+          {connectionStateLabel(connectionState)}
+        </span>
       </p>
 
       <button
@@ -258,7 +320,7 @@ export function InterviewView({
             onEnd?.();
           }
         }}
-        className="mt-4 rounded border border-gray-400 px-3 py-1 disabled:cursor-not-allowed disabled:opacity-50"
+        className="mt-5 rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-rose-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
       >
         End interview
       </button>

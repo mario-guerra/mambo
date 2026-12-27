@@ -83,6 +83,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -99,10 +100,19 @@ import {
 } from "./interview/InterviewView";
 import type { SetupSelection, SetupSourceKind } from "./setup/SetupView";
 import { SetupView } from "./setup/SetupView";
+import { RehearsalApp } from "./RehearsalApp";
 import type { FailureSurface, NextActionKind } from "./states/StateView";
-import { sourceStateLabel, StateView } from "./states/StateView";
+import {
+  sourceStateLabel,
+  STATE_SURFACE_TONE_CLASSES,
+  stateSurfaceTone,
+  StateView,
+} from "./states/StateView";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 const ALL_SOURCE_STATES: readonly SourceState[] = [
   "not_requested",
@@ -1671,5 +1681,429 @@ describe("InterviewView", () => {
     expect(() =>
       fireEvent.click(screen.getByRole("button", { name: "End interview" })),
     ).not.toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MAMBO-4753-01 — Tailwind visual polish, provider-blocked dedupe, and visual
+// tokens across StateView, SetupView, InterviewView, and RehearsalApp.
+// ---------------------------------------------------------------------------
+
+function jsonOk(body: unknown) {
+  return { ok: true, json: async () => body };
+}
+
+describe("StateView visual tokens", () => {
+  const ROSE_SURFACE_NAMES = [
+    "permission_denied",
+    "device_unavailable",
+    "provider_blocked",
+    "revoked",
+    "expiry",
+    "unsettled_usage",
+    "recovery_rejected",
+    "evaluation_failed",
+    "expired_report",
+  ] as const;
+  const AMBER_SURFACE_NAMES = ["connection_lost", "cutoff"] as const;
+
+  function surfaceFor(name: string): FailureSurface {
+    const found = ALL_SURFACES.find((surface) => surface.surface === name);
+    if (found === undefined) {
+      throw new Error(`fixture missing for ${name}`);
+    }
+    return found;
+  }
+
+  it("styles rose surfaces with the static rose alert mapping", () => {
+    for (const name of ROSE_SURFACE_NAMES) {
+      expect(stateSurfaceTone(name)).toBe("rose");
+      const { container, unmount } = render(
+        <StateView surface={surfaceFor(name)} />,
+      );
+      const region = container.querySelector('[role="status"]');
+      expect(region).not.toBeNull();
+      expect(region?.className).toContain(
+        STATE_SURFACE_TONE_CLASSES.rose.container,
+      );
+      expect(region?.className).toContain("rounded-xl");
+      expect(region?.className).not.toContain("bg-amber-50");
+      const actionButton = container.querySelector("[data-next-action]");
+      expect(actionButton?.className).toContain("focus-visible:ring-2");
+      expect(actionButton?.className).toContain(
+        STATE_SURFACE_TONE_CLASSES.rose.action,
+      );
+      unmount();
+    }
+  });
+
+  it("styles amber surfaces with the static amber alert mapping", () => {
+    for (const name of AMBER_SURFACE_NAMES) {
+      expect(stateSurfaceTone(name)).toBe("amber");
+      const { container, unmount } = render(
+        <StateView surface={surfaceFor(name)} />,
+      );
+      const region = container.querySelector('[role="status"]');
+      expect(region?.className).toContain(
+        STATE_SURFACE_TONE_CLASSES.amber.container,
+      );
+      expect(region?.className).not.toContain("bg-rose-50");
+      unmount();
+    }
+  });
+
+  it("fails closed to the neutral tone for an unrecognized surface", () => {
+    expect(stateSurfaceTone("not_a_surface")).toBe("neutral");
+    const { container } = render(
+      <StateView
+        surface={{ surface: "not_a_surface" } as unknown as FailureSurface}
+      />,
+    );
+    const region = container.querySelector('[role="status"]');
+    expect(region?.className).toContain(
+      STATE_SURFACE_TONE_CLASSES.neutral.container,
+    );
+    expect(region?.className).not.toContain("bg-rose-50");
+    expect(region?.className).not.toContain("bg-amber-50");
+  });
+});
+
+describe("SetupView styled controls", () => {
+  it("renders styled capture cards, native radio cards, inputs, and secondary buttons", () => {
+    const { container } = render(
+      <SetupView
+        readiness={permittedReadiness()}
+        sourceStates={setupSourceStates()}
+      />,
+    );
+
+    const topic = screen.getByLabelText("Topic");
+    expect(topic.className).toContain("rounded-lg");
+    expect(topic.className).toContain("focus-visible:ring-2");
+    expect(topic.className).toContain("focus-visible:ring-indigo-500");
+    const preset = screen.getByLabelText("Interview preset (optional)");
+    expect(preset.className).toContain("focus-visible:ring-indigo-500");
+
+    const radios = Array.from(
+      container.querySelectorAll<HTMLInputElement>('input[type="radio"]'),
+    );
+    expect(radios).toHaveLength(8);
+    for (const radio of radios) {
+      expect(radio.type).toBe("radio");
+      expect(radio.name).not.toBe("");
+      expect(radio.value).not.toBe("");
+      expect(radio.className).toContain("focus-visible:ring-indigo-500");
+      const card = radio.closest("label");
+      expect(card?.className).toContain("rounded-lg");
+      expect(card?.className).toContain("border");
+    }
+    expect(
+      (
+        screen.getByRole("radio", { name: "10 minutes" }) as HTMLInputElement
+      ).closest("label")?.className,
+    ).toContain("border-indigo-500");
+
+    const captureList = container.querySelector(
+      'ul[class*="sm:grid-cols-3"]',
+    );
+    expect(captureList).not.toBeNull();
+    const captureCards = Array.from(
+      container.querySelectorAll("li[data-source]"),
+    );
+    expect(captureCards).toHaveLength(3);
+    for (const card of captureCards) {
+      expect(card.className).toContain("rounded-xl");
+      expect(card.className).toContain("border-slate-200");
+    }
+    expect(
+      container.querySelector('[data-source-state="microphone"]')?.className,
+    ).toContain("rounded-full");
+
+    for (const kind of ["microphone", "camera", "screen"] as const) {
+      const button = container.querySelector(
+        `[data-capture-control="${kind}"]`,
+      );
+      expect(button?.className).toContain("border-slate-300");
+      expect(button?.className).toContain("focus-visible:ring-2");
+    }
+
+    const disclosure = container.querySelector(
+      '[data-disclosure-region="true"]',
+    );
+    expect(disclosure?.className).toContain("bg-slate-50");
+    expect(disclosure?.className).toContain("rounded-xl");
+  });
+
+  it("renders the authoritative provider-blocked StateView with rose alert styling", () => {
+    const { container } = render(
+      <SetupView
+        readiness={readinessDecision({
+          state: "blocked",
+          capturePermitted: false,
+          reasonCodes: ["SIG_INVALID"],
+        })}
+        sourceStates={setupSourceStates()}
+      />,
+    );
+
+    const blocked = container.querySelector('[data-readiness-blocked="true"]');
+    const region = blocked?.querySelector('[role="status"]');
+    expect(region).not.toBeNull();
+    expect(region?.getAttribute("data-surface")).toBe("provider_blocked");
+    expect(region?.className).toContain(
+      STATE_SURFACE_TONE_CLASSES.rose.container,
+    );
+    expect(blocked?.textContent).toContain("Provider readiness blocked");
+  });
+});
+
+describe("InterviewView styled dashboard", () => {
+  it("uses tabular-nums, semantic badges, an amber warning banner, and a rose end control", () => {
+    const { container } = renderInterview({
+      limits: { warning: "time" },
+      sourceStates: {
+        microphone: "active",
+        camera: "denied",
+        screen: "unavailable",
+      },
+      connectionState: "connected",
+      endAllowed: true,
+    });
+
+    for (const selector of [
+      "[data-elapsed-seconds]",
+      "[data-duration-seconds]",
+      "[data-trusted-spend]",
+      "[data-spend-cap]",
+    ]) {
+      expect(container.querySelector(selector)?.className).toContain(
+        "tabular-nums",
+      );
+    }
+
+    const warning = screen.getByRole("status", {
+      name: "Session limit warning",
+    });
+    expect(warning.className).toContain("border-amber-300");
+    expect(warning.className).toContain("bg-amber-50");
+
+    expect(
+      container.querySelector('[data-source-state="microphone"]')?.className,
+    ).toContain("bg-emerald-50");
+    expect(
+      container.querySelector('[data-source-state="camera"]')?.className,
+    ).toContain("bg-rose-50");
+    expect(
+      container.querySelector('[data-source-state="screen"]')?.className,
+    ).toContain("bg-rose-50");
+    expect(
+      container.querySelector("[data-connection-state]")?.className,
+    ).toContain("bg-emerald-50");
+
+    const end = screen.getByRole("button", { name: "End interview" });
+    expect(end.className).toContain("bg-rose-600");
+    expect(end.className).toContain("hover:bg-rose-700");
+    expect(end.className).toContain("disabled:bg-slate-200");
+  });
+
+  it("maps every declared source state and connection state to a semantic badge tone", () => {
+    const sourceBadgeExpectations: ReadonlyArray<
+      readonly [SourceState, string]
+    > = [
+      ["not_requested", "bg-slate-100"],
+      ["requesting", "bg-indigo-50"],
+      ["active", "bg-emerald-50"],
+      ["denied", "bg-rose-50"],
+      ["ended", "bg-slate-100"],
+      ["unavailable", "bg-rose-50"],
+      ["blocked", "bg-rose-50"],
+    ];
+    for (const [state, expected] of sourceBadgeExpectations) {
+      const { container, unmount } = renderInterview({
+        sourceStates: { camera: state },
+      });
+      expect(
+        container.querySelector('[data-source-state="camera"]')?.className,
+      ).toContain(expected);
+      unmount();
+    }
+
+    const connectionBadgeExpectations: ReadonlyArray<
+      readonly [ConnectionState, string]
+    > = [
+      ["not_started", "bg-slate-100"],
+      ["connected", "bg-emerald-50"],
+      ["degraded", "bg-amber-50"],
+      ["lost", "bg-rose-50"],
+    ];
+    for (const [state, expected] of connectionBadgeExpectations) {
+      const { container, unmount } = renderInterview({
+        connectionState: state,
+      });
+      expect(
+        container.querySelector("[data-connection-state]")?.className,
+      ).toContain(expected);
+      unmount();
+    }
+  });
+});
+
+describe("RehearsalApp provider-blocked dedupe", () => {
+  it("renders the provider-blocked notice exactly once in setup", async () => {
+    const blocked = readinessDecision({
+      state: "blocked",
+      capturePermitted: false,
+      reasonCodes: ["SIG_INVALID"],
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(jsonOk(blocked)));
+    const { container } = render(<RehearsalApp />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText("Provider readiness blocked")).toHaveLength(1);
+    });
+    expect(screen.getAllByRole("status")).toHaveLength(1);
+    expect(
+      container.querySelector('section[aria-label="Status notice"]'),
+    ).toBeNull();
+    expect(
+      container.querySelector('[data-readiness-blocked="true"]')?.textContent,
+    ).toContain("Provider readiness blocked");
+  });
+
+  it("renders exactly one provider-blocked notice when session creation fails in setup", async () => {
+    const permitted = permittedReadiness();
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === "/api/readiness/check") {
+        return jsonOk(permitted);
+      }
+      if (input === "/api/sessions") {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      throw new Error(`unexpected fetch: ${input}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { container } = render(<RehearsalApp />);
+
+    const start = screen.getByRole("button", {
+      name: "Start rehearsal",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+
+    await waitFor(() => {
+      expect(screen.getAllByText("Provider readiness blocked")).toHaveLength(1);
+    });
+    const notice = container.querySelector(
+      'section[aria-label="Status notice"]',
+    );
+    expect(
+      notice?.querySelector('[data-surface="provider_blocked"]'),
+    ).not.toBeNull();
+    expect(container.querySelector('[data-readiness-blocked="true"]')).toBeNull();
+    expect(screen.getAllByRole("status")).toHaveLength(1);
+  });
+
+  it("keeps rendering other failure surfaces through the global StateView", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    const { container } = render(<RehearsalApp />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Connection lost")).toBeTruthy();
+    });
+    const notice = container.querySelector(
+      'section[aria-label="Status notice"]',
+    );
+    expect(
+      notice?.querySelector('[data-surface="connection_lost"]'),
+    ).not.toBeNull();
+  });
+
+  it("keeps rendering provider_blocked through the global StateView outside setup", async () => {
+    const permitted = permittedReadiness();
+    const blocked = readinessDecision({
+      state: "blocked",
+      capturePermitted: false,
+      reasonCodes: ["SIG_INVALID"],
+    });
+    let readinessChecks = 0;
+    const fetchMock = vi.fn(async (input: string) => {
+      if (input === "/api/readiness/check") {
+        readinessChecks += 1;
+        return jsonOk(readinessChecks === 1 ? permitted : blocked);
+      }
+      if (input === "/api/sessions") {
+        return jsonOk({
+          schema_version: "session.v1",
+          sessionId: "session-1",
+          phase: "admitted",
+          bounds: { durationMinutes: 10, spendCapDollars: 3 },
+          capability: "capability-1",
+          capabilityExpiresAt: "2026-12-27T00:20:00.000Z",
+          readiness: permitted,
+          limits: limitView(),
+        });
+      }
+      if (input.endsWith("/lifecycle")) {
+        return jsonOk({
+          schema_version: "session.v1",
+          phase: "active",
+          successor: "capability-2",
+          limits: limitView(),
+          settlementState: "none",
+          allowedNextActions: [],
+        });
+      }
+      throw new Error(`unexpected fetch: ${input}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { container } = render(<RehearsalApp />);
+
+    const start = screen.getByRole("button", {
+      name: "Start rehearsal",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: "Active interview" }),
+      ).toBeTruthy();
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Recheck readiness" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Provider readiness blocked")).toBeTruthy();
+    });
+    const notice = container.querySelector(
+      'section[aria-label="Status notice"]',
+    );
+    expect(
+      notice?.querySelector('[data-surface="provider_blocked"]'),
+    ).not.toBeNull();
+    expect(screen.getAllByText("Provider readiness blocked")).toHaveLength(1);
+  });
+
+  it("styles the rehearsal shell actions with primary and secondary treatments", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(jsonOk(permittedReadiness())),
+    );
+    render(<RehearsalApp />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Recheck readiness" }),
+      ).toBeTruthy();
+    });
+    expect(
+      screen.getByRole("button", { name: "Start rehearsal" }).className,
+    ).toContain("bg-indigo-600");
+    expect(
+      screen.getByRole("button", { name: "Recheck readiness" }).className,
+    ).toContain("border-slate-300");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Rehearsal v4" }).className,
+    ).toBe("text-2xl font-semibold");
   });
 });

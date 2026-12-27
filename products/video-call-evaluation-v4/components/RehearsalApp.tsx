@@ -308,25 +308,36 @@ export function RehearsalApp() {
     [checkReadiness, selection.durationMinutes],
   );
 
+  // SetupView already renders the authoritative provider_blocked StateView
+  // when setup is blocked (`!readiness.capturePermitted`); suppress only that
+  // duplicate global notice. A provider_blocked surface that arises while
+  // capture is permitted (for example a failed POST /api/sessions) must keep
+  // rendering through the global StateView, and so must any surface outside
+  // setup.
+  const providerBlockedInSetup =
+    phase === "setup" &&
+    failureSurface?.surface === "provider_blocked" &&
+    !readiness.capturePermitted;
+
   return (
-    <main className="mx-auto max-w-4xl space-y-6 p-6 md:p-10">
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-neutral-200 pb-4">
+    <main className="mx-auto max-w-4xl space-y-6 bg-slate-50 p-6 md:p-10">
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
         <div>
           <h1 className="text-2xl font-semibold">Rehearsal v4</h1>
-          <p className="text-sm text-neutral-600">
+          <p className="text-sm text-slate-600">
             Interview rehearsal with server-owned readiness, spend bounds, and
             transient media controls.
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <span className="rounded-full border border-neutral-300 px-3 py-1 text-xs font-medium uppercase tracking-wide">
+          <span className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-semibold uppercase tracking-wide text-slate-700">
             Phase: {phase}
           </span>
           <button
             type="button"
             onClick={() => void checkReadiness(selection.durationMinutes)}
             disabled={readinessLoading}
-            className="rounded border border-neutral-300 px-3 py-1 text-xs font-medium hover:bg-neutral-100 disabled:opacity-50"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {readinessLoading ? "Checking readiness..." : "Recheck readiness"}
           </button>
@@ -342,17 +353,17 @@ export function RehearsalApp() {
             onSelectionChange={handleSelectionChange}
             onRequestSource={handleRequestSource}
           />
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-4">
             <button
               type="button"
               onClick={() => void handleCreateAndStart()}
               disabled={!readiness.capturePermitted || busy}
-              className="rounded bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40"
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
             >
               {busy ? "Starting rehearsal..." : "Start rehearsal"}
             </button>
             {!readiness.capturePermitted ? (
-              <span className="text-xs text-neutral-600">
+              <span className="text-xs text-slate-500">
                 Start stays disabled until server readiness permits capture.
               </span>
             ) : null}
@@ -368,17 +379,19 @@ export function RehearsalApp() {
         />
       )}
 
-      {failureSurface ? (
+      {failureSurface && !providerBlockedInSetup ? (
         <section aria-label="Status notice">
           <StateView surface={failureSurface} onAction={handleStateAction} />
         </section>
       ) : null}
 
       {report ? (
-        <section className="space-y-2 rounded border border-neutral-200 p-4">
-          <h2 className="text-lg font-semibold">Rehearsal Report</h2>
-          <p className="text-xs text-neutral-600">{report.rehearsalDisclaimer}</p>
-          <p className="text-xs text-neutral-600">{report.fairnessBoundary}</p>
+        <section className="space-y-2 rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+          <h2 className="text-lg font-semibold text-slate-900">
+            Rehearsal Report
+          </h2>
+          <p className="text-xs text-slate-600">{report.rehearsalDisclaimer}</p>
+          <p className="text-xs text-slate-600">{report.fairnessBoundary}</p>
         </section>
       ) : null}
     </main>

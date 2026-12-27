@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import RootLayout from "../app/layout";
 import HomePage from "../app/page";
+import tailwindConfig from "../tailwind.config";
 
 afterEach(() => {
   cleanup();
@@ -64,5 +65,40 @@ describe("product entry point", () => {
       '<h1 class="text-2xl font-semibold">Rehearsal v4</h1>',
     );
     expect(markup).not.toContain("Placeholder entry point");
+  });
+});
+
+describe("tailwind content scanning", () => {
+  it("scans the app, components, and src globs exactly once each", () => {
+    const content: unknown = tailwindConfig.content;
+    const entries = Array.isArray(content) ? content : [];
+    const globs = entries.filter(
+      (entry): entry is string => typeof entry === "string",
+    );
+
+    expect(globs).toEqual([
+      "./app/**/*.{ts,tsx}",
+      "./components/**/*.{ts,tsx}",
+      "./src/**/*.{ts,tsx}",
+    ]);
+    for (const glob of [
+      "./app/**/*.{ts,tsx}",
+      "./components/**/*.{ts,tsx}",
+      "./src/**/*.{ts,tsx}",
+    ]) {
+      expect(globs.filter((entry) => entry === glob)).toHaveLength(1);
+    }
+  });
+});
+
+describe("root layout studio canvas", () => {
+  it("applies the slate page canvas classes on the body", () => {
+    const markup = renderToStaticMarkup(
+      createElement(RootLayout, null, createElement("div", null, "content")),
+    );
+
+    expect(markup).toContain(
+      '<body class="bg-slate-50 text-slate-900 antialiased">',
+    );
   });
 });
