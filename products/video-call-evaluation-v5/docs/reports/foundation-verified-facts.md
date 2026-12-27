@@ -1,4 +1,4 @@
-# Foundation verified facts — MAMBO-57569-01-F1
+# Foundation verified facts — MAMBO-57569-01-F1 and MAMBO-57569-01-F3
 
 Access date: 2026-12-27. Pinned base:
 `fd32a99cb2a1f77e4cbf6d454bfac522afa3056e`. Every citation below was read
@@ -6,6 +6,10 @@ from the pinned-base tree (or from the tree this same commit produces, for
 the registry edits named in §3.6-§3.7) with a line-numbered listing; no
 product information outside `MAMBO-57569-01-F1` and the MAMBO-E-04 epic was
 used to choose any value in this scaffold.
+
+Sections 1-8 were written by `MAMBO-57569-01-F1` and are unchanged. Section 9
+was appended by `MAMBO-57569-01-F3` and records the canonical golden fixtures
+and the final foundation validation run.
 
 This report discharges the ticket's verification obligation for two live
 external integration facts — the repository package/workspace conventions
@@ -395,3 +399,213 @@ Modified:
   assertion weakened)
 
 No other path was created, modified, or deleted.
+
+## 9. Final foundation validation — MAMBO-57569-01-F3
+
+Access date: 2026-12-27. Base tree for this section:
+`4eac6ef7add4697dfd0a1fd5653034d8c76842ee` (the publication that merged
+`MAMBO-57569-01-F2`'s contract kernel on top of the pinned base
+`fd32a99cb2a1f77e4cbf6d454bfac522afa3056e`). Every line number below was read
+from the tree this commit produces. This section records the canonical golden
+fixtures, the final clean-dependency-state run of the four registered product
+commands, the path-boundary check, and the remaining risks.
+
+### 9.1 Canonical golden fixtures
+
+`products/video-call-evaluation-v5/lib/contracts/fixtures.ts` (324 lines) is
+data-only: it imports types and canonical constants from `./index` and
+nothing else, and exports data with no behavior. Every exported object is
+bound to its `lib/contracts/index.ts` type with `satisfies`, so contract drift
+fails compilation (`tsc --noEmit`, inside `pnpm run lint`) instead of
+producing a silent mismatch at a lane boundary — the exact binding assertion
+is `tests/fixtures.test.ts:146-158`.
+
+| Export | Line | Bound to | Canonical content |
+| --- | --- | --- | --- |
+| `READINESS_SUPPORTED_FIXTURE` | `fixtures.ts:50` | `ReadinessDecision` (`index.ts:257`) | `capturePermitted: true`, `reason: "supported"`, window `900 s` = `10 min + 300 s` (`index.ts:169`, `index.ts:182`) |
+| `READINESS_BLOCKED_FIXTURE` | `fixtures.ts:60` | `ReadinessDecision` | `capturePermitted: false`, `reason: "attestation_too_old"`, `operatingWindowSeconds: 0`, no valid window |
+| `READINESS_FIXTURES` | `fixtures.ts:68` | `ReadinessDecision[]` | both decisions above |
+| `SESSION_BOUNDS_FIXTURE` | `fixtures.ts:78` | `SessionBounds` (`index.ts:419`) | `durationMinutes` 10 (`index.ts:169`), `spendCapCents` = `reservationCents` = `3 * 100` (`index.ts:173`, `index.ts:176`) |
+| `SOURCE_SELECTIONS_FIXTURE` | `fixtures.ts:85` | `SourceSelections` (`index.ts:416`) | microphone + camera selected, screen not selected |
+| `SESSION_CREATION_REQUEST_FIXTURE` | `fixtures.ts:92` | `SessionCreationRequest` (`index.ts:266`) | populated `topic` is the fixed low-entropy placeholder `placeholder-topic` |
+| `SESSION_CREATION_RESPONSE_FIXTURE` | `fixtures.ts:102` | `SessionCreationResponse` (`index.ts:276`) | harness session `session-fixture-1`, `phase: "active"`, `authorizationGeneration: 1`, placeholder capability `capability-fixture-1` |
+| `SESSION_COMMAND_RESPONSE_FIXTURE` | `fixtures.ts:113` | `SessionCommandResponse` (`index.ts:333`) | one successor capability `capability-fixture-2`, `authorizationGeneration: 2`, matching `SessionState` (`index.ts:426`) |
+| `RECOVERY_RESPONSE_FIXTURE` | `fixtures.ts:135` | `RecoveryResponse` (`index.ts:345`) | `phase: "active"`, hash-only `capabilityChainHead: capability-hash-fixture-2` |
+| `SNAPSHOT_RESPONSE_FIXTURE` | `fixtures.ts:141` | `SnapshotResponse` (`index.ts:351`) | reconciles field-for-field with the command response's state projection |
+| `AUDIO_RELAY_ENVELOPE_FIXTURE` | `fixtures.ts:162` | `RelayEnvelope` (`index.ts:379`) | `kind: "audio"`, `sourceKind: "microphone"`, `audio/webm`, tiny base64 placeholder |
+| `VISUAL_RELAY_ENVELOPE_FIXTURE` | `fixtures.ts:174` | `RelayEnvelope` | `kind: "visual"`, `sourceKind: "camera"`, `image/webp`, tiny base64 placeholder |
+| `RELAY_ENVELOPE_FIXTURES` | `fixtures.ts:185` | `RelayEnvelope[]` | both envelopes above |
+| `STATEMENT_SUMMARY_EVIDENCE_FIXTURE` | `fixtures.ts:195` | `EvidenceRecord` (`index.ts:517`) | `kind: "statement_summary"` |
+| `LIFECYCLE_EVENT_EVIDENCE_FIXTURE` | `fixtures.ts:205` | `EvidenceRecord` | `kind: "lifecycle_event"`, microphone `active` |
+| `INTERVIEW_EVENT_EVIDENCE_FIXTURE` | `fixtures.ts:217` | `EvidenceRecord` | `kind: "interview_event"`, microphone `active` |
+| `VISUAL_OBSERVATION_EVIDENCE_FIXTURE` | `fixtures.ts:229` | `EvidenceRecord` | `kind: "transmitted_visual_observation"`, camera `active`, `transmissionProofId` |
+| `EVIDENCE_FIXTURES` | `fixtures.ts:241` | `EvidenceRecord[]` | one fixture per `EVIDENCE_KINDS` member |
+| `COMPLETED_REPORT_FIXTURE` | `fixtures.ts:249` | `ReportRecord` (`index.ts:565`) | strengths / opportunities / next actions, each item linked to same-session evidence ids |
+| `API_FAILURE_AUTHORIZATION_FIXTURE` | `fixtures.ts:288` | `ApiFailure` (`index.ts:235`) | authorization class: `invalid_capability`, non-retryable, `recover_session` |
+| `API_FAILURE_CAP_READINESS_FIXTURE` | `fixtures.ts:299` | `ApiFailure` | cap/readiness class: `readiness_blocked`, non-retryable, `recheck_readiness` |
+| `API_FAILURE_EXPIRY_FIXTURE` | `fixtures.ts:310` | `ApiFailure` | expiry class: `session_expired`, non-retryable, `return_to_setup` |
+| `API_FAILURE_FIXTURES` | `fixtures.ts:320` | `ApiFailure[]` | the three failure classes above |
+
+Fixture hygiene: every string in the fixtures is a short (≤ 48 character)
+placeholder, an ISO-8601 UTC timestamp, or a base64 payload of at most 8
+synthetic bytes; no value is a real credential, capability, cookie, hash,
+data URI, or prose, and every populated free-text field (`topic`, `text`,
+`statementSummary`, `event`, `observation`, `limitations`,
+`fairnessBoundary`, `rehearsalOnlyDisclaimer`, `message`) carries a fixed
+`placeholder-*` string. `tests/fixtures.test.ts:558-618` enforces this.
+
+### 9.2 Fixture unit test
+
+`products/video-call-evaluation-v5/tests/fixtures.test.ts` (618 lines, 24
+tests) exercises the fixtures through their public module seam:
+
+| Test group | Lines | What it proves |
+| --- | --- | --- |
+| golden fixture bindings | `:145-193` | every exported fixture is declared with `satisfies`; the module imports only `./index` and exports no behavior; each fixture extends its contract type |
+| readiness decision fixtures | `:195-234` | supported grants the `10 min + 300 s` window, blocked grants none, and `capturePermitted` is equivalent to `reason === "supported"` |
+| session lifecycle fixtures | `:236-349` | creation matches the request bounds/sources/cap in integer cents; the command rotates the capability and advances the generation; warning/cutoff agree with spend and elapsed; recovery returns the hash-only chain head; the snapshot reconciles with the last accepted command state |
+| relay envelope fixtures | `:351-390` | both modalities, selected sources, current generation, and short base64 placeholder payloads (no raw media) |
+| evidence and report fixtures | `:392-481` | every `EvidenceKind` covered inside the evidence TTL; transmission proof present; all three report item kinds present; every item links valid same-session evidence and every evidence fixture is cited |
+| api failure fixtures | `:483-556` | the authorization, cap/readiness, and expiry classes map to canonical `ErrorCode`s with canonical next actions and short, content-free messages |
+| placeholder hygiene | `:558-618` | only short low-entropy placeholder strings; fixed placeholders in every populated free-text field |
+
+`tests/fixtures.test.ts` was mutation-checked before commit: breaking the
+report's evidence linkage (`evidenceIds` → an unknown id), pasting prose into
+a report item, deleting one `satisfies` binding, and inverting
+`capturePermitted` on the supported decision each failed the corresponding
+test (`1 failed | 67 passed`, `2 failed | 66 passed`), and the tree was
+restored to passing afterwards.
+
+### 9.3 Final clean-dependency-state command outcomes
+
+Run from `products/video-call-evaluation-v5` after
+`rm -rf node_modules .next next-env.d.ts tsconfig.tsbuildinfo coverage cache`,
+in the order the registry declares (`config/test-commands.v2.toml:139-153`):
+
+```text
+$ pnpm install --frozen-lockfile --ignore-workspace        # exit 0
+Lockfile is up to date, resolution step is skipped
+Progress: resolved 1, reused 0, downloaded 0, added 0
+Packages: +404
+...
+Progress: resolved 404, reused 404, downloaded 0, added 404, done
+
+dependencies:
++ next 16.5.3
++ react 19.3.1
++ react-dom 19.3.1
+
+devDependencies:
++ @types/node 24.10.1
++ @types/react 19.3.4
++ @types/react-dom 19.3.0
++ @vitejs/plugin-react 6.4.0
++ autoprefixer 10.4.21
++ eslint 9.39.5
++ eslint-config-next 16.5.3
++ postcss 8.5.23
++ tailwindcss 3.4.19
++ typescript 5.9.3
++ vite 8.4.6
++ vitest 5.1.2
+
+Done in 16.1s using pnpm v10.34.10
+
+$ pnpm run build                                          # exit 0
+▲ Next.js 16.5.3 (Turbopack)
+  Creating an optimized production build ...
+✓ Compiled successfully in 2.1s
+  Running TypeScript ...
+  Finished TypeScript in 2.2s ...
+  Collecting page data using 4 workers ...
+✓ Generating static pages using 4 workers (3/3) in 75ms
+  Finalizing page optimization ...
+
+Route (app)
+┌ ○ /
+└ ○ /_not-found
+
+○  (Static)  prerendered as static content
+
+$ pnpm run test                                           # exit 0
+ Test Files  3 passed (3)
+      Tests  68 passed (68)
+   Duration  745ms
+   # per file: tests/contracts.test.ts 35, tests/foundation-config.test.ts 9,
+   #           tests/fixtures.test.ts 24
+
+$ pnpm run lint                                           # exit 0
+> video-call-evaluation-v5@0.1.0 lint /workspace/products/video-call-evaluation-v5
+> eslint . --max-warnings=0 && tsc --noEmit
+```
+
+All four commands exit 0 from the clean dependency state, including the
+fixture unit test (`68 passed` through the registered `pnpm run test`).
+
+### 9.4 Path-boundary check
+
+Before this commit, the F3 working tree carried only:
+
+```text
+$ git status --porcelain
+ M products/video-call-evaluation-v5/docs/reports/foundation-verified-facts.md
+?? products/video-call-evaluation-v5/lib/contracts/fixtures.ts
+?? products/video-call-evaluation-v5/tests/fixtures.test.ts
+?? .mambo-stage-input/
+
+$ git diff --name-only HEAD
+products/video-call-evaluation-v5/docs/reports/foundation-verified-facts.md
+```
+
+`.mambo-stage-input/` is the stage's input plumbing and is never committed.
+
+The commit produced by `MAMBO-57569-01-F3` touches exactly three paths, all
+inside `products/video-call-evaluation-v5/`:
+
+```text
+$ git show --name-only --format= HEAD
+products/video-call-evaluation-v5/docs/reports/foundation-verified-facts.md
+products/video-call-evaluation-v5/lib/contracts/fixtures.ts
+products/video-call-evaluation-v5/tests/fixtures.test.ts
+```
+
+Cumulative against the pinned base `fd32a99` the foundation's tree changes
+are the product-root files plus, from `MAMBO-57569-01-F1` only,
+`config/test-commands.v2.toml` (the ticket-declared registration, §3.7) and
+`crates/orchestration/src/execution/test_commands.rs` (the shipped-registry
+exact-list consumer test that the registration necessarily moves, §3.6). The
+last path is the only foundation change outside the product root and
+`config/test-commands.v2.toml`; it was introduced by F1, is documented in
+§3.6, and `MAMBO-57569-01-F3` neither modified it nor added any other
+out-of-boundary path (the F3 diff above is exhaustive). No `.lockedfiles`
+glob matches any path in this commit, so no protected path was created,
+modified, or deleted.
+
+### 9.5 Remaining risks
+
+1. **`crates/orchestration/src/execution/test_commands.rs` is a coupled
+   consumer.** Its exact-list assertion over the shipped registry (§3.6) must
+   be extended whenever a product registration is added or removed. The crate
+   test was not re-run by this ticket: no Rust source changed in F3, and the
+   product-scoped registered command set is the four v5 commands in §9.3.
+2. **Fixtures are plain mutable objects.** They are exported without deep
+   freezing; a lane that mutates a fixture object would affect every later
+   reader of the same reference in that module graph. Consumers must treat
+   them as read-only.
+3. **Coverage is the ticket's canonical set, not every enum member.** One
+   supported and one blocked readiness decision and one example per failure
+   class are exactly what the ticket requires; later lanes add their own
+   case-specific fixtures through their own tickets and must not edit
+   `lib/contracts/**` during parallel fan-out.
+4. **Install depends on the shared pnpm store.** From the clean dependency
+   state the frozen install resolved 404 packages from
+   `/var/cache/pnpm-store` with 0 downloads; a host without a warm store must
+   fetch those 404 packages from the registry once (same risk as §5).
+5. **Vitest prints a config-loader warning** (`ESM syntax in a file loaded as
+   CommonJS`) for `vitest.config.ts`; the run still passes (`68 passed`) and
+   the config is unchanged from F1. A future Vite major that flips
+   `configLoader: 'native'` to the default will require a `.mts`/`.mjs`
+   config rename, outside this ticket's deliverables.
+6. **The path-boundary check is a point-in-time git observation** recorded in
+   §9.4, not an enforced repository check; nothing in the product test suite
+   can observe the repository worktree from a clean product checkout.
