@@ -948,6 +948,35 @@ reason in the LLM — polling inside an agent loop is pure token burn.*
     immutable; otherwise every execution pays the full cold-build tax in
     minutes and gigabytes, and you will discover it late — as throughput
     pain and disk-exhaustion outages — instead of never (#45, #40).
+19. **Declare the sandbox toolchain once, verify it at image build time,
+    and inject it into every planner prompt.** Planners that cannot see
+    what is baked into `Dockerfile.sandbox` invent absent package managers
+    (`pnpm` on Node 26 without corepack) or skewed offline browser versions
+    (`@playwright/test 1.66.1` vs baked `1.65.2`). Keep `[toolchain]` in
+    `config/plane-a.toml`, verify it in `build.sh`, inject it into planning
+    prompts, and self-test newly added `test-commands.v2.toml` entries
+    inside `verify` before merge.
+20. **Shift publish guards left into `verify`, and escalate deterministic
+    publish refusals instead of spinning.** Running `gitleaks` only at
+    publish admission creates unpublishable, un-killable zombie `accepted`
+    runs whenever a test fixture uses a high-entropy placeholder string.
+    Run `gitleaks` in `verify` (so `fix` can remediate it) and escalate
+    deterministic publish refusals on the program chain so `program-dispatch`
+    never spins forever.
+21. **Handle every terminal state in the dispatcher, and scope monorepo
+    test commands to touched product roots.** Unhandled `abandoned` planning
+    runs deadlock `program-dispatch` in `dispatch-await` forever. Likewise,
+    running `cargo test --workspace` plus three archived products on a
+    single-product diff turns a 50-second check into 8.5 minutes per pass;
+    filter product-local diffs conservatively to the touched `products/<X>`
+    root while keeping full-matrix execution for any cross-cutting touch.
+22. **Mandate vertical entry-point wiring and a real `/` E2E test at
+    Gate D.** Horizontal-layer tickets plus strict scope containment can
+    pass 1,400+ unit and component tests while leaving `app/page.tsx` as
+    the initial 10-line scaffold placeholder. Require Gate D to assign
+    product entry points (`app/page.tsx`) to a non-scaffold ticket, require
+    a real `/` Playwright check, and guard against placeholder entry points
+    once `components/` exists.
 
 ---
 

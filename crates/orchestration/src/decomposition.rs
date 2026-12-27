@@ -284,7 +284,17 @@ pub fn decomposition_instruction(
          edit, or remove entries in one of these files (for example wiring new \
          deterministic test commands), the ticket MUST carry that block naming \
          each such file; a ticket that demands a surface edit without declaring \
-         it is undeliverable as written.{}",
+         it is undeliverable as written.\n\
+         - VERTICAL ENTRY-POINT WIRING: whenever a scaffold ticket creates a \
+         placeholder product entry point (such as `app/page.tsx` or `src/main.rs`), \
+         a subsequent ticket (the UI ticket or a dedicated final vertical-integration \
+         ticket) MUST list that entry point in `Deliverable paths:` and replace the \
+         placeholder with the real wired application connecting all UI components \
+         and backend routes. Cross-cutting backend seams deferred as out of scope \
+         in an earlier route ticket MUST be wired by the ticket that introduces them \
+         or by the final integration ticket. Browser E2E tests MUST navigate to the \
+         real application entry point (`/`) rather than only a synthetic test-harness \
+         page.{}",
         sandbox::committed_toolchain().planning_prompt_block()
     );
     if !named_invariants.is_empty() {

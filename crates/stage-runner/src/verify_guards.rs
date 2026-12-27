@@ -60,6 +60,10 @@ pub const TOOLCHAIN_PIN_RULE: &str = "toolchain-pin";
 /// file (shifted left from publish admission so the fix stage can remediate it
 /// before the patch is sealed as `accepted`).
 pub const SECRET_SCAN_RULE: &str = "secret-scan";
+/// Guard rule id: a product under `products/<name>/` has UI components under
+/// `components/` while its `app/page.tsx` entry point still renders a scaffold
+/// placeholder instead of wiring the real UI.
+pub const PLACEHOLDER_ENTRY_POINT_RULE: &str = "placeholder-entry-point";
 
 /// One machine-readable guard finding, recorded verbatim in
 /// `verify-report.v1` (`guard_findings`). Any finding fails the stage.
@@ -1126,6 +1130,58 @@ pub fn parse_gitleaks_report_findings(report_json: &str, scan_root: &Path) -> Ve
     findings
 }
 
+/// Detects a scaffold placeholder left behind in `products/<name>/app/page.tsx`
+/// once UI components exist under `products/<name>/components/` and the diff
+/// touches either `app/page.tsx` or `components/`. Allows the initial scaffold
+/// ticket (when `components/` does not exist yet), then fails closed on UI
+/// tickets that build isolated components without wiring the home page.
+#[must_use]
+pub fn placeholder_entry_point_findings(
+    workspace: &Path,
+    touched: &BTreeSet<&str>,
+) -> Vec<GuardFinding> {
+    let mut product_roots: BTreeSet<String> = BTreeSet::new();
+    for path in touched {
+        let Some(rest) = path.strip_prefix("products/") else {
+            continue;
+        };
+        let Some((product, sub)) = rest.split_once('/') else {
+            continue;
+        };
+        if sub == "app/page.tsx" || sub.starts_with("components/") {
+            product_roots.insert(format!("products/{product}"));
+        }
+    }
+    let mut findings = Vec::new();
+    for root in product_roots {
+        let components_dir = workspace.join(&root).join("components");
+        let page_rel = format!("{root}/app/page.tsx");
+        let page_path = workspace.join(&page_rel);
+        if !components_dir.is_dir() || !page_path.is_file() {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&page_path) else {
+            continue;
+        };
+        if content
+            .to_ascii_lowercase()
+            .contains("placeholder entry point")
+        {
+            findings.push(GuardFinding::at(
+                PLACEHOLDER_ENTRY_POINT_RULE,
+                &page_rel,
+                None,
+                format!(
+                    "{page_rel} still renders a scaffold placeholder while UI components exist \
+                     under {root}/components/; wire the UI views into {page_rel} instead of \
+                     shipping an unwired placeholder"
+                ),
+            ));
+        }
+    }
+    findings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1876,5 +1932,42 @@ cwd = "products/app"
         assert_eq!(findings[0].line, Some(904));
         assert!(findings[0].message.contains("generic-api-key"));
         assert!(!findings[0].message.contains("DO_NOT_ECHO_THIS"));
+    }
+
+    #[test]
+    fn placeholder_entry_point_guard_allows_scaffold_and_flags_unwired_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("products/demo/app/page.tsx");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(
+            &page,
+            "export default function Home() { return <p>Placeholder entry point</p>; }",
+        )
+        .unwrap();
+
+        // Scaffold ticket: no components/ directory yet -> allowed.
+        let mut touched = BTreeSet::new();
+        touched.insert("products/demo/app/page.tsx");
+        assert!(super::placeholder_entry_point_findings(dir.path(), &touched).is_empty());
+
+        // UI ticket adds components/ but leaves placeholder page.tsx -> flagged.
+        std::fs::create_dir_all(dir.path().join("products/demo/components/setup")).unwrap();
+        let mut ui_touched = BTreeSet::new();
+        ui_touched.insert("products/demo/components/setup/SetupView.tsx");
+        let findings = super::placeholder_entry_point_findings(dir.path(), &ui_touched);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, super::PLACEHOLDER_ENTRY_POINT_RULE);
+        assert_eq!(
+            findings[0].path.as_deref(),
+            Some("products/demo/app/page.tsx")
+        );
+
+        // Wiring app/page.tsx clears the finding.
+        std::fs::write(
+            &page,
+            "import { SetupView } from '../components/setup/SetupView'; export default function Home() { return <SetupView />; }",
+        )
+        .unwrap();
+        assert!(super::placeholder_entry_point_findings(dir.path(), &ui_touched).is_empty());
     }
 }

@@ -2576,6 +2576,12 @@ fn run_verify_guards(
     // verify and get fixed by the fix stage instead of deadlocking publish.
     findings.extend(verify_guards::secret_scan_findings(workspace, &touched));
 
+    // Entry-point wiring guard: once a product has UI components under
+    // `components/`, `app/page.tsx` must not remain a scaffold placeholder.
+    findings.extend(verify_guards::placeholder_entry_point_findings(
+        workspace, &touched,
+    ));
+
     // Report-evidence lint: validity of every declared fixture the patch
     // touches (the nearest ancestor directory carrying a declaration).
     let mut fixture_dirs: BTreeSet<String> = BTreeSet::new();
