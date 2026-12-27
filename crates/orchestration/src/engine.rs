@@ -43,6 +43,7 @@ const SCAN_LIMIT: i64 = 32;
 /// Everything one drive needs: the trusted runtime, the process-wide
 /// artifact store (one pool, like the Restate endpoint held), and the
 /// optional telemetry handle.
+#[derive(Clone)]
 pub struct EngineEnv {
     pub runtime: TrustedRuntimeConfig,
     pub store: ArtifactStore,
@@ -488,16 +489,133 @@ pub async fn run_once(
     .await
 }
 
-/// The resume loop: an immediate startup pass (N1 — in-flight work found
-/// on boot is re-entered without waiting), then one pass per poll
-/// interval, sequentially (one worker; the workload is human-paced).
+/// Default and hard-capped worker concurrency for [`run_loop`]. Mirrors
+/// `program_dispatch`'s `MAMBO_PROGRAM_MAX_CONCURRENCY` knob so enqueued
+/// parallel DAG lanes actually execute concurrently rather than serially.
+const DEFAULT_ENGINE_MAX_CONCURRENCY: usize = 2;
+const HARD_CAP_ENGINE_MAX_CONCURRENCY: usize = 4;
+
+fn engine_max_concurrency() -> usize {
+    std::env::var("MAMBO_PROGRAM_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, HARD_CAP_ENGINE_MAX_CONCURRENCY))
+        .unwrap_or(DEFAULT_ENGINE_MAX_CONCURRENCY)
+}
+
+/// Bounded-concurrency worker loop driving up to `max_concurrency` distinct
+/// in-flight `run_state` rows concurrently via a `tokio::task::JoinSet`.
 ///
-/// SIGTERM/SIGINT request a graceful stop (gap #108): the row currently
+/// SIGTERM/SIGINT (via `shutdown`) stops spawning new rows, drains every
+/// currently running task and persists its outcome, then returns cleanly.
+pub async fn run_loop_concurrent_with<F, Fut>(
+    run_state: &RunStateStore,
+    poll_interval: Duration,
+    park_after: i32,
+    max_concurrency: usize,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    driver: F,
+) where
+    F: Fn(RunRow) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = DriveOutcome> + Send + 'static,
+{
+    let max_concurrency = max_concurrency.max(1);
+    let driver = Arc::new(driver);
+    let mut join_set: tokio::task::JoinSet<(RunRow, DriveOutcome)> = tokio::task::JoinSet::new();
+    let mut active_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    loop {
+        while let Some(joined) = join_set.try_join_next() {
+            match joined {
+                Ok((row, outcome)) => {
+                    active_keys.remove(&row.run_key);
+                    if let Err(error) = apply_outcome(run_state, &row, outcome, park_after).await {
+                        eprintln!("engine: apply_outcome failed for {}: {error}", row.run_key);
+                    }
+                }
+                Err(error) => eprintln!("engine: worker task panicked: {error}"),
+            }
+        }
+
+        if *shutdown.borrow() {
+            while let Some(joined) = join_set.join_next().await {
+                match joined {
+                    Ok((row, outcome)) => {
+                        active_keys.remove(&row.run_key);
+                        if let Err(error) =
+                            apply_outcome(run_state, &row, outcome, park_after).await
+                        {
+                            eprintln!("engine: apply_outcome failed for {}: {error}", row.run_key);
+                        }
+                    }
+                    Err(error) => eprintln!("engine: worker task panicked: {error}"),
+                }
+            }
+            println!("engine: graceful stop — remaining rows resume on next boot");
+            return;
+        }
+
+        if active_keys.len() < max_concurrency {
+            match run_state.in_flight(SCAN_LIMIT).await {
+                Ok(rows) => {
+                    let mut spawned = 0usize;
+                    for row in rows {
+                        if active_keys.len() >= max_concurrency || *shutdown.borrow() {
+                            break;
+                        }
+                        if !active_keys.insert(row.run_key.clone()) {
+                            continue;
+                        }
+                        let driver = Arc::clone(&driver);
+                        join_set.spawn(async move {
+                            let outcome = driver(row.clone()).await;
+                            (row, outcome)
+                        });
+                        spawned += 1;
+                    }
+                    if spawned > 0 {
+                        println!(
+                            "engine: spawned {spawned} in-flight run(s) ({}/{max_concurrency} active)",
+                            active_keys.len()
+                        );
+                    }
+                }
+                Err(error) => eprintln!("engine: in-flight scan failed: {error}"),
+            }
+        }
+
+        if join_set.is_empty() {
+            tokio::select! {
+                () = tokio::time::sleep(poll_interval) => {}
+                _ = shutdown.changed() => {}
+            }
+        } else {
+            tokio::select! {
+                Some(joined) = join_set.join_next() => {
+                    match joined {
+                        Ok((row, outcome)) => {
+                            active_keys.remove(&row.run_key);
+                            if let Err(error) = apply_outcome(run_state, &row, outcome, park_after).await {
+                                eprintln!("engine: apply_outcome failed for {}: {error}", row.run_key);
+                            }
+                        }
+                        Err(error) => eprintln!("engine: worker task panicked: {error}"),
+                    }
+                }
+                () = tokio::time::sleep(poll_interval) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
+    }
+}
+
+/// The resume loop: an immediate startup pass (N1 — in-flight work found
+/// on boot is re-entered without waiting), then continuous bounded-concurrent
+/// execution (up to `MAMBO_PROGRAM_MAX_CONCURRENCY`, default 2, cap 4).
+///
+/// SIGTERM/SIGINT request a graceful stop (gap #108): every row currently
 /// being driven finishes its drive and its row update, remaining rows are
-/// left for the next boot, and the loop exits cleanly — a supervisor
-/// restart can no longer convert completed stage work into an
-/// unreconcilable in-doubt operation. Pair with a supervisor kill grace
-/// (launchd `ExitTimeOut`) long enough to cover one stage.
+/// left for the next boot, and the loop exits cleanly.
 pub async fn run_loop(
     env: &EngineEnv,
     run_state: &RunStateStore,
@@ -518,32 +636,26 @@ pub async fn run_loop(
             _ = sigterm.recv() => {}
             _ = sigint.recv() => {}
         }
-        println!("engine: shutdown requested — finishing the current row, then stopping");
+        println!("engine: shutdown requested — finishing active row(s), then stopping");
         let _ = shutdown_tx.send(true);
     });
-    loop {
-        match run_once_guarded_with(run_state, park_after, &shutdown, |row| async move {
-            drive(env, run_state, &row).await
-        })
-        .await
-        {
-            Ok(0) => {}
-            Ok(driven) => println!("engine: drove {driven} in-flight run(s)"),
-            Err(error) => eprintln!("engine: pass failed: {error}"),
-        }
-        if *shutdown.borrow() {
-            println!("engine: graceful stop — remaining rows resume on next boot");
-            return;
-        }
-        let mut idle_shutdown = shutdown.clone();
-        tokio::select! {
-            () = tokio::time::sleep(poll_interval) => {}
-            _ = idle_shutdown.changed() => {
-                println!("engine: graceful stop — shutdown requested while idle");
-                return;
-            }
-        }
-    }
+    let max_concurrency = engine_max_concurrency();
+    println!("engine: worker concurrency set to {max_concurrency}");
+    let env_owned = env.clone();
+    let run_state_owned = run_state.clone();
+    run_loop_concurrent_with(
+        run_state,
+        poll_interval,
+        park_after,
+        max_concurrency,
+        shutdown,
+        move |row| {
+            let env = env_owned.clone();
+            let run_state = run_state_owned.clone();
+            async move { drive(&env, &run_state, &row).await }
+        },
+    )
+    .await;
 }
 
 /// Boots the resume loop from the environment: trusted runtime config,
@@ -885,5 +997,57 @@ mod tests {
             execution_outcome(&response("refused")),
             DriveOutcome::terminal("execution-refused")
         );
+    }
+
+    #[tokio::test]
+    async fn run_loop_drives_independent_rows_concurrently() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let run_state = RunStateStore::Memory(MemoryRuns::default());
+        run_state
+            .enqueue("row-1", run_state::WorkflowKind::Execution, &json!({}))
+            .await
+            .unwrap();
+        run_state
+            .enqueue("row-2", run_state::WorkflowKind::Execution, &json!({}))
+            .await
+            .unwrap();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let a = Arc::clone(&active);
+        let p = Arc::clone(&peak);
+        let d = Arc::clone(&done);
+        let tx = shutdown_tx.clone();
+        run_loop_concurrent_with(
+            &run_state,
+            Duration::from_millis(10),
+            5,
+            2,
+            shutdown_rx,
+            move |_row| {
+                let a = Arc::clone(&a);
+                let p = Arc::clone(&p);
+                let d = Arc::clone(&d);
+                let tx = tx.clone();
+                async move {
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    a.fetch_sub(1, Ordering::SeqCst);
+                    if d.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                        let _ = tx.send(true);
+                    }
+                    DriveOutcome::terminal("done")
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert!(run_state.in_flight(10).await.unwrap().is_empty());
     }
 }

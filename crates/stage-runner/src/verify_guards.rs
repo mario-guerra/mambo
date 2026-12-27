@@ -1028,6 +1028,79 @@ pub fn scope_commands_to_touched_products<T>(
     commands.into_iter().filter(matches_touched).collect()
 }
 
+/// Returns the distinct `products/<name>` roots when EVERY touched path lives
+/// under `products/<name>/...`; returns `None` if `touched_paths` is empty or
+/// any path lies outside `products/<name>/`.
+#[must_use]
+pub fn product_only_roots(touched_paths: &[String]) -> Option<BTreeSet<String>> {
+    if touched_paths.is_empty() {
+        return None;
+    }
+    let mut roots = BTreeSet::new();
+    for path in touched_paths {
+        let rest = path.strip_prefix("products/")?;
+        let (product, _) = rest.split_once('/')?;
+        if product.is_empty() {
+            return None;
+        }
+        roots.insert(format!("products/{product}"));
+    }
+    Some(roots)
+}
+
+/// Auto-derives product-scoped `verify` commands from
+/// `<workspace>/config/test-commands.v2.toml` when a diff touches ONLY
+/// `products/<name>/**` and `verification-profiles.v1.toml` has no matching
+/// entry for that product (for example a brand-new `video-call-evaluation-v5`).
+/// Prevents `verify` from falling back to compiling and testing all 24 Rust
+/// crates on new TypeScript/web products. Returns `None` when the registry is
+/// absent, unreadable, or carries no commands for the touched product(s), so
+/// the caller falls back fail-closed to the repository verify profile.
+#[must_use]
+pub fn product_verify_commands_from_test_registry(
+    workspace: &Path,
+    touched_paths: &[String],
+) -> Option<Vec<crate::adapters::TestCommand>> {
+    let roots = product_only_roots(touched_paths)?;
+    let raw = std::fs::read_to_string(workspace.join("config/test-commands.v2.toml")).ok()?;
+    let value: toml::Value = raw.parse().ok()?;
+    let repos = value.get("repositories")?.as_table()?;
+    let mut matched = Vec::new();
+    for repo in repos.values() {
+        let Some(commands) = repo.get("commands").and_then(toml::Value::as_array) else {
+            continue;
+        };
+        for cmd in commands {
+            let Some(cwd) = cmd.get("cwd").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let norm_cwd = cwd.trim_end_matches('/');
+            if !roots
+                .iter()
+                .any(|root| norm_cwd == root || norm_cwd.starts_with(&format!("{root}/")))
+            {
+                continue;
+            }
+            let Some(argv_arr) = cmd.get("argv").and_then(toml::Value::as_array) else {
+                continue;
+            };
+            let argv: Option<Vec<String>> = argv_arr
+                .iter()
+                .map(|item| item.as_str().map(ToOwned::to_owned))
+                .collect();
+            if let Some(argv) = argv
+                && !argv.is_empty()
+            {
+                matched.push(crate::adapters::TestCommand {
+                    argv,
+                    cwd: cwd.to_owned(),
+                });
+            }
+        }
+    }
+    (!matched.is_empty()).then_some(matched)
+}
+
 /// Shifts publish-admission `gitleaks` secret scanning left into `verify` so
 /// synthetic high-entropy test strings fail fast while the `fix` stage can
 /// still remediate them. Scans only existing candidate files from `touched`
@@ -1997,5 +2070,64 @@ cwd = "products/app"
         )
         .unwrap();
         assert!(super::placeholder_entry_point_findings(dir.path(), &ui_touched).is_empty());
+    }
+
+    #[test]
+    fn product_verify_commands_from_test_registry_scopes_unregistered_products() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config/test-commands.v2.toml");
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg,
+            r#"
+version = "test-commands.v2"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["cargo", "test", "--workspace"]
+cwd = "crates"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "install", "--frozen-lockfile", "--ignore-workspace"]
+cwd = "products/video-call-evaluation-v5"
+
+[[repositories."mario-guerra/mambo".commands]]
+argv = ["pnpm", "run", "test"]
+cwd = "products/video-call-evaluation-v5"
+"#,
+        )
+        .unwrap();
+
+        let v5_cmds = super::product_verify_commands_from_test_registry(
+            dir.path(),
+            &["products/video-call-evaluation-v5/app/page.tsx".into()],
+        )
+        .expect("v5 commands resolved from test registry");
+        assert_eq!(v5_cmds.len(), 2);
+        assert!(
+            v5_cmds
+                .iter()
+                .all(|c| c.cwd == "products/video-call-evaluation-v5")
+        );
+
+        // Cross-cutting diff returns None so caller keeps full verify profile.
+        assert!(
+            super::product_verify_commands_from_test_registry(
+                dir.path(),
+                &[
+                    "products/video-call-evaluation-v5/app/page.tsx".into(),
+                    "crates/orchestration/src/engine.rs".into(),
+                ],
+            )
+            .is_none()
+        );
+
+        // Unregistered v6 returns None (fail-closed).
+        assert!(
+            super::product_verify_commands_from_test_registry(
+                dir.path(),
+                &["products/video-call-evaluation-v6/app/page.tsx".into()],
+            )
+            .is_none()
+        );
     }
 }

@@ -1500,12 +1500,38 @@ fn execute(
                     .collect()
             })
             .unwrap_or_default();
-        let commands = verify_guards::scope_commands_to_touched_products(
+        let mut commands = verify_guards::scope_commands_to_touched_products(
             raw_commands,
             |entry| &entry.command.cwd,
             |entry| entry.clause.is_some(),
             &touched_for_scope,
         );
+        // When `verify` runs on a product-only diff whose product is not yet
+        // listed in `verification-profiles.v1.toml` (e.g. a new v5 product),
+        // `scope_commands_to_touched_products` falls back to the Rust profile.
+        // Prefer that product's registered commands from `test-commands.v2.toml`
+        // so new products never waste ~4 min/slice compiling untouched Rust crates.
+        if stage == ExecStage::Verify
+            && let Some(roots) = verify_guards::product_only_roots(&touched_for_scope)
+            && !commands.iter().any(|entry| {
+                let cwd = entry.command.cwd.trim_end_matches('/');
+                roots
+                    .iter()
+                    .any(|root| cwd == root || cwd.starts_with(&format!("{root}/")))
+            })
+            && let Some(product_cmds) = verify_guards::product_verify_commands_from_test_registry(
+                &workspace,
+                &touched_for_scope,
+            )
+        {
+            commands = product_cmds
+                .into_iter()
+                .map(|command| adapters::BarCommand {
+                    command,
+                    clause: None,
+                })
+                .collect();
+        }
         let executed_verify_commands: Vec<adapters::TestCommand> =
             commands.iter().map(|entry| entry.command.clone()).collect();
         // MAMBO-V2-03: a clause on any entry means a clause on EVERY
