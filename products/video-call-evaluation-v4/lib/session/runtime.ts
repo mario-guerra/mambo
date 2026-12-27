@@ -22,7 +22,11 @@
 
 import { CapabilityChain } from "../capability/chain";
 import { RecoveryAuthority, type RateLimiter } from "../capability/recovery";
+import { requestEvaluation } from "../evaluation/engine";
+import { EvidenceStore } from "../evidence/store";
 import { SessionRepository } from "./repository";
+
+export { requestEvaluation };
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -200,4 +204,9 @@ export const recoveryAuthority = new RecoveryAuthority({
   },
   rateLimiter: sharedRecoveryRateLimiter,
   clock: { now: runtimeNowIso },
+});
+
+/** Process-local C12 evidence store bound to the shared server clock. */
+export const evidenceStore = new EvidenceStore({
+  now: runtimeNowIso,
 });
