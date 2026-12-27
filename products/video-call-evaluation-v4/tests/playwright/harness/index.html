@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Capture activation harness (test-only)</title>
+  </head>
+  <body>
+    <main>
+      <section data-testid="disclosure" id="disclosure">
+        <h1>Capture disclosure</h1>
+        <p>
+          This test-only harness page renders the capture disclosure before
+          any source control. Microphone, camera, and screen acquisition each
+          start only from a genuine, trusted click on an enabled, connected
+          control.
+        </p>
+        <button type="button" data-testid="acknowledge-disclosure">
+          Acknowledge disclosure
+        </button>
+        <output data-testid="disclosure-state">not-accepted</output>
+      </section>
+
+      <section data-testid="sources" id="sources">
+        <h2>Capture sources</h2>
+        <div data-testid="source-row-microphone">
+          <button type="button" data-testid="request-microphone" data-source="microphone">
+            Request microphone
+          </button>
+          <output data-testid="state-microphone">not_requested</output>
+          <output data-testid="live-microphone">no-track</output>
+        </div>
+        <div data-testid="source-row-camera">
+          <button type="button" data-testid="request-camera" data-source="camera">
+            Request camera
+          </button>
+          <output data-testid="state-camera">not_requested</output>
+          <output data-testid="live-camera">no-track</output>
+        </div>
+        <div data-testid="source-row-screen">
+          <button type="button" data-testid="request-screen" data-source="screen">
+            Request screen
+          </button>
+          <output data-testid="state-screen">not_requested</output>
+          <output data-testid="live-screen">no-track</output>
+        </div>
+      </section>
+
+      <section data-testid="test-controls" id="test-controls">
+        <h2>Test-only controls</h2>
+        <label for="snapshot-json">Authority snapshot JSON</label>
+        <textarea id="snapshot-json" data-testid="snapshot-json" rows="4" cols="60"></textarea>
+        <button type="button" data-testid="apply-snapshot">Apply snapshot</button>
+        <button type="button" data-testid="reconcile-current">Reconcile current snapshot</button>
+        <output data-testid="snapshot-error">none</output>
+
+        <label for="relay-failure-source">Relay failure source</label>
+        <select id="relay-failure-source" data-testid="relay-failure-source">
+          <option value="all">all</option>
+          <option value="microphone">microphone</option>
+          <option value="camera">camera</option>
+          <option value="screen">screen</option>
+        </select>
+        <button type="button" data-testid="trigger-relay-failure">Trigger relay failure</button>
+
+        <label for="source-kind">Source</label>
+        <select id="source-kind" data-testid="source-kind">
+          <option value="microphone">microphone</option>
+          <option value="camera">camera</option>
+          <option value="screen">screen</option>
+        </select>
+        <button type="button" data-testid="stop-source">Stop source</button>
+        <button type="button" data-testid="stop-all">Stop all</button>
+        <button type="button" data-testid="end-source-track">End source track</button>
+
+        <button type="button" data-testid="release-acquisition">Release pending acquisition</button>
+        <button type="button" data-testid="page-cleanup">Page cleanup (pagehide)</button>
+        <button type="button" data-testid="dispose">Dispose</button>
+      </section>
+
+      <section data-testid="observations" id="observations">
+        <h2>Recorded counters</h2>
+        <output data-testid="harness-ready">loading</output>
+        <output data-testid="adapter-calls">{"microphone":0,"camera":0,"screen":0}</output>
+        <output data-testid="platform-calls">{"getUserMedia":0,"getDisplayMedia":0}</output>
+        <output data-testid="visual-sample-count">0</output>
+        <output data-testid="invalidation-count">0</output>
+        <output data-testid="rejection-count">0</output>
+      </section>
+    </main>
+
+    <script type="module">
+      /**
+       * Test-only harness for the production capture layer (MAMBO-4752-10-
+       * BROWSERSUITE). This page is served by the Playwright suite's own
+       * `webServer` (see `playwright.config.ts`) and is never linked from any
+       * production page or route.
+       *
+       * The harness owns no capture behavior of its own: every state
+       * transition, gate, and cleanup path belongs to the production
+       * `BrowserCaptureAdapter` (`components/capture/CaptureAdapter.ts`) and
+       * `createSourceManager` (`lib/capture/sourceManager.ts`), which this
+       * page imports verbatim. What the harness adds is:
+       *
+       * - the disclosure section, rendered before the source controls;
+       * - one control per source whose disabled state is derived from
+       *   `sourceManager.getSourceView` (never from local UI state), whose
+       *   native DOM click handler forwards the browser's own gesture evidence
+       *   (`isTrusted`, `isConnected`, `disabled`) to `requestSource`;
+       * - test-only controls for applying and re-reconciling an authority
+       *   snapshot, triggering relay failure, stopping sources, releasing a
+       *   deferred acquisition, page cleanup (`pagehide`), and disposal;
+       * - counters and event records only: adapter and platform call counts,
+       *   invalidation events, visual sample events, rejection codes, and
+       *   track `readyState` strings. No media bytes, data URLs, or storage
+       *   writes are recorded, and nothing is persisted.
+       */
+      import { BrowserCaptureAdapter } from "../../../components/capture/CaptureAdapter";
+      import {
+        SNAPSHOT_FRESHNESS_MS,
+        SOURCE_KINDS,
+        createSourceManager,
+      } from "../../../lib/capture/sourceManager";
+
+      const textOf = (testId) =>
+        document.querySelector(`[data-testid="${testId}"]`)?.textContent ?? "";
+
+      const state = {
+        adapterCalls: { microphone: 0, camera: 0, screen: 0 },
+        platformCalls: { getUserMedia: 0, getDisplayMedia: 0 },
+        lastConstraints: { getUserMedia: null, getDisplayMedia: null },
+        acquisitionMode: "device",
+        pendingAcquisitions: [],
+        acquisitions: [],
+        invalidations: [],
+        samples: [],
+        rejections: [],
+        disposals: [],
+        screenCapture: { source: "not-attempted", available: null, reason: null },
+        storageWrites: { localStorage: 0, sessionStorage: 0, cookie: 0, indexedDB: 0 },
+        mediaLogs: 0,
+        currentSnapshot: null,
+        snapshotError: null,
+      };
+
+      let manager = null;
+      let producingKind = null;
+      let observing = false;
+      const streamIndex = new WeakMap();
+
+      /* ------------------------------------------------------------------ *
+       * Instrumentation: counters only.
+       * ------------------------------------------------------------------ */
+
+      function countStorageWrites() {
+        const nativeSetItem = Storage.prototype.setItem;
+        const nativeRemoveItem = Storage.prototype.removeItem;
+        const nativeClear = Storage.prototype.clear;
+        const bucket = (storage) =>
+          storage === window.localStorage ? "localStorage" : "sessionStorage";
+
+        Storage.prototype.setItem = function setItem(key, value) {
+          state.storageWrites[bucket(this)] += 1;
+          return nativeSetItem.call(this, key, value);
+        };
+        Storage.prototype.removeItem = function removeItem(key) {
+          state.storageWrites[bucket(this)] += 1;
+          return nativeRemoveItem.call(this, key);
+        };
+        Storage.prototype.clear = function clear() {
+          state.storageWrites[bucket(this)] += 1;
+          return nativeClear.call(this);
+        };
+
+        const cookieDescriptor = Object.getOwnPropertyDescriptor(
+          Document.prototype,
+          "cookie",
+        );
+        if (cookieDescriptor !== undefined && cookieDescriptor.set !== undefined) {
+          Object.defineProperty(document, "cookie", {
+            configurable: true,
+            get: () => cookieDescriptor.get.call(document),
+            set: (value) => {
+              state.storageWrites.cookie += 1;
+              cookieDescriptor.set.call(document, value);
+            },
+          });
+        }
+
+        if (typeof indexedDB !== "undefined" && indexedDB !== null) {
+          const nativeOpen = indexedDB.open.bind(indexedDB);
+          indexedDB.open = (...args) => {
+            state.storageWrites.indexedDB += 1;
+            return nativeOpen(...args);
+          };
+        }
+      }
+
+      function isRawMediaValue(value) {
+        if (typeof MediaStream !== "undefined" && value instanceof MediaStream) {
+          return true;
+        }
+        if (
+          typeof MediaStreamTrack !== "undefined" &&
+          value instanceof MediaStreamTrack
+        ) {
+          return true;
+        }
+        return typeof value === "string" && /^(data:|blob:)/i.test(value);
+      }
+
+      function countMediaLogs() {
+        for (const method of ["log", "info", "warn", "error", "debug"]) {
+          const native = console[method];
+          if (typeof native !== "function") {
+            continue;
+          }
+          const bound = native.bind(console);
+          console[method] = (...args) => {
+            if (args.some(isRawMediaValue)) {
+              state.mediaLogs += 1;
+            }
+            return bound(...args);
+          };
+        }
+      }
+
+      /* ------------------------------------------------------------------ *
+       * Browser media boundary: call counters, deferred settlement, and a
+       * boundary video stream when headless display capture is unavailable.
+       * ------------------------------------------------------------------ */
+
+      function createBoundaryVideoStream() {
+        const listeners = new Set();
+        const track = {
+          kind: "video",
+          readyState: "live",
+          stop() {
+            if (track.readyState === "ended") {
+              return;
+            }
+            track.readyState = "ended";
+          },
+          addEventListener(type, listener) {
+            if (type === "ended") {
+              listeners.add(listener);
+            }
+          },
+          removeEventListener(type, listener) {
+            if (type === "ended") {
+              listeners.delete(listener);
+            }
+          },
+          dispatchEvent(event) {
+            if (event?.type === "ended") {
+              for (const listener of [...listeners]) {
+                listener(event);
+              }
+            }
+            return true;
+          },
+        };
+        return { getTracks: () => [track] };
+      }
+
+      function isTrackLike(track) {
+        return (
+          typeof track === "object" &&
+          track !== null &&
+          typeof track.stop === "function" &&
+          typeof track.addEventListener === "function"
+        );
+      }
+
+      function trackAcquisition(kind, acquirePromise) {
+        const record = {
+          index: state.acquisitions.length,
+          kind,
+          tracks: [],
+          failed: false,
+          errorName: null,
+        };
+        state.acquisitions.push(record);
+        return acquirePromise.then(
+          (stream) => {
+            try {
+              const tracks =
+                typeof stream?.getTracks === "function"
+                  ? Array.from(stream.getTracks())
+                  : [];
+              record.tracks = tracks.filter(isTrackLike);
+            } catch {
+              record.tracks = [];
+            }
+            if (typeof stream === "object" && stream !== null) {
+              streamIndex.set(stream, record);
+            }
+            return stream;
+          },
+          (error) => {
+            record.failed = true;
+            record.errorName =
+              typeof error?.name === "string" ? error.name : "UnknownError";
+            throw error;
+          },
+        );
+      }
+
+      function settleAcquisition(kind, acquirePromise) {
+        if (state.acquisitionMode !== "deferred") {
+          return trackAcquisition(kind, acquirePromise);
+        }
+        return new Promise((resolve, reject) => {
+          state.pendingAcquisitions.push(() => {
+            trackAcquisition(kind, acquirePromise).then(resolve, reject);
+          });
+        });
+      }
+
+      function releasePendingAcquisitions() {
+        const pending = state.pendingAcquisitions.splice(0);
+        for (const settle of pending) {
+          settle();
+        }
+        return pending.length;
+      }
+
+      function installMediaDevicesBoundary() {
+        const devices = navigator.mediaDevices;
+        if (devices === undefined || devices === null) {
+          state.screenCapture = {
+            source: "boundary-video-stream",
+            available: false,
+            reason: "media-devices-unavailable",
+          };
+          return;
+        }
+
+        const nativeGetUserMedia =
+          typeof devices.getUserMedia === "function"
+            ? devices.getUserMedia.bind(devices)
+            : null;
+        const nativeGetDisplayMedia =
+          typeof devices.getDisplayMedia === "function"
+            ? devices.getDisplayMedia.bind(devices)
+            : null;
+
+        Object.defineProperty(devices, "getUserMedia", {
+          configurable: true,
+          writable: true,
+          value: (constraints) => {
+            state.platformCalls.getUserMedia += 1;
+            state.lastConstraints.getUserMedia = {
+              audio: constraints?.audio === true,
+              video: constraints?.video === true,
+            };
+            const kind = producingKind ?? "unknown";
+            if (nativeGetUserMedia === null) {
+              return Promise.reject(
+                new DOMException("getUserMedia unavailable", "NotSupportedError"),
+              );
+            }
+            // Invoked synchronously in the gesture's task so display capture
+            // keeps the transient activation a genuine click provides.
+            return settleAcquisition(kind, nativeGetUserMedia(constraints));
+          },
+        });
+
+        Object.defineProperty(devices, "getDisplayMedia", {
+          configurable: true,
+          writable: true,
+          value: (constraints) => {
+            state.platformCalls.getDisplayMedia += 1;
+            state.lastConstraints.getDisplayMedia = {
+              video: constraints?.video === true,
+              audio: constraints?.audio === true,
+            };
+            const kind = producingKind ?? "screen";
+            let acquired;
+            if (nativeGetDisplayMedia === null) {
+              state.screenCapture = {
+                source: "boundary-video-stream",
+                available: false,
+                reason: "getDisplayMedia-unavailable",
+              };
+              acquired = Promise.resolve(createBoundaryVideoStream());
+            } else {
+              acquired = nativeGetDisplayMedia(constraints).then(
+                (stream) => {
+                  state.screenCapture = {
+                    source: "chromium-fake-device",
+                    available: true,
+                    reason: null,
+                  };
+                  return stream;
+                },
+                (error) => {
+                  state.screenCapture = {
+                    source: "boundary-video-stream",
+                    available: false,
+                    reason:
+                      typeof error?.name === "string" ? error.name : "UnknownError",
+                  };
+                  return createBoundaryVideoStream();
+                },
+              );
+            }
+            return settleAcquisition(kind, acquired);
+          },
+        });
+      }
+
+      /* ------------------------------------------------------------------ *
+       * Production adapter + source manager over an injected clock.
+       * ------------------------------------------------------------------ */
+
+      // The manager's injected clock: the browser's `performance` clock, which
+      // Playwright's clock control fakes and advances deterministically.
+      const productionAdapter = new BrowserCaptureAdapter({
+        nowMs: () => performance.now(),
+      });
+
+      const adapter = {
+        getMicrophoneStream() {
+          state.adapterCalls.microphone += 1;
+          producingKind = "microphone";
+          try {
+            return productionAdapter.getMicrophoneStream();
+          } finally {
+            producingKind = null;
+          }
+        },
+        getCameraStream() {
+          state.adapterCalls.camera += 1;
+          producingKind = "camera";
+          try {
+            return productionAdapter.getCameraStream();
+          } finally {
+            producingKind = null;
+          }
+        },
+        getScreenStream() {
+          state.adapterCalls.screen += 1;
+          producingKind = "screen";
+          try {
+            return productionAdapter.getScreenStream();
+          } finally {
+            producingKind = null;
+          }
+        },
+        stopStream(stream) {
+          const observation = recordDisposal(stream);
+          productionAdapter.stopStream(stream);
+          if (observation !== null) {
+            observation.stoppedTrackReadyStates = readTrackReadyStates(stream);
+          }
+        },
+        attachTrackEnded(stream, listener) {
+          return productionAdapter.attachTrackEnded(stream, listener);
+        },
+        attachPageHide(listener) {
+          return productionAdapter.attachPageHide(listener);
+        },
+        nowMs() {
+          return productionAdapter.nowMs();
+        },
+      };
+
+      function readTrackReadyStates(stream) {
+        try {
+          return Array.from(stream?.getTracks?.() ?? []).map((track) =>
+            typeof track?.readyState === "string" ? track.readyState : "unknown",
+          );
+        } catch {
+          return [];
+        }
+      }
+
+      function recordDisposal(stream) {
+        if (observing) {
+          return null;
+        }
+        observing = true;
+        try {
+          const record = streamIndex.get(stream) ?? null;
+          render();
+          const observation = {
+            atMs: performance.now(),
+            source: record?.kind ?? null,
+            activeRenderSources: [],
+            visualSampleCount: state.samples.length,
+            relayEligibleSources: [],
+            renderedStates: {},
+            renderedLive: {},
+            renderedActiveSources: [],
+            stoppedTrackReadyStates: [],
+          };
+          for (const kind of SOURCE_KINDS) {
+            const view = manager.getSourceView(kind);
+            if (view.state === "active" && view.liveTrack) {
+              observation.activeRenderSources.push(kind);
+            }
+            observation.renderedStates[kind] = textOf(`state-${kind}`);
+            observation.renderedLive[kind] = textOf(`live-${kind}`);
+            // A source row renders as active only while the manager reports
+            // both an active state and a live track.
+            if (
+              observation.renderedStates[kind] === "active" &&
+              observation.renderedLive[kind] === "live-track"
+            ) {
+              observation.renderedActiveSources.push(kind);
+            }
+          }
+          // Only probe `isRelayEligible` while the snapshot is fresh: a stale
+          // or absent snapshot makes every source ineligible by definition, and
+          // probing it would itself invalidate the sources being observed.
+          const snapshot = manager.getSnapshot();
+          const authority = snapshot.authority;
+          const receivedAtMs = snapshot.authorityReceivedAtMs;
+          if (authority !== null && receivedAtMs !== null) {
+            const age = performance.now() - receivedAtMs;
+            if (age >= 0 && age <= SNAPSHOT_FRESHNESS_MS) {
+              for (const kind of SOURCE_KINDS) {
+                if (manager.isRelayEligible(kind, authority.authorizationGeneration)) {
+                  observation.relayEligibleSources.push(kind);
+                }
+              }
+            }
+          }
+          state.disposals.push(observation);
+          return observation;
+        } finally {
+          observing = false;
+        }
+      }
+
+      manager = createSourceManager({
+        adapter,
+        onInvalidated(event) {
+          state.invalidations.push(event);
+          render();
+        },
+        onVisualSample(event) {
+          state.samples.push(event);
+          render();
+        },
+      });
+
+      /* ------------------------------------------------------------------ *
+       * Rendering: control state is derived from the manager's own views.
+       * ------------------------------------------------------------------ */
+
+      function element(testId) {
+        return document.querySelector(`[data-testid="${testId}"]`);
+      }
+
+      function textNode(testId, value) {
+        const node = element(testId);
+        if (node !== null) {
+          node.textContent = value;
+        }
+      }
+
+      function render() {
+        const snapshot = manager.getSnapshot();
+        textNode(
+          "disclosure-state",
+          snapshot.disclosureAccepted ? "accepted" : "not-accepted",
+        );
+        element("acknowledge-disclosure").disabled = snapshot.disclosureAccepted;
+
+        for (const kind of SOURCE_KINDS) {
+          const view = manager.getSourceView(kind);
+          const control = element(`request-${kind}`);
+          const busy = view.state === "active" || view.state === "requesting";
+          control.disabled = !snapshot.disclosureAccepted || busy;
+          textNode(`state-${kind}`, view.state);
+          textNode(`live-${kind}`, view.liveTrack ? "live-track" : "no-track");
+        }
+
+        textNode("adapter-calls", JSON.stringify(state.adapterCalls));
+        textNode("platform-calls", JSON.stringify(state.platformCalls));
+        textNode("visual-sample-count", String(state.samples.length));
+        textNode("invalidation-count", String(state.invalidations.length));
+        textNode("rejection-count", String(state.rejections.length));
+      }
+
+      /* ------------------------------------------------------------------ *
+       * Controls.
+       * ------------------------------------------------------------------ */
+
+      function recordRejection(kind, error) {
+        state.rejections.push({
+          source: kind,
+          code: typeof error?.code === "string" ? error.code : "UNKNOWN",
+        });
+        render();
+      }
+
+      /**
+       * Emulate the browser's own "source ended" notification: stopping a real
+       * track sets `readyState` to `"ended"` without firing the `ended` event,
+       * so the harness ends the live track and then dispatches `ended` on it,
+       * exactly as a device losing its source does.
+       */
+      function endLiveTrack(kind) {
+        for (let index = state.acquisitions.length - 1; index >= 0; index -= 1) {
+          const record = state.acquisitions[index];
+          const live = record.tracks.filter((track) => track.readyState === "live");
+          if (record.kind !== kind || live.length === 0) {
+            continue;
+          }
+          for (const track of live) {
+            track.stop();
+            if (typeof track.dispatchEvent === "function") {
+              track.dispatchEvent(new Event("ended"));
+            }
+          }
+          return true;
+        }
+        return false;
+      }
+
+      function wireSourceControls() {
+        for (const kind of SOURCE_KINDS) {
+          const control = element(`request-${kind}`);
+          control.addEventListener("click", (event) => {
+            const gesture = {
+              isTrusted: event.isTrusted === true,
+              controlConnected: control.isConnected,
+              controlDisabled: control.disabled === true,
+            };
+            manager.requestSource(kind, gesture).then(
+              () => render(),
+              (error) => recordRejection(kind, error),
+            );
+            render();
+          });
+        }
+      }
+
+      function wireTestControls() {
+        element("acknowledge-disclosure").addEventListener("click", () => {
+          try {
+            manager.acknowledgeDisclosure();
+          } catch (error) {
+            recordRejection(null, error);
+          }
+          render();
+        });
+
+        element("apply-snapshot").addEventListener("click", () => {
+          const raw = element("snapshot-json").value;
+          try {
+            const snapshot = JSON.parse(raw);
+            manager.reconcile(snapshot);
+            state.currentSnapshot = snapshot;
+            state.snapshotError = null;
+          } catch (error) {
+            state.snapshotError =
+              error instanceof Error ? error.message : "invalid snapshot";
+          }
+          render();
+        });
+
+        element("reconcile-current").addEventListener("click", () => {
+          if (state.currentSnapshot === null) {
+            state.snapshotError = "no snapshot applied";
+            render();
+            return;
+          }
+          manager.reconcile(state.currentSnapshot);
+          render();
+        });
+
+        element("trigger-relay-failure").addEventListener("click", () => {
+          const value = element("relay-failure-source").value;
+          manager.handleRelayFailure(value === "all" ? undefined : value);
+          render();
+        });
+
+        element("stop-source").addEventListener("click", () => {
+          manager.stopSource(element("source-kind").value);
+          render();
+        });
+
+        element("end-source-track").addEventListener("click", () => {
+          endLiveTrack(element("source-kind").value);
+          render();
+        });
+
+        element("stop-all").addEventListener("click", () => {
+          manager.stopAll();
+          render();
+        });
+
+        element("release-acquisition").addEventListener("click", () => {
+          releasePendingAcquisitions();
+          render();
+        });
+
+        element("page-cleanup").addEventListener("click", () => {
+          window.dispatchEvent(new Event("pagehide"));
+          render();
+        });
+
+        element("dispose").addEventListener("click", () => {
+          manager.dispose();
+          render();
+        });
+      }
+
+      /* ------------------------------------------------------------------ *
+       * Read-only report: counters, event records, and track readyState only.
+       * ------------------------------------------------------------------ */
+
+      function plainValue(value) {
+        return value === undefined ? null : JSON.parse(JSON.stringify(value));
+      }
+
+      function harnessState() {
+        const snapshot = manager.getSnapshot();
+        const sources = {};
+        for (const kind of SOURCE_KINDS) {
+          const view = manager.getSourceView(kind);
+          sources[kind] = {
+            state: view.state,
+            liveTrack: view.liveTrack,
+            authorizationGeneration: view.authorizationGeneration,
+            renderedState: textOf(`state-${kind}`),
+            renderedLive: textOf(`live-${kind}`),
+            controlDisabled: element(`request-${kind}`).disabled === true,
+          };
+        }
+        return {
+          clockMs: performance.now(),
+          disclosureAccepted: snapshot.disclosureAccepted,
+          disposed: snapshot.disposed,
+          authority: plainValue(snapshot.authority),
+          authorityReceivedAtMs: snapshot.authorityReceivedAtMs,
+          sources,
+          adapterCalls: { ...state.adapterCalls },
+          platformCalls: { ...state.platformCalls },
+          lastConstraints: plainValue(state.lastConstraints),
+          acquisitionMode: state.acquisitionMode,
+          pendingAcquisitions: state.pendingAcquisitions.length,
+          acquisitions: state.acquisitions.map((record) => ({
+            index: record.index,
+            kind: record.kind,
+            failed: record.failed,
+            errorName: record.errorName,
+            trackCount: record.tracks.length,
+            trackReadyStates: record.tracks.map((track) =>
+              typeof track?.readyState === "string" ? track.readyState : "unknown",
+            ),
+          })),
+          invalidations: state.invalidations.map((event) => ({
+            source: event.source,
+            cause: event.cause,
+            sessionId: event.sessionId,
+            authorizationGeneration: event.authorizationGeneration,
+            atMs: event.atMs,
+          })),
+          samples: state.samples.map((event) => ({
+            sessionId: event.sessionId,
+            source: event.source,
+            sequence: event.sequence,
+            authorizationGeneration: event.authorizationGeneration,
+            sampledAtMs: event.sampledAtMs,
+          })),
+          rejections: state.rejections.map((rejection) => ({ ...rejection })),
+          disposals: state.disposals.map((observation) => ({
+            atMs: observation.atMs,
+            source: observation.source,
+            activeRenderSources: [...observation.activeRenderSources],
+            visualSampleCount: observation.visualSampleCount,
+            relayEligibleSources: [...observation.relayEligibleSources],
+            renderedStates: { ...observation.renderedStates },
+            renderedLive: { ...observation.renderedLive },
+            renderedActiveSources: [...observation.renderedActiveSources],
+            stoppedTrackReadyStates: [...observation.stoppedTrackReadyStates],
+          })),
+          screenCapture: { ...state.screenCapture },
+          storageWrites: { ...state.storageWrites },
+          mediaLogs: state.mediaLogs,
+          snapshotError: state.snapshotError,
+        };
+      }
+
+      window.__captureHarness = {
+        state: harnessState,
+        relayEligible(kind, generation) {
+          return manager.isRelayEligible(kind, generation);
+        },
+        setAcquisitionMode(mode) {
+          state.acquisitionMode = mode === "deferred" ? "deferred" : "device";
+          render();
+        },
+        releaseAcquisition() {
+          return releasePendingAcquisitions();
+        },
+      };
+
+      countStorageWrites();
+      countMediaLogs();
+      installMediaDevicesBoundary();
+      wireSourceControls();
+      wireTestControls();
+      render();
+      textNode("harness-ready", "ready");
+    </script>
+  </body>
+</html>
