@@ -282,6 +282,7 @@ pub async fn assemble_program_dispatch_facts(
     let tree_index = load_ratified_tree_index(artifacts, &authority.approved_digest).await?;
     let ratified_edges = ratified_edges_from_index(artifacts, &tree_index).await?;
     let feature_tickets = load_feature_tickets(artifacts, &tree_index, &authority).await;
+    let member_deliverables = load_member_deliverables(artifacts, &tree_index, &authority).await;
     let program = recover_program_envelope(&records, artifacts).await?;
     let target_refs = chain_target_refs(&records)?;
 
@@ -480,6 +481,7 @@ pub async fn assemble_program_dispatch_facts(
             budget_grants: chain_park_grants(&records, "budget-envelope"),
             feature_tickets,
             session_grants,
+            member_deliverables,
         },
         program,
         target_refs,
@@ -577,6 +579,66 @@ async fn load_feature_tickets(
         });
     }
     tickets
+}
+
+/// Parses `- <path>` bullets following a `Deliverable paths:` or
+/// `## Deliverable paths` header in a ticket markdown document.
+fn parse_deliverable_paths(markdown: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut in_block = false;
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim();
+        if !in_block {
+            if line.eq_ignore_ascii_case("Deliverable paths:")
+                || line.eq_ignore_ascii_case("## Deliverable paths")
+            {
+                in_block = true;
+            }
+            continue;
+        }
+        if line.is_empty() {
+            if !paths.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- ") {
+            let cleaned = rest.trim().trim_matches('`').trim();
+            if !cleaned.is_empty() {
+                paths.push(cleaned.to_owned());
+            }
+        } else {
+            break;
+        }
+    }
+    paths
+}
+
+/// Loads declared `Deliverable paths:` for every authority member directly
+/// from the ratified decomposition tree so `program-dag.v0` programs can use
+/// bounded parallel DAG dispatch safely across disjoint lanes.
+async fn load_member_deliverables(
+    artifacts: &ArtifactStore,
+    index: &DecompositionTreeIndex,
+    authority: &ProgramAuthority,
+) -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    for member in &authority.members {
+        let Some(ticket_ref) = index.files.get(&member.path) else {
+            continue;
+        };
+        let Ok(Some(bytes)) = artifacts.get(ticket_ref).await else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes.content) else {
+            continue;
+        };
+        let paths = parse_deliverable_paths(text);
+        if !paths.is_empty() {
+            map.insert(member.id.clone(), paths);
+        }
+    }
+    map
 }
 
 /// The program request — and with it the epic envelope every dispatch is

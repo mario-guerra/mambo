@@ -468,6 +468,7 @@ mod tests {
             budget_grants: std::collections::BTreeMap::new(),
             feature_tickets: Vec::new(),
             session_grants: std::collections::BTreeMap::new(),
+            member_deliverables: std::collections::BTreeMap::new(),
         }
     }
 

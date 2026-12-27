@@ -145,6 +145,11 @@ pub struct ProgramDispatchFacts {
     /// → total granted raise in USD, read off the chain's recorded
     /// `session-grant` measures.
     pub session_grants: BTreeMap<String, f64>,
+    /// Declared `Deliverable paths:` per member parsed from the ratified
+    /// decomposition tree (populates `program-dag.v0` programs whose
+    /// tickets do not carry v2 `feature_tickets` sections, enabling safe
+    /// disjoint-path bounded concurrency).
+    pub member_deliverables: BTreeMap<String, Vec<String>>,
 }
 
 impl ProgramDispatchFacts {
@@ -652,7 +657,19 @@ pub fn derive_queue_with_limit(
 }
 
 fn normalize_deliverable_path(path: &str) -> &str {
-    path.trim().trim_start_matches("./").trim_end_matches('/')
+    let mut s = path.trim().trim_start_matches("./");
+    loop {
+        if let Some(stripped) = s.strip_suffix("/**") {
+            s = stripped;
+        } else if let Some(stripped) = s.strip_suffix("/*") {
+            s = stripped;
+        } else if let Some(stripped) = s.strip_suffix('/') {
+            s = stripped;
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 fn deliverable_paths_overlap(a: &str, b: &str) -> bool {
@@ -664,6 +681,25 @@ fn deliverable_paths_overlap(a: &str, b: &str) -> bool {
     a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
+fn member_deliverable_paths<'a>(
+    facts: &'a ProgramDispatchFacts,
+    member_id: &str,
+) -> Option<&'a [String]> {
+    if let Some(ft) = facts
+        .feature_tickets
+        .iter()
+        .find(|ft| ft.member_id == member_id)
+        && !ft.ticket.deliverable_paths.is_empty()
+    {
+        return Some(&ft.ticket.deliverable_paths);
+    }
+    facts
+        .member_deliverables
+        .get(member_id)
+        .filter(|paths| !paths.is_empty())
+        .map(Vec::as_slice)
+}
+
 /// Fail-closed disjointness predicate for bounded parallel DAG dispatch:
 /// returns `true` only when both `candidate_id` and every `live_id` carry
 /// non-empty declared deliverable paths with zero path equality or directory
@@ -673,29 +709,15 @@ fn deliverables_disjoint(
     candidate_id: &str,
     live_ids: &[&str],
 ) -> bool {
-    let Some(candidate) = facts
-        .feature_tickets
-        .iter()
-        .find(|ft| ft.member_id == candidate_id)
-    else {
+    let Some(candidate_paths) = member_deliverable_paths(facts, candidate_id) else {
         return false;
     };
-    if candidate.ticket.deliverable_paths.is_empty() {
-        return false;
-    }
     for live_id in live_ids {
-        let Some(live) = facts
-            .feature_tickets
-            .iter()
-            .find(|ft| ft.member_id == *live_id)
-        else {
+        let Some(live_paths) = member_deliverable_paths(facts, live_id) else {
             return false;
         };
-        if live.ticket.deliverable_paths.is_empty() {
-            return false;
-        }
-        for cp in &candidate.ticket.deliverable_paths {
-            for lp in &live.ticket.deliverable_paths {
+        for cp in candidate_paths {
+            for lp in live_paths {
                 if deliverable_paths_overlap(cp, lp) {
                     return false;
                 }
@@ -1224,6 +1246,7 @@ mod tests {
             budget_grants: BTreeMap::new(),
             feature_tickets: Vec::new(),
             session_grants: BTreeMap::new(),
+            member_deliverables: BTreeMap::new(),
         }
     }
 
@@ -1923,5 +1946,20 @@ mod tests {
             budget_wait,
             ProgramDispatchDecision::Await { ref member_id, .. } if member_id == "EPIC-01"
         ));
+
+        // program-dag.v0 fallback: empty feature_tickets but disjoint glob
+        // member_deliverables still dispatches concurrently.
+        f.feature_tickets.clear();
+        f.envelope_budget_usd = 100.0;
+        f.member_deliverables.insert(
+            "EPIC-01".to_owned(),
+            vec!["products/v5/lib/session/**".to_owned()],
+        );
+        f.member_deliverables.insert(
+            "EPIC-02".to_owned(),
+            vec!["products/v5/components/setup/**".to_owned()],
+        );
+        let dag_v0_parallel = derive_with_concurrency(&f, 3).expect("dag-v0 disjoint dispatches");
+        assert_eq!(dispatched(&dag_v0_parallel), "EPIC-02");
     }
 }
