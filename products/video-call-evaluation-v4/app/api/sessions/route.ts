@@ -48,7 +48,6 @@ import type {
   ReadinessDecision,
   ReadinessReason,
 } from "../../../lib/contracts";
-import { CapabilityChain } from "../../../lib/capability/chain";
 import {
   RecoveryAuthority,
   type RateLimiter,
@@ -64,7 +63,12 @@ import type {
   ReadinessWindow,
   ServerInstant,
 } from "../../../lib/readiness/evaluateReadiness";
-import { SessionRepository } from "../../../lib/session/repository";
+import {
+  capabilityChain,
+  runtimeNowIso,
+  runtimeNowMs,
+  sessionRepository,
+} from "../../../lib/session/runtime";
 import { SpendAuthority, type TariffLookup } from "../../../lib/spend/authority";
 
 /** N-04 request cap: JSON bodies are at most 32 KiB. */
@@ -163,26 +167,11 @@ function readTestSeams(): CreateRouteTestSeams | undefined {
  * the process clock. No client-supplied time is ever read.
  */
 function serverNowMs(): number {
-  const seams = readTestSeams();
-  if (seams !== undefined && typeof seams.nowMs === "function") {
-    try {
-      const value = seams.nowMs();
-      if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        Number.isFinite(new Date(value).getTime())
-      ) {
-        return value;
-      }
-    } catch {
-      // A broken test seam falls back to the real process clock.
-    }
-  }
-  return Date.now();
+  return runtimeNowMs();
 }
 
 function serverNowIso(): string {
-  return new Date(serverNowMs()).toISOString();
+  return runtimeNowIso();
 }
 
 /**
@@ -669,18 +658,11 @@ function deriveAdmissionLimits(
 }
 
 /**
- * Process-local authorities: one C4 session repository, one C5 capability
- * chain and the C5 recovery authority bound to both, all driven by the
- * injected server clock. They live exactly as long as the server module.
+ * Process-local authorities: the shared C4 session repository and C5
+ * capability chain (`lib/session/runtime.ts`) plus the C5 recovery authority
+ * bound to both, all driven by the injected server clock. They live exactly
+ * as long as the server module.
  */
-const sessionRepository = new SessionRepository({
-  now: serverNowIso,
-});
-
-const capabilityChain = new CapabilityChain({
-  now: serverNowIso,
-});
-
 const recoveryAuthority = new RecoveryAuthority({
   chain: capabilityChain,
   authorityReader: (sessionId) => {
