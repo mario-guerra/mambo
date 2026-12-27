@@ -62,6 +62,31 @@ import type {
   StatementFixture,
   TransmissionProofFixture,
 } from "../evidence/validity";
+import { CapabilityChain } from "../capability/chain";
+import {
+  ALLOWLISTED_LOG_FIELDS,
+  createInMemoryLogSink,
+  createLogger,
+} from "../observability/logger";
+import { createMetricsRegistry } from "../observability/metrics";
+import type { MetricsRegistry } from "../observability/metrics";
+import { SessionRepository } from "../session/repository";
+import {
+  DEFAULT_GENERATION_TIMEOUT_MS,
+  EVALUATION_LOG_EVENT_NAME,
+  EVALUATION_SCHEMA_VERSION,
+  EvaluationError,
+  requestEvaluation,
+} from "./engine";
+import type {
+  EvaluationAttemptRecord,
+  EvaluationCommand,
+  EvaluationDependencies,
+  EvaluationResponse,
+  EvaluationSessionSnapshot,
+  GeneratorInput,
+  Report as EngineReport,
+} from "./engine";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SESSION_ID = "session-1";
@@ -1733,6 +1758,1791 @@ describe("execution sandbox — spy counters and source dependency scan", () => 
       /\brandomUUID\b/,
       /\bnew\s+Date\s*\(\s*\)/,
       /\bconsole\./,
+    ];
+    for (const pattern of forbiddenSourcePatterns) {
+      expect(code, `forbidden source pattern ${pattern}`).not.toMatch(pattern);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MAMBO-4752-14-ENGINE — evaluation authorization, successor verification,
+// retry cap, generation pipeline, and report-completion suite.
+// ---------------------------------------------------------------------------
+
+const ENGINE_CAPABILITY = "CAPABILITY-SECRET-VALUE-4f9a2c";
+const ENGINE_NOW = NOW;
+
+function engineSnapshot(
+  overrides: Partial<EvaluationSessionSnapshot> = {},
+): EvaluationSessionSnapshot {
+  return {
+    sessionId: SESSION_ID,
+    phase: "settled",
+    settlementState: "settled",
+    retryCount: 0,
+    expiresAt: EXPIRES_AT,
+    ...overrides,
+  };
+}
+
+function engineCommand(
+  overrides: Partial<EvaluationCommand> = {},
+): EvaluationCommand {
+  return {
+    schema_version: EVALUATION_SCHEMA_VERSION,
+    sessionId: SESSION_ID,
+    capability: ENGINE_CAPABILITY,
+    kind: "initial",
+    ...overrides,
+  };
+}
+
+type EngineHarnessOptions = {
+  readonly snapshot?: EvaluationSessionSnapshot | null;
+  readonly getSessionSnapshot?: (
+    sessionId: string,
+  ) =>
+    | EvaluationSessionSnapshot
+    | null
+    | Promise<EvaluationSessionSnapshot | null>;
+  readonly verifyCurrentSuccessor?: (
+    sessionId: string,
+    capability: string,
+  ) => boolean | Promise<boolean>;
+  readonly session?: ReportSessionSnapshot;
+  readonly evidence?: readonly unknown[];
+  readonly generate?: (input: GeneratorInput) => unknown;
+  readonly now?: () => string;
+  readonly newId?: () => string;
+  readonly persistAttempt?: (attempt: EvaluationAttemptRecord) => void;
+  readonly generationTimeoutMs?: number;
+};
+
+function createEngineHarness(options: EngineHarnessOptions = {}) {
+  const sink = createInMemoryLogSink({ capacity: 256 });
+  const metrics = createMetricsRegistry();
+  const now = options.now ?? (() => ENGINE_NOW);
+  const logger = createLogger({ sink, metrics, now });
+  const verifyCalls: Array<{ sessionId: string; capability: string }> = [];
+  const generateCalls: GeneratorInput[] = [];
+  const persistCalls: EvaluationAttemptRecord[] = [];
+  const snapshot =
+    options.snapshot === undefined ? engineSnapshot() : options.snapshot;
+  const session = options.session ?? sessionFixture();
+  const evidence = options.evidence ?? evidenceRecords();
+  const generateImpl = options.generate ?? (() => validGeneratorOutput());
+
+  const dependencies: EvaluationDependencies = {
+    getSessionSnapshot: async (sessionId) => {
+      if (options.getSessionSnapshot !== undefined) {
+        return options.getSessionSnapshot(sessionId);
+      }
+      if (snapshot === null) return null;
+      return snapshot.sessionId === sessionId ? snapshot : null;
+    },
+    verifyCurrentSuccessor: (sessionId, capability) => {
+      verifyCalls.push({ sessionId, capability });
+      if (options.verifyCurrentSuccessor !== undefined) {
+        return options.verifyCurrentSuccessor(sessionId, capability);
+      }
+      return capability === ENGINE_CAPABILITY;
+    },
+    evidenceSession: session,
+    evidenceRecords: evidence,
+    generate: async (input) => {
+      generateCalls.push(input);
+      return (await generateImpl(input)) as GeneratorOutput;
+    },
+    now,
+    newId: options.newId ?? deterministicIdFactory(),
+    logger,
+    metrics,
+    ...(options.persistAttempt === undefined
+      ? {}
+      : {
+          persistAttempt: (attempt: EvaluationAttemptRecord) => {
+            persistCalls.push(attempt);
+            options.persistAttempt?.(attempt);
+          },
+        }),
+    ...(options.generationTimeoutMs === undefined
+      ? {}
+      : { generationTimeoutMs: options.generationTimeoutMs }),
+  };
+
+  return {
+    dependencies,
+    sink,
+    metrics,
+    logger,
+    verifyCalls,
+    generateCalls,
+    persistCalls,
+    snapshot,
+  };
+}
+
+function engineMetricSeries(
+  metrics: MetricsRegistry,
+  name:
+    | "evaluation_retries_total"
+    | "invalid_evidence_total"
+    | "redaction_rejections_total",
+): readonly { labels: Record<string, string>; value: number }[] {
+  const snapshot = metrics.snapshot();
+  const metric = snapshot.metrics.find((entry) => entry.name === name);
+  if (metric === undefined || !("series" in metric)) return [];
+  return metric.series.map((series) => ({
+    labels: { ...series.labels } as Record<string, string>,
+    value: "value" in series ? series.value : 0,
+  }));
+}
+
+function expectRejected(
+  response: EvaluationResponse,
+  code: string,
+): EvaluationError {
+  expect(response.outcome).toBe("rejected");
+  if (response.outcome !== "rejected") {
+    throw new Error(`expected rejected, received ${response.outcome}`);
+  }
+  expect(response.error).toBeInstanceOf(EvaluationError);
+  expect(response.error.code).toBe(code);
+  expect("report" in response).toBe(false);
+  return response.error;
+}
+
+function expectEvaluationFailed(
+  response: EvaluationResponse,
+  code: string,
+): EvaluationError {
+  expect(response.outcome).toBe("evaluation_failed");
+  if (response.outcome !== "evaluation_failed") {
+    throw new Error(`expected evaluation_failed, received ${response.outcome}`);
+  }
+  expect(response.error).toBeInstanceOf(EvaluationError);
+  expect(response.error.code).toBe(code);
+  expect("report" in response).toBe(false);
+  return response.error;
+}
+
+function expectReportReady(response: EvaluationResponse): Report {
+  expect(response.outcome).toBe("report_ready");
+  if (response.outcome !== "report_ready") {
+    throw new Error(`expected report_ready, received ${response.outcome}`);
+  }
+  return response.report;
+}
+
+describe("requestEvaluation — settlement prerequisite and evaluation authorization", () => {
+  it("accepts a trusted-settled session and returns a grounded report_ready report", async () => {
+    const harness = createEngineHarness();
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    const report = expectReportReady(response);
+    expect(response.retryCount).toBe(0);
+    expect(response.retryAllowed).toBe(false);
+    expect(report).toMatchObject({
+      schema_version: "report.v1",
+      sessionId: SESSION_ID,
+      createdAt: ENGINE_NOW,
+      expiresAt: EXPIRES_AT,
+      fairnessBoundary: FAIRNESS_BOUNDARY_TEXT,
+      rehearsalDisclaimer: REHEARSAL_DISCLAIMER_TEXT,
+      retryCount: 0,
+    });
+    expect(report.strengths.length).toBeGreaterThan(0);
+    expect(report.opportunities.length).toBeGreaterThan(0);
+    expect(report.nextActions.length).toBeGreaterThan(0);
+    for (const item of [
+      ...report.strengths,
+      ...report.opportunities,
+      ...report.nextActions,
+    ]) {
+      expect(["observation", "coaching_item", "next_action"]).toContain(
+        item.kind,
+      );
+      expect(item.evidenceIds.length).toBeGreaterThan(0);
+      expect(item.evidenceLinks).toEqual(
+        item.evidenceIds.map((evidenceId) => ({
+          evidenceId,
+          target: {
+            resource: "session_evidence",
+            sessionId: SESSION_ID,
+            evidenceId,
+          },
+        })),
+      );
+    }
+
+    expect(harness.verifyCalls).toEqual([
+      { sessionId: SESSION_ID, capability: ENGINE_CAPABILITY },
+    ]);
+    expect(harness.generateCalls).toHaveLength(1);
+    const generatorInput = harness.generateCalls[0]!;
+    expect(generatorInput).toMatchObject({
+      schema_version: "evaluation.v1",
+      sessionId: SESSION_ID,
+      kind: "initial",
+      retryCount: 0,
+      expiresAt: EXPIRES_AT,
+    });
+    expect(generatorInput.evidence.map((record) => record.evidenceId)).toEqual([
+      "evidence-1",
+      "evidence-2",
+      "evidence-3",
+    ]);
+    for (const record of generatorInput.evidence) {
+      expect(JSON.stringify(record)).not.toContain(ENGINE_CAPABILITY);
+    }
+  });
+
+  it("accepts an explicitly released session and completes the report", async () => {
+    const harness = createEngineHarness({
+      snapshot: engineSnapshot({ phase: "released", settlementState: "released" }),
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectReportReady(response);
+    expect(harness.generateCalls).toHaveLength(1);
+  });
+
+  const rejectedPrerequisiteCases: Array<{
+    readonly label: string;
+    readonly snapshot: EvaluationSessionSnapshot;
+  }> = [
+    {
+      label: "stuck reservation (settling/pending)",
+      snapshot: engineSnapshot({ phase: "settling", settlementState: "pending" }),
+    },
+    {
+      label: "pending settlement with settled phase mismatch",
+      snapshot: engineSnapshot({ phase: "settled", settlementState: "pending" }),
+    },
+    {
+      label: "unsettled terminal phase",
+      snapshot: engineSnapshot({
+        phase: "unsettled",
+        settlementState: "blocked_unsettled",
+      }),
+    },
+    {
+      label: "blocked_unsettled on settled phase",
+      snapshot: engineSnapshot({
+        phase: "settled",
+        settlementState: "blocked_unsettled",
+      }),
+    },
+    {
+      label: "blocked_unsettled on released phase",
+      snapshot: engineSnapshot({
+        phase: "released",
+        settlementState: "blocked_unsettled",
+      }),
+    },
+    {
+      label: "none settlement state",
+      snapshot: engineSnapshot({ phase: "settled", settlementState: "none" }),
+    },
+    {
+      label: "settled phase with released state mismatch",
+      snapshot: engineSnapshot({
+        phase: "settled",
+        settlementState: "released",
+      }),
+    },
+    {
+      label: "released phase with settled state mismatch",
+      snapshot: engineSnapshot({
+        phase: "released",
+        settlementState: "settled",
+      }),
+    },
+    {
+      label: "admitted phase",
+      snapshot: engineSnapshot({ phase: "admitted", settlementState: "settled" }),
+    },
+    {
+      label: "active phase",
+      snapshot: engineSnapshot({ phase: "active", settlementState: "settled" }),
+    },
+    {
+      label: "ending phase",
+      snapshot: engineSnapshot({ phase: "ending", settlementState: "pending" }),
+    },
+    {
+      label: "evaluating phase",
+      snapshot: engineSnapshot({
+        phase: "evaluating",
+        settlementState: "settled",
+      }),
+    },
+    {
+      label: "report_ready phase",
+      snapshot: engineSnapshot({
+        phase: "report_ready",
+        settlementState: "settled",
+      }),
+    },
+    {
+      label: "expired phase",
+      snapshot: engineSnapshot({ phase: "expired", settlementState: "settled" }),
+    },
+    {
+      label: "lost phase",
+      snapshot: engineSnapshot({ phase: "lost", settlementState: "settled" }),
+    },
+  ];
+
+  for (const testCase of rejectedPrerequisiteCases) {
+    it(`rejects ${testCase.label} with EVALUATION_PREREQ_UNSETTLED before successor or retry checks`, async () => {
+      const harness = createEngineHarness({ snapshot: testCase.snapshot });
+      const response = await requestEvaluation(
+        engineCommand(),
+        harness.dependencies,
+      );
+      const error = expectRejected(response, "EVALUATION_PREREQ_UNSETTLED");
+      expect(error).toBeInstanceOf(EvaluationError);
+      expect(response.retryCount).toBe(testCase.snapshot.retryCount);
+      expect(response.retryAllowed).toBe(false);
+      expect(harness.verifyCalls).toHaveLength(0);
+      expect(harness.generateCalls).toHaveLength(0);
+      expect(harness.persistCalls).toHaveLength(0);
+    });
+  }
+
+  it("checks the settlement prerequisite before the successor and retry cap for retry requests", async () => {
+    const harness = createEngineHarness({
+      snapshot: engineSnapshot({
+        phase: "unsettled",
+        settlementState: "blocked_unsettled",
+        retryCount: 2,
+      }),
+      verifyCurrentSuccessor: () => false,
+    });
+    const response = await requestEvaluation(
+      engineCommand({ kind: "retry", capability: "not-current" }),
+      harness.dependencies,
+    );
+    expectRejected(response, "EVALUATION_PREREQ_UNSETTLED");
+    expect(harness.verifyCalls).toHaveLength(0);
+    expect(harness.generateCalls).toHaveLength(0);
+    expect(engineMetricSeries(harness.metrics, "evaluation_retries_total")).toEqual(
+      [],
+    );
+  });
+
+  it("rejects a missing authoritative snapshot as EVALUATION_PREREQ_UNSETTLED", async () => {
+    const harness = createEngineHarness({ snapshot: null });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectRejected(response, "EVALUATION_PREREQ_UNSETTLED");
+    expect(response.retryCount).toBe(0);
+    expect(harness.verifyCalls).toHaveLength(0);
+    expect(harness.generateCalls).toHaveLength(0);
+  });
+});
+
+describe("requestEvaluation — successor verification and capability hygiene", () => {
+  it("rejects a non-matching successor with EVALUATION_SUCCESSION_REQUIRED and no generation", async () => {
+    const harness = createEngineHarness();
+    const staleCapability = "STALE-CAPABILITY-VALUE-123";
+    const response = await requestEvaluation(
+      engineCommand({ capability: staleCapability }),
+      harness.dependencies,
+    );
+    const error = expectRejected(response, "EVALUATION_SUCCESSION_REQUIRED");
+    expect(response.retryCount).toBe(0);
+    expect(response.retryAllowed).toBe(false);
+    expect(harness.verifyCalls).toEqual([
+      { sessionId: SESSION_ID, capability: staleCapability },
+    ]);
+    expect(harness.generateCalls).toHaveLength(0);
+    expect(harness.persistCalls).toHaveLength(0);
+    expect(error.message).not.toContain(staleCapability);
+    expect(JSON.stringify(response)).not.toContain(staleCapability);
+  });
+
+  it("fails closed when the successor verifier throws, rejects, or returns a non-boolean", async () => {
+    const verifiers: Array<(sessionId: string, capability: string) => boolean | Promise<boolean>> = [
+      () => {
+        throw new Error("verifier exploded");
+      },
+      async () => {
+        throw new Error("verifier rejected");
+      },
+      () => "yes" as unknown as boolean,
+      () => 1 as unknown as boolean,
+    ];
+    for (const verifyCurrentSuccessor of verifiers) {
+      const harness = createEngineHarness({ verifyCurrentSuccessor });
+      const response = await requestEvaluation(
+        engineCommand(),
+        harness.dependencies,
+      );
+      expectRejected(response, "EVALUATION_SUCCESSION_REQUIRED");
+      expect(harness.generateCalls).toHaveLength(0);
+    }
+  });
+
+  it("never echoes, logs, hashes, stores, or serializes the submitted capability", async () => {
+    const capability = "CAPABILITY-VALUE-UNIQUE-9c1d7e";
+    for (const verifyResult of [true, false]) {
+      const harness = createEngineHarness({
+        verifyCurrentSuccessor: () => verifyResult,
+      });
+      const response = await requestEvaluation(
+        engineCommand({ capability }),
+        harness.dependencies,
+      );
+      expect(response.outcome).toBe(verifyResult ? "report_ready" : "rejected");
+      expect(JSON.stringify(response)).not.toContain(capability);
+      expect(response).not.toHaveProperty("capability");
+      for (const record of harness.sink.records) {
+        expect(JSON.stringify(record)).not.toContain(capability);
+      }
+    }
+
+    const source = readFileSync(resolve(HERE, "engine.ts"), "utf8");
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+    expect(code).not.toMatch(/\bcreateHash\b/);
+    expect(code).not.toMatch(/\bsha256\b/i);
+    expect(code).not.toMatch(/\bcrypto\b/);
+    expect(code).not.toMatch(/\btimingSafeEqual\b/);
+  });
+});
+
+describe("requestEvaluation — retry cap and authoritative retryCount", () => {
+  it("allows a retry at retryCount 1 and completes the report at the authoritative count", async () => {
+    const harness = createEngineHarness({
+      snapshot: engineSnapshot({
+        phase: "evaluation_failed",
+        settlementState: "settled",
+        retryCount: 1,
+      }),
+    });
+    const response = await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      harness.dependencies,
+    );
+    const report = expectReportReady(response);
+    expect(response.retryCount).toBe(1);
+    expect(response.retryAllowed).toBe(false);
+    expect(report.retryCount).toBe(1);
+    expect(harness.generateCalls[0]!.kind).toBe("retry");
+    expect(harness.generateCalls[0]!.retryCount).toBe(1);
+    expect(
+      engineMetricSeries(harness.metrics, "evaluation_retries_total"),
+    ).toEqual([{ labels: { result: "allowed" }, value: 1 }]);
+  });
+
+  it("rejects a retry with retryCount above 2 as EVALUATION_RETRY_EXHAUSTED with a bounded response count", async () => {
+    const harness = createEngineHarness({
+      snapshot: engineSnapshot({
+        phase: "evaluation_failed",
+        settlementState: "settled",
+        retryCount: 5,
+      }),
+    });
+    const response = await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      harness.dependencies,
+    );
+    expectRejected(response, "EVALUATION_RETRY_EXHAUSTED");
+    expect(response.retryCount).toBe(2);
+    expect(response.retryAllowed).toBe(false);
+    expect(harness.generateCalls).toHaveLength(0);
+  });
+
+  it("rejects the retry at retryCount 2 with EVALUATION_RETRY_EXHAUSTED and zero state mutation", async () => {
+    const snapshot = engineSnapshot({
+      phase: "evaluation_failed",
+      settlementState: "settled",
+      retryCount: 2,
+    });
+    const frozenSnapshot = deepFreeze(snapshot);
+    const harness = createEngineHarness({ snapshot: frozenSnapshot });
+    const response = await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      harness.dependencies,
+    );
+    const error = expectRejected(response, "EVALUATION_RETRY_EXHAUSTED");
+    expect(error.code).toBe("EVALUATION_RETRY_EXHAUSTED");
+    expect(response.retryCount).toBe(2);
+    expect(response.retryAllowed).toBe(false);
+    expect(harness.generateCalls).toHaveLength(0);
+    expect(harness.persistCalls).toHaveLength(0);
+    expect(harness.snapshot).toEqual(frozenSnapshot);
+    expect(
+      engineMetricSeries(harness.metrics, "evaluation_retries_total"),
+    ).toEqual([{ labels: { result: "exhausted" }, value: 1 }]);
+  });
+
+  it("keeps retryCount within 0..2 and returns it on every response outcome", async () => {
+    const scenarios: Array<{
+      readonly label: string;
+      readonly options: EngineHarnessOptions;
+      readonly command?: Partial<EvaluationCommand>;
+      readonly expectedOutcome: string;
+    }> = [
+      {
+        label: "initial report_ready",
+        options: {},
+        expectedOutcome: "report_ready",
+      },
+      {
+        label: "retry report_ready at 1",
+        options: {
+          snapshot: engineSnapshot({
+            phase: "evaluation_failed",
+            retryCount: 1,
+          }),
+        },
+        command: { kind: "retry" },
+        expectedOutcome: "report_ready",
+      },
+      {
+        label: "initial evaluation_failed",
+        options: {
+          generate: () => {
+            throw new Error("fail");
+          },
+        },
+        expectedOutcome: "evaluation_failed",
+      },
+      {
+        label: "retry evaluation_failed at 1",
+        options: {
+          snapshot: engineSnapshot({
+            phase: "evaluation_failed",
+            retryCount: 1,
+          }),
+          generate: () => {
+            throw new Error("fail");
+          },
+        },
+        command: { kind: "retry" },
+        expectedOutcome: "evaluation_failed",
+      },
+      {
+        label: "excess retry rejected",
+        options: {
+          snapshot: engineSnapshot({
+            phase: "evaluation_failed",
+            retryCount: 2,
+          }),
+        },
+        command: { kind: "retry" },
+        expectedOutcome: "rejected",
+      },
+      {
+        label: "prereq rejected",
+        options: {
+          snapshot: engineSnapshot({
+            phase: "settling",
+            settlementState: "pending",
+          }),
+        },
+        expectedOutcome: "rejected",
+      },
+      {
+        label: "succession rejected",
+        options: { verifyCurrentSuccessor: () => false },
+        expectedOutcome: "rejected",
+      },
+      {
+        label: "evidence rejected",
+        options: {
+          evidence: [statementRecord({ sessionId: OTHER_SESSION_ID })],
+        },
+        expectedOutcome: "rejected",
+      },
+      {
+        label: "builder rejected",
+        options: {
+          generate: () => validGeneratorOutput({ opportunities: [] }),
+        },
+        expectedOutcome: "rejected",
+      },
+      {
+        label: "malformed command rejected",
+        options: {},
+        command: { kind: "manual" as unknown as EvaluationCommand["kind"] },
+        expectedOutcome: "rejected",
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const harness = createEngineHarness(scenario.options);
+      const response = await requestEvaluation(
+        engineCommand(scenario.command ?? {}),
+        harness.dependencies,
+      );
+      expect(response.outcome, scenario.label).toBe(scenario.expectedOutcome);
+      expect(Number.isInteger(response.retryCount), scenario.label).toBe(true);
+      expect(response.retryCount, scenario.label).toBeGreaterThanOrEqual(0);
+      expect(response.retryCount, scenario.label).toBeLessThanOrEqual(2);
+      expect(typeof response.retryAllowed, scenario.label).toBe("boolean");
+    }
+  });
+
+  it("keeps no shadow retry counter: every response derives retryCount from the snapshot", async () => {
+    let current = engineSnapshot({
+      phase: "evaluation_failed",
+      settlementState: "settled",
+      retryCount: 1,
+    });
+    let failGeneration = true;
+    const harness = createEngineHarness({
+      getSessionSnapshot: () => current,
+      generate: () => {
+        if (failGeneration) throw new Error("provider down");
+        return validGeneratorOutput();
+      },
+    });
+    const first = await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      harness.dependencies,
+    );
+    const second = await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      harness.dependencies,
+    );
+    expect(first.outcome).toBe("evaluation_failed");
+    expect(second.outcome).toBe("evaluation_failed");
+    expect(first.retryCount).toBe(2);
+    expect(second.retryCount).toBe(2);
+    expect(first.retryAllowed).toBe(false);
+    expect(second.retryAllowed).toBe(false);
+    expect(harness.generateCalls).toHaveLength(2);
+
+    failGeneration = false;
+    current = engineSnapshot({ retryCount: 0 });
+    const third = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expect(third.outcome).toBe("report_ready");
+    expect(third.retryCount).toBe(0);
+  });
+});
+
+describe("requestEvaluation — attempt persistence and retry responses", () => {
+  it("calls an exposed attempt-persistence API with the response retryCount and no payloads", async () => {
+    const harness = createEngineHarness({ persistAttempt: () => {} });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectReportReady(response);
+    expect(harness.persistCalls).toHaveLength(1);
+    expect(harness.persistCalls[0]).toMatchObject({
+      sessionId: SESSION_ID,
+      kind: "initial",
+      outcome: "report_ready",
+      retryCount: 0,
+      retryAllowed: false,
+      reportId: "generated-1",
+    });
+    const attempt = harness.persistCalls[0]!;
+    expect(JSON.stringify(attempt)).not.toContain(ENGINE_CAPABILITY);
+    expect(attempt).not.toHaveProperty("report");
+    expect(attempt).not.toHaveProperty("evidence");
+  });
+
+  it("calls attempt persistence on evaluation_failed with the next retryCount", async () => {
+    const harness = createEngineHarness({
+      persistAttempt: () => {},
+      generate: () => {
+        throw new Error("provider unavailable");
+      },
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+    expect(response.retryCount).toBe(1);
+    expect(response.retryAllowed).toBe(true);
+    expect(harness.persistCalls).toHaveLength(1);
+    expect(harness.persistCalls[0]).toMatchObject({
+      kind: "initial",
+      outcome: "evaluation_failed",
+      retryCount: 1,
+      retryAllowed: true,
+    });
+  });
+
+  it("does not invent an attempt-persistence API when none is exposed", async () => {
+    const harness = createEngineHarness();
+    expect(harness.dependencies).not.toHaveProperty("persistAttempt");
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectReportReady(response);
+    expect(harness.persistCalls).toHaveLength(0);
+  });
+
+  it("fails closed without returning report_ready when attempt persistence throws", async () => {
+    const harness = createEngineHarness({
+      persistAttempt: () => {
+        throw new Error("persistence failure");
+      },
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    const error = expectRejected(response, "MALFORMED_INPUT");
+    expect(error.field).toBe("persistAttempt");
+    expect("report" in response).toBe(false);
+  });
+
+  it("does not call attempt persistence for retry exhaustion or pre-generation rejections", async () => {
+    const exhausted = createEngineHarness({
+      snapshot: engineSnapshot({ phase: "evaluation_failed", retryCount: 2 }),
+      persistAttempt: () => {},
+    });
+    await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      exhausted.dependencies,
+    );
+    expect(exhausted.persistCalls).toHaveLength(0);
+
+    const prerequisite = createEngineHarness({
+      snapshot: engineSnapshot({ phase: "settling", settlementState: "pending" }),
+      persistAttempt: () => {},
+    });
+    await requestEvaluation(
+      engineCommand(),
+      prerequisite.dependencies,
+    );
+    expect(prerequisite.persistCalls).toHaveLength(0);
+
+    const evidenceHarness = createEngineHarness({
+      evidence: [statementRecord({ sessionId: OTHER_SESSION_ID })],
+      persistAttempt: () => {},
+    });
+    await requestEvaluation(
+      engineCommand(),
+      evidenceHarness.dependencies,
+    );
+    expect(evidenceHarness.persistCalls).toHaveLength(0);
+  });
+});
+
+describe("requestEvaluation — evidence validity before generation", () => {
+  it("validates same-session evidence before generation and forwards validated records", async () => {
+    const harness = createEngineHarness();
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectReportReady(response);
+    expect(harness.generateCalls).toHaveLength(1);
+    expect(
+      harness.generateCalls[0]!.evidence.every(
+        (record) => record.schema_version === "evidence.v1",
+      ),
+    ).toBe(true);
+    expect(
+      engineMetricSeries(harness.metrics, "invalid_evidence_total"),
+    ).toEqual([]);
+  });
+
+  for (const invalidCase of invalidEvidenceCases()) {
+    it(`rejects ${invalidCase.reason} evidence before generation and increments invalid_evidence_total`, async () => {
+      const harness = createEngineHarness({
+        session: invalidCase.session,
+        evidence: [invalidCase.record],
+      });
+      const response = await requestEvaluation(
+        engineCommand(),
+        harness.dependencies,
+      );
+      const error = expectRejected(response, "EVIDENCE_INVALID");
+      expect(error.reason).toBe(invalidCase.reason);
+      expect(response.retryCount).toBe(0);
+      expect(harness.generateCalls).toHaveLength(0);
+      expect(
+        engineMetricSeries(harness.metrics, "invalid_evidence_total"),
+      ).toEqual([{ labels: { reason: invalidCase.reason }, value: 1 }]);
+    });
+  }
+
+  it("rejects protected-dimension evidence and keeps evidence text out of responses and logs", async () => {
+    const evidenceText =
+      "Candidate is a woman and the summary must never be logged.";
+    const record = statementRecord({ redactedSummary: evidenceText });
+    const harness = createEngineHarness({ evidence: [record] });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    const error = expectRejected(response, "EVIDENCE_INVALID");
+    expect(error.reason).toBe("protected_dimension");
+    expect(harness.generateCalls).toHaveLength(0);
+    expect(
+      engineMetricSeries(harness.metrics, "invalid_evidence_total"),
+    ).toEqual([{ labels: { reason: "protected_dimension" }, value: 1 }]);
+    expect(JSON.stringify(response)).not.toContain(evidenceText);
+    for (const logRecord of harness.sink.records) {
+      expect(JSON.stringify(logRecord)).not.toContain(evidenceText);
+    }
+  });
+
+  it("rejects malformed evidence fixtures and evidence containers with MALFORMED_INPUT", async () => {
+    const malformedSession = createEngineHarness({
+      session: {
+        ...sessionFixture(),
+        statements: "not-an-array",
+      } as unknown as ReportSessionSnapshot,
+    });
+    expectRejected(
+      await requestEvaluation(engineCommand(), malformedSession.dependencies),
+      "MALFORMED_INPUT",
+    );
+    expect(malformedSession.generateCalls).toHaveLength(0);
+
+    const malformedRecords = createEngineHarness({
+      evidence: "not-an-array" as unknown as readonly unknown[],
+    });
+    expectRejected(
+      await requestEvaluation(engineCommand(), malformedRecords.dependencies),
+      "MALFORMED_INPUT",
+    );
+    expect(malformedRecords.generateCalls).toHaveLength(0);
+  });
+});
+
+describe("requestEvaluation — generation failure mapping", () => {
+  it("maps a throwing generator to EVALUATION_GENERATION_FAILED with no internal retry loop", async () => {
+    const harness = createEngineHarness({
+      generate: () => {
+        throw new Error(`provider rejected ${ENGINE_CAPABILITY}`);
+      },
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    const error = expectEvaluationFailed(
+      response,
+      "EVALUATION_GENERATION_FAILED",
+    );
+    expect(response.retryCount).toBe(1);
+    expect(response.retryAllowed).toBe(true);
+    expect(harness.generateCalls).toHaveLength(1);
+    expect("report" in response).toBe(false);
+    expect(error.message).not.toContain(ENGINE_CAPABILITY);
+    expect(JSON.stringify(response)).not.toContain(ENGINE_CAPABILITY);
+    for (const logRecord of harness.sink.records) {
+      expect(JSON.stringify(logRecord)).not.toContain(ENGINE_CAPABILITY);
+    }
+    expect(
+      engineMetricSeries(harness.metrics, "evaluation_retries_total"),
+    ).toEqual([{ labels: { result: "failed" }, value: 1 }]);
+  });
+
+  it("maps an asynchronous generator rejection to EVALUATION_GENERATION_FAILED", async () => {
+    const harness = createEngineHarness({
+      generate: () => Promise.reject(new Error("provider network failure")),
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+    expect(harness.generateCalls).toHaveLength(1);
+    expect("report" in response).toBe(false);
+  });
+
+  it("maps a generator timeout to EVALUATION_GENERATION_FAILED with retryAllowed from nextRetryCount", async () => {
+    const harness = createEngineHarness({
+      generationTimeoutMs: 5,
+      generate: () => new Promise(() => {}),
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+    expect(response.retryCount).toBe(1);
+    expect(response.retryAllowed).toBe(true);
+    expect(harness.generateCalls).toHaveLength(1);
+  });
+
+  it("maps a timeout on the second retry attempt to retryCount 2 with retryAllowed false", async () => {
+    const harness = createEngineHarness({
+      snapshot: engineSnapshot({
+        phase: "evaluation_failed",
+        settlementState: "settled",
+        retryCount: 1,
+      }),
+      generationTimeoutMs: 5,
+      generate: () => new Promise(() => {}),
+    });
+    const response = await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      harness.dependencies,
+    );
+    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+    expect(response.retryCount).toBe(2);
+    expect(response.retryAllowed).toBe(false);
+    expect(harness.generateCalls).toHaveLength(1);
+  });
+
+  it("observes a late rejection after timeout without an unhandled rejection", async () => {
+    let rejectLate!: (reason: unknown) => void;
+    const harness = createEngineHarness({
+      generationTimeoutMs: 5,
+      generate: () =>
+        new Promise((_, reject) => {
+          rejectLate = reject;
+        }),
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+    rejectLate(new Error("late failure"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  const malformedOutputs: Array<{ label: string; output: unknown }> = [
+    { label: "null output", output: null },
+    { label: "missing sections", output: { sessionId: SESSION_ID } },
+    {
+      label: "non-array strengths",
+      output: { ...validGeneratorOutput(), strengths: "none" },
+    },
+    {
+      label: "non-string item text",
+      output: {
+        ...validGeneratorOutput(),
+        strengths: [
+          { kind: "observation", text: 7, evidenceIds: ["evidence-1"] },
+        ],
+      },
+    },
+    {
+      label: "unknown output field",
+      output: { ...validGeneratorOutput(), extra: "not-allowed" },
+    },
+    {
+      label: "wrong session output",
+      output: validGeneratorOutput({ sessionId: OTHER_SESSION_ID }),
+    },
+  ];
+
+  for (const malformed of malformedOutputs) {
+    it(`maps malformed generator output (${malformed.label}) to EVALUATION_GENERATION_FAILED`, async () => {
+      const harness = createEngineHarness({
+        generate: () => malformed.output,
+      });
+      const response = await requestEvaluation(
+        engineCommand(),
+        harness.dependencies,
+      );
+      expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+      expect(response.retryCount).toBe(1);
+      expect(response.retryAllowed).toBe(true);
+      expect(harness.generateCalls).toHaveLength(1);
+      expect("report" in response).toBe(false);
+    });
+  }
+
+  it("maps generator output with an accessor property to EVALUATION_GENERATION_FAILED", async () => {
+    const output: Record<string, unknown> = { ...validGeneratorOutput() };
+    Object.defineProperty(output, "strengths", {
+      enumerable: true,
+      get: () => validGeneratorOutput().strengths,
+    });
+    const harness = createEngineHarness({ generate: () => output });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+  });
+
+  it("clamps nextRetryCount to 2 when a failure arrives at an already-exhausted counter", async () => {
+    const harness = createEngineHarness({
+      snapshot: engineSnapshot({ retryCount: 2 }),
+      generate: () => {
+        throw new Error("fail");
+      },
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectEvaluationFailed(response, "EVALUATION_GENERATION_FAILED");
+    expect(response.retryCount).toBe(2);
+    expect(response.retryAllowed).toBe(false);
+  });
+});
+
+describe("requestEvaluation — report composition and forwarded builder rejections", () => {
+  it("includes strengths, opportunities, next actions, limitations, fairness boundary, disclaimer, and evidence links", async () => {
+    const session = sessionFixture({
+      optionalSources: { camera: "not_requested", screen: "active" },
+    });
+    const harness = createEngineHarness({ session });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    const report = expectReportReady(response);
+    expect(report.limitations).toContain(NEUTRAL_ABSENCE_LIMITATION_TEXT);
+    expect(report.fairnessBoundary).toBe(FAIRNESS_BOUNDARY_TEXT);
+    expect(report.rehearsalDisclaimer).toBe(REHEARSAL_DISCLAIMER_TEXT);
+    expect(report.strengths.length).toBeGreaterThan(0);
+    expect(report.opportunities.length).toBeGreaterThan(0);
+    expect(report.nextActions.length).toBeGreaterThan(0);
+    for (const item of [
+      ...report.strengths,
+      ...report.opportunities,
+      ...report.nextActions,
+    ]) {
+      expect(item.evidenceIds.length).toBeGreaterThanOrEqual(1);
+      expect(item.evidenceLinks).toHaveLength(item.evidenceIds.length);
+      item.evidenceLinks.forEach((link, index) => {
+        expect(link).toEqual({
+          evidenceId: item.evidenceIds[index],
+          target: {
+            resource: "session_evidence",
+            sessionId: SESSION_ID,
+            evidenceId: item.evidenceIds[index],
+          },
+        });
+      });
+    }
+  });
+
+  it("uses the authoritative session retryCount rather than a generator-supplied value", async () => {
+    const harness = createEngineHarness({
+      snapshot: engineSnapshot({
+        phase: "evaluation_failed",
+        retryCount: 1,
+      }),
+      generate: () => validGeneratorOutput({ retryCount: 99 }),
+    });
+    const response = await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      harness.dependencies,
+    );
+    const report = expectReportReady(response);
+    expect(response.retryCount).toBe(1);
+    expect(report.retryCount).toBe(1);
+  });
+
+  it("runs successor verification, generation, and report composition in order", async () => {
+    const order: string[] = [];
+    const harness = createEngineHarness({
+      verifyCurrentSuccessor: () => {
+        order.push("verify");
+        return true;
+      },
+      generate: () => {
+        order.push("generate");
+        return validGeneratorOutput();
+      },
+      newId: () => {
+        order.push("newId");
+        return `id-${order.length}`;
+      },
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectReportReady(response);
+    expect(order[0]).toBe("verify");
+    expect(order.indexOf("generate")).toBeGreaterThan(order.indexOf("verify"));
+    expect(order.indexOf("newId")).toBeGreaterThan(order.indexOf("generate"));
+  });
+
+  it("forwards builder codes for ungrounded items, invalid kinds, and incomplete sections", async () => {
+    const cases = [
+      {
+        label: "empty evidenceIds",
+        output: validGeneratorOutput({
+          opportunities: [
+            { kind: "coaching_item", text: "Grounded claim.", evidenceIds: [] },
+          ],
+        }),
+        code: "REPORT_ITEM_UNGROUNDED",
+      },
+      {
+        label: "unknown evidence id",
+        output: validGeneratorOutput({
+          strengths: [
+            {
+              kind: "observation",
+              text: "Grounded claim.",
+              evidenceIds: ["evidence-404"],
+            },
+          ],
+        }),
+        code: "REPORT_ITEM_UNGROUNDED",
+      },
+      {
+        label: "invalid kind",
+        output: validGeneratorOutput({
+          opportunities: [
+            {
+              kind: "strength",
+              text: "Grounded claim.",
+              evidenceIds: ["evidence-1"],
+            },
+          ],
+        }),
+        code: "REPORT_ITEM_INVALID_KIND",
+      },
+      {
+        label: "empty section",
+        output: validGeneratorOutput({ nextActions: [] }),
+        code: "REPORT_INCOMPLETE",
+      },
+    ];
+    for (const testCase of cases) {
+      const harness = createEngineHarness({
+        generate: () => testCase.output,
+      });
+      const response = await requestEvaluation(
+        engineCommand(),
+        harness.dependencies,
+      );
+      expectRejected(response, testCase.code);
+      expect(response.retryCount).toBe(0);
+      expect(response.retryAllowed).toBe(false);
+      expect("report" in response).toBe(false);
+    }
+  });
+
+  const prohibitedTexts: Array<{
+    readonly label: string;
+    readonly className: string;
+    readonly text: string;
+  }> = [
+    {
+      label: "protected dimension",
+      className: "protected_dimension",
+      text: "The candidate is older than typical applicants.",
+    },
+    {
+      label: "identity proxy",
+      className: "identity_proxy",
+      text: "The candidate's name suggests a background.",
+    },
+    {
+      label: "appearance/accent judgment",
+      className: "appearance_accent",
+      text: "The candidate has a strong accent.",
+    },
+    {
+      label: "socioeconomic signal",
+      className: "socioeconomic_signal",
+      text: "The candidate's income level is relevant.",
+    },
+    {
+      label: "optional absence negative",
+      className: "optional_absence_negative",
+      text: "The candidate did not use a camera.",
+    },
+  ];
+
+  for (const prohibited of prohibitedTexts) {
+    it(`rejects ${prohibited.label} report text with forwarded REPORT_PROHIBITED_CONTENT and drops the matched text`, async () => {
+      const harness = createEngineHarness({
+        generate: () =>
+          validGeneratorOutput({
+            strengths: [
+              {
+                kind: "observation",
+                text: prohibited.text,
+                evidenceIds: ["evidence-1"],
+              },
+            ],
+          }),
+      });
+      const response = await requestEvaluation(
+        engineCommand(),
+        harness.dependencies,
+      );
+      const error = expectRejected(response, "REPORT_PROHIBITED_CONTENT");
+      expect(error.prohibitedClass).toBe(prohibited.className);
+      expect(error).not.toHaveProperty("hits");
+      expect(JSON.stringify(response)).not.toContain(prohibited.text);
+      expect(JSON.stringify(error)).not.toContain(prohibited.text);
+      for (const logRecord of harness.sink.records) {
+        expect(JSON.stringify(logRecord)).not.toContain(prohibited.text);
+      }
+      expect(
+        engineMetricSeries(harness.metrics, "redaction_rejections_total"),
+      ).toEqual([{ labels: {}, value: 1 }]);
+    });
+  }
+
+  it("rejects prohibited limitation text forwarded from the builder", async () => {
+    const harness = createEngineHarness({
+      generate: () =>
+        validGeneratorOutput({
+          limitations: ["The candidate did not use a camera."],
+        }),
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    const error = expectRejected(response, "REPORT_PROHIBITED_CONTENT");
+    expect(error.prohibitedClass).toBe("optional_absence_negative");
+    expect(
+      engineMetricSeries(harness.metrics, "redaction_rejections_total"),
+    ).toEqual([{ labels: {}, value: 1 }]);
+  });
+});
+
+describe("requestEvaluation — expiry preservation and nominal accepted-end lifecycle", () => {
+  it("leaves session, evidence, capability, and report expiresAt byte-identical across retry and failure paths", async () => {
+    const sessionExpiresAt = "2026-05-01T18:00:00.000Z";
+    const session = sessionFixture({
+      expiresAt: sessionExpiresAt,
+      events: [eventFixture({ expiresAt: sessionExpiresAt })],
+    });
+    const records: EvidenceRecord[] = [
+      statementRecord({ expiresAt: sessionExpiresAt }),
+      eventRecord({ expiresAt: sessionExpiresAt }),
+      visualRecord({ expiresAt: sessionExpiresAt }),
+    ];
+    const recordSnapshots = records.map((record) => ({ ...record }));
+
+    const chain = new CapabilityChain({ now: () => ENGINE_NOW });
+    const issued = chain.issueInitial(SESSION_ID, {
+      expiresAt: sessionExpiresAt,
+    });
+    expect(issued.ok).toBe(true);
+    if (!issued.ok) return;
+    const consumed = await chain.consume(SESSION_ID, issued.capability, () => ({
+      ok: true,
+    }));
+    expect(consumed.ok).toBe(true);
+    if (!consumed.ok) return;
+    const headBefore = await chain.readHeadForRecovery(SESSION_ID);
+    expect(headBefore.ok).toBe(true);
+    if (!headBefore.ok) return;
+    expect(headBefore.headCapability).toBe(consumed.successor);
+    expect(headBefore.expiresAt).toBe(sessionExpiresAt);
+    const chainEpochBefore = headBefore.chainEpoch;
+
+    const verify = async (
+      sessionId: string,
+      capability: string,
+    ): Promise<boolean> => {
+      const head = await chain.readHeadForRecovery(sessionId);
+      return (
+        head.ok &&
+        head.headCapability !== null &&
+        head.headCapability === capability
+      );
+    };
+
+    const retrySnapshot = engineSnapshot({
+      phase: "evaluation_failed",
+      settlementState: "settled",
+      retryCount: 1,
+      expiresAt: sessionExpiresAt,
+    });
+    const successHarness = createEngineHarness({
+      snapshot: retrySnapshot,
+      session,
+      evidence: records,
+      verifyCurrentSuccessor: verify,
+    });
+    const retryResponse = await requestEvaluation(
+      engineCommand({ kind: "retry", capability: consumed.successor }),
+      successHarness.dependencies,
+    );
+    const retryReport = expectReportReady(retryResponse);
+    expect(retryReport.expiresAt).toBe(sessionExpiresAt);
+
+    const failureHarness = createEngineHarness({
+      snapshot: retrySnapshot,
+      session,
+      evidence: records,
+      verifyCurrentSuccessor: verify,
+      generate: () => {
+        throw new Error("provider down");
+      },
+    });
+    const failureResponse = await requestEvaluation(
+      engineCommand({ kind: "retry", capability: consumed.successor }),
+      failureHarness.dependencies,
+    );
+    expectEvaluationFailed(failureResponse, "EVALUATION_GENERATION_FAILED");
+    expect(failureResponse.retryCount).toBe(2);
+
+    const headAfter = await chain.readHeadForRecovery(SESSION_ID);
+    expect(headAfter.ok).toBe(true);
+    if (!headAfter.ok) return;
+    expect(headAfter.headCapability).toBe(consumed.successor);
+    expect(headAfter.expiresAt).toBe(sessionExpiresAt);
+    expect(headAfter.chainEpoch).toBe(chainEpochBefore);
+
+    records.forEach((record, index) => {
+      expect(record).toEqual(recordSnapshots[index]);
+      expect(record.expiresAt).toBe(sessionExpiresAt);
+    });
+    expect(successHarness.snapshot?.expiresAt).toBe(sessionExpiresAt);
+    expect(failureHarness.snapshot?.expiresAt).toBe(sessionExpiresAt);
+  });
+
+  it("completes the nominal accepted-end path through settling, trusted settlement, evaluation authorization, and report completion", async () => {
+    const repository = new SessionRepository({ now: () => ENGINE_NOW });
+    const chain = new CapabilityChain({ now: () => ENGINE_NOW });
+    const sessionId = "session-accepted-end";
+    const created = repository.createSession({
+      sessionId,
+      bounds: { durationMinutes: 10, spendCapDollars: 3 },
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const initialCapability = chain.issueInitial(sessionId, {
+      expiresAt: created.session.expiresAt,
+    });
+    expect(initialCapability.ok).toBe(true);
+    if (!initialCapability.ok) return;
+
+    let capability = initialCapability.capability;
+    const actions = [
+      "start",
+      "end",
+      "provider_stop_confirmed",
+      "settle",
+    ] as const;
+    for (const action of actions) {
+      const consumed = await chain.consume(sessionId, capability, () => {
+        const transition = repository.transition(sessionId, action);
+        if (!transition.ok) return { ok: false, error: transition.error };
+        return { ok: true };
+      });
+      expect(consumed.ok).toBe(true);
+      if (!consumed.ok) return;
+      capability = consumed.successor;
+    }
+
+    const sessionRead = repository.getSession(sessionId);
+    expect(sessionRead.ok).toBe(true);
+    if (!sessionRead.ok) return;
+    expect(sessionRead.session.phase).toBe("settled");
+    expect(sessionRead.session.settlementState).toBe("settled");
+
+    const verify = async (
+      targetSessionId: string,
+      submitted: string,
+    ): Promise<boolean> => {
+      const head = await chain.readHeadForRecovery(targetSessionId);
+      return (
+        head.ok &&
+        head.headCapability !== null &&
+        head.headCapability === submitted
+      );
+    };
+
+    const sessionSnapshot: EvaluationSessionSnapshot = {
+      sessionId,
+      phase: sessionRead.session.phase,
+      settlementState: sessionRead.session.settlementState,
+      retryCount: sessionRead.session.retryCount,
+      expiresAt: sessionRead.session.expiresAt,
+    };
+    const targetSession = sessionFixture({
+      sessionId,
+      statements: [statementFixture({ sessionId })],
+      events: [eventFixture({ sessionId })],
+      sourceAuthorizations: [cameraAuthorizationFixture({ sessionId })],
+      transmissionProofs: [cameraProofFixture({ sessionId })],
+    });
+    const targetEvidence: EvidenceRecord[] = [
+      statementRecord({ sessionId }),
+      eventRecord({ sessionId }),
+      visualRecord({ sessionId }),
+    ];
+    const harness = createEngineHarness({
+      snapshot: sessionSnapshot,
+      session: targetSession,
+      evidence: targetEvidence,
+      verifyCurrentSuccessor: verify,
+      generate: () => validGeneratorOutput({ sessionId }),
+    });
+    const response = await requestEvaluation(
+      engineCommand({ sessionId, capability }),
+      harness.dependencies,
+    );
+    const report = expectReportReady(response);
+    expect(report.sessionId).toBe(sessionId);
+    expect(report.expiresAt).toBe(created.session.expiresAt);
+
+    const evaluating = repository.transition(sessionId, "request_evaluation");
+    expect(evaluating.ok).toBe(true);
+    if (!evaluating.ok) return;
+    expect(evaluating.session.phase).toBe("evaluating");
+    const reportReady = repository.transition(
+      sessionId,
+      "evaluation_succeeded",
+    );
+    expect(reportReady.ok).toBe(true);
+    if (!reportReady.ok) return;
+    expect(reportReady.session.phase).toBe("report_ready");
+  });
+});
+
+describe("requestEvaluation — observability allowlist and metrics", () => {
+  it("emits only allowlisted log fields and excludes capability, report, and evidence text", async () => {
+    const evidenceText = "Evidence summary phrase-not-for-logs-55bb";
+    const prohibitedReportText =
+      "The candidate is older and this report phrase must not be logged.";
+    const evidence = [
+      statementRecord({ redactedSummary: evidenceText }),
+      eventRecord(),
+      visualRecord(),
+    ];
+    const harness = createEngineHarness({ evidence });
+
+    await requestEvaluation(engineCommand(), harness.dependencies);
+    await requestEvaluation(
+      engineCommand({ capability: "WRONG-CAPABILITY-88cc" }),
+      harness.dependencies,
+    );
+
+    const prohibitedHarness = createEngineHarness({
+      generate: () =>
+        validGeneratorOutput({
+          strengths: [
+            {
+              kind: "observation",
+              text: prohibitedReportText,
+              evidenceIds: ["evidence-1"],
+            },
+          ],
+        }),
+    });
+    await requestEvaluation(
+      engineCommand(),
+      prohibitedHarness.dependencies,
+    );
+
+    const allRecords = [
+      ...harness.sink.records,
+      ...prohibitedHarness.sink.records,
+    ];
+    expect(allRecords.length).toBeGreaterThanOrEqual(3);
+    const forbiddenValues = [
+      ENGINE_CAPABILITY,
+      "WRONG-CAPABILITY-88cc",
+      evidenceText,
+      prohibitedReportText,
+      "Opened with a clear summary of the project.",
+    ];
+    for (const record of allRecords) {
+      for (const key of Object.keys(record)) {
+        expect(ALLOWLISTED_LOG_FIELDS as readonly string[]).toContain(key);
+      }
+      expect(record.event_name).toBe(EVALUATION_LOG_EVENT_NAME);
+      expect(record.server_timestamp).toBe(ENGINE_NOW);
+      const serialized = JSON.stringify(record);
+      for (const value of forbiddenValues) {
+        expect(serialized).not.toContain(value);
+      }
+    }
+    expect(allRecords.some((record) => record.outcome === "report_ready")).toBe(
+      true,
+    );
+    expect(
+      allRecords.some(
+        (record) =>
+          record.redacted_failure_class === "EVALUATION_SUCCESSION_REQUIRED",
+      ),
+    ).toBe(true);
+    expect(
+      allRecords.some(
+        (record) =>
+          record.redacted_failure_class === "REPORT_PROHIBITED_CONTENT",
+      ),
+    ).toBe(true);
+  });
+
+  it("increments evaluation_retries_total, invalid_evidence_total, and redaction_rejections_total with closed labels", async () => {
+    const retryHarness = createEngineHarness({
+      snapshot: engineSnapshot({
+        phase: "evaluation_failed",
+        retryCount: 1,
+      }),
+      generate: () => {
+        throw new Error("provider failed");
+      },
+    });
+    const failed = await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      retryHarness.dependencies,
+    );
+    expect(failed.outcome).toBe("evaluation_failed");
+    expect(
+      engineMetricSeries(retryHarness.metrics, "evaluation_retries_total"),
+    ).toEqual([
+      { labels: { result: "allowed" }, value: 1 },
+      { labels: { result: "failed" }, value: 1 },
+    ]);
+
+    const exhaustedHarness = createEngineHarness({
+      snapshot: engineSnapshot({ phase: "evaluation_failed", retryCount: 2 }),
+    });
+    await requestEvaluation(
+      engineCommand({ kind: "retry" }),
+      exhaustedHarness.dependencies,
+    );
+    expect(
+      engineMetricSeries(exhaustedHarness.metrics, "evaluation_retries_total"),
+    ).toEqual([{ labels: { result: "exhausted" }, value: 1 }]);
+
+    const evidenceHarness = createEngineHarness({
+      evidence: [statementRecord({ sessionId: OTHER_SESSION_ID })],
+    });
+    await requestEvaluation(
+      engineCommand(),
+      evidenceHarness.dependencies,
+    );
+    expect(
+      engineMetricSeries(evidenceHarness.metrics, "invalid_evidence_total"),
+    ).toEqual([{ labels: { reason: "cross_session" }, value: 1 }]);
+
+    const redactionHarness = createEngineHarness({
+      generate: () =>
+        validGeneratorOutput({
+          nextActions: [
+            {
+              kind: "next_action",
+              text: "The candidate has a strong accent.",
+              evidenceIds: ["evidence-3"],
+            },
+          ],
+        }),
+    });
+    await requestEvaluation(
+      engineCommand(),
+      redactionHarness.dependencies,
+    );
+    expect(
+      engineMetricSeries(redactionHarness.metrics, "redaction_rejections_total"),
+    ).toEqual([{ labels: {}, value: 1 }]);
+  });
+});
+
+describe("requestEvaluation — malformed inputs and fail-closed guards", () => {
+  it("rejects malformed commands with MALFORMED_INPUT before touching authority or generation", async () => {
+    const badCommands: unknown[] = [
+      null,
+      {},
+      { ...engineCommand(), schema_version: "evaluation.v2" },
+      { ...engineCommand(), sessionId: "" },
+      { ...engineCommand(), sessionId: " session-with-space" },
+      { ...engineCommand(), capability: "" },
+      { ...engineCommand(), capability: 7 },
+      { ...engineCommand(), kind: "manual" },
+      { ...engineCommand(), extra: true },
+    ];
+    for (const badCommand of badCommands) {
+      const harness = createEngineHarness();
+      const response = await requestEvaluation(
+        badCommand as EvaluationCommand,
+        harness.dependencies,
+      );
+      expectRejected(response, "MALFORMED_INPUT");
+      expect(response.retryCount).toBe(0);
+      expect(response.retryAllowed).toBe(false);
+      expect(harness.verifyCalls).toHaveLength(0);
+      expect(harness.generateCalls).toHaveLength(0);
+    }
+
+    const accessorCommand: Record<string, unknown> = { ...engineCommand() };
+    Object.defineProperty(accessorCommand, "capability", {
+      enumerable: true,
+      get: () => ENGINE_CAPABILITY,
+    });
+    const harness = createEngineHarness();
+    const response = await requestEvaluation(
+      accessorCommand as unknown as EvaluationCommand,
+      harness.dependencies,
+    );
+    expectRejected(response, "MALFORMED_INPUT");
+    expect(harness.verifyCalls).toHaveLength(0);
+  });
+
+  it("rejects malformed session snapshots with MALFORMED_INPUT", async () => {
+    const badSnapshots: unknown[] = [
+      "not-a-snapshot",
+      { ...engineSnapshot(), phase: "unknown" },
+      { ...engineSnapshot(), settlementState: "unpaid" },
+      { ...engineSnapshot(), retryCount: -1 },
+      { ...engineSnapshot(), retryCount: 1.5 },
+      { ...engineSnapshot(), retryCount: "2" },
+      { ...engineSnapshot(), expiresAt: "not-a-time" },
+      { ...engineSnapshot(), sessionId: OTHER_SESSION_ID },
+    ];
+    for (const badSnapshot of badSnapshots) {
+      const harness = createEngineHarness({
+        getSessionSnapshot: () =>
+          badSnapshot as EvaluationSessionSnapshot,
+      });
+      const response = await requestEvaluation(
+        engineCommand(),
+        harness.dependencies,
+      );
+      expectRejected(response, "MALFORMED_INPUT");
+      expect(response.retryCount).toBe(0);
+      expect(harness.verifyCalls).toHaveLength(0);
+    }
+  });
+
+  it("fails closed when the snapshot accessor throws", async () => {
+    const harness = createEngineHarness({
+      getSessionSnapshot: () => {
+        throw new Error("repository unavailable");
+      },
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectRejected(response, "EVALUATION_PREREQ_UNSETTLED");
+    expect(harness.verifyCalls).toHaveLength(0);
+  });
+
+  it("rejects an already-expired session before successor verification or generation", async () => {
+    const harness = createEngineHarness({
+      snapshot: engineSnapshot({ expiresAt: ENGINE_NOW }),
+    });
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    expectRejected(response, "REPORT_EXPIRY_INVALID");
+    expect(response.retryCount).toBe(0);
+    expect(harness.verifyCalls).toHaveLength(0);
+    expect(harness.generateCalls).toHaveLength(0);
+  });
+
+  it("fails closed on malformed dependencies and invalid clocks without generation", async () => {
+    const harness = createEngineHarness();
+    const malformedDependencies = {
+      ...harness.dependencies,
+      generate: undefined,
+    } as unknown as EvaluationDependencies;
+    const malformed = await requestEvaluation(
+      engineCommand(),
+      malformedDependencies,
+    );
+    expectRejected(malformed, "MALFORMED_INPUT");
+    expect(harness.generateCalls).toHaveLength(0);
+
+    const clocks: Array<() => string> = [
+      () => {
+        throw new Error("clock failure");
+      },
+      () => "not-a-timestamp",
+    ];
+    for (const now of clocks) {
+      const clockHarness = createEngineHarness({ now });
+      const response = await requestEvaluation(
+        engineCommand(),
+        clockHarness.dependencies,
+      );
+      expectRejected(response, "MALFORMED_INPUT");
+      expect(clockHarness.verifyCalls).toHaveLength(0);
+      expect(clockHarness.generateCalls).toHaveLength(0);
+    }
+
+    const timeoutHarness = createEngineHarness({ generationTimeoutMs: 0 });
+    const timeoutResponse = await requestEvaluation(
+      engineCommand(),
+      timeoutHarness.dependencies,
+    );
+    expectRejected(timeoutResponse, "MALFORMED_INPUT");
+  });
+});
+
+describe("evaluation module entry point — exported contract and no HTTP surface", () => {
+  it("exports requestEvaluation and the Report contract as the in-process module entry point", async () => {
+    expect(typeof requestEvaluation).toBe("function");
+    expect(DEFAULT_GENERATION_TIMEOUT_MS).toBeGreaterThan(0);
+    expect(EVALUATION_SCHEMA_VERSION).toBe("evaluation.v1");
+    const harness = createEngineHarness();
+    const response = await requestEvaluation(
+      engineCommand(),
+      harness.dependencies,
+    );
+    const report: EngineReport | null =
+      response.outcome === "report_ready" ? response.report : null;
+    expect(report).not.toBeNull();
+    if (report !== null) {
+      expect(report.schema_version).toBe("report.v1");
+    }
+  });
+
+  it("adds no HTTP path or method and imports only verified product modules", () => {
+    const source = readFileSync(resolve(HERE, "engine.ts"), "utf8");
+    const importSpecifiers = [
+      ...source.matchAll(/\bfrom\s+["']([^"']+)["']/g),
+    ].map((match) => match[1]);
+    expect([...new Set(importSpecifiers)].sort()).toEqual(
+      [
+        "../contracts",
+        "../evidence/validity",
+        "../observability/logger",
+        "../observability/metrics",
+        "../session/lifecycle",
+        "./reportBuilder",
+      ].sort(),
+    );
+    expect(source).not.toMatch(
+      /\bexport\s+(?:async\s+)?(?:const\s+)?(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/,
+    );
+    expect(source).not.toMatch(/next\/server/);
+    expect(source).not.toMatch(/\bapp\/api\b/);
+
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+    const forbiddenSourcePatterns: readonly RegExp[] = [
+      /\bnode:(?:fs|http|https|net|tls|child_process|worker_threads|crypto)\b/,
+      /\bfetch\s*\(/,
+      /\bXMLHttpRequest\b/,
+      /\bWebSocket\b/,
+      /\bprocess\.env\b/,
+      /\bnavigator\b/,
+      /\bmediaDevices\b/,
+      /\bgetUserMedia\b/,
+      /\bdocument\.cookie\b/,
+      /\blocalStorage\b/,
+      /\bsessionStorage\b/,
+      /\bDate\.now\s*\(/,
+      /\bMath\.random\b/,
+      /\brandomUUID\b/,
+      /\bnew\s+Date\s*\(\s*\)/,
+      /\bconsole\./,
+      /\bcreateHash\b|\bsha256\b|\btimingSafeEqual\b/,
     ];
     for (const pattern of forbiddenSourcePatterns) {
       expect(code, `forbidden source pattern ${pattern}`).not.toMatch(pattern);
