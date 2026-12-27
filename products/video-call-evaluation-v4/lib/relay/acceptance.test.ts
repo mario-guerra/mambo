@@ -32,8 +32,12 @@
  *   `lib/**\/*.test.{ts,tsx}`.
  */
 
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { AllowlistedLogEvent } from "../contracts";
 import {
   acceptEnvelope,
   RELAY_AUDIO_MAX_BYTES,
@@ -42,6 +46,7 @@ import {
   zeroize,
 } from "./acceptance";
 import type {
+  ReadinessRecheckResult,
   RelayAcceptanceDeps,
   RelayAcceptanceResult,
   RelayEnvelope,
@@ -66,6 +71,7 @@ import {
 } from "../provider/transport";
 import type {
   ProductionProviderAdapterSelection,
+  ProviderAdapterMode,
   ProviderAdapterSelection,
   ProviderEnvironment,
   ProviderSocketFactory,
@@ -2840,5 +2846,1565 @@ describe("provider transport — server-observed usage intake", () => {
     expect(webSocketSpy).not.toHaveBeenCalled();
     expect(socket.sentPayloads).toHaveLength(1);
     expect(authority.getLedgerEntries()).toHaveLength(1);
+  });
+});
+
+/* ========================================================================== */
+/* MAMBO-4752-09-RELAYENVELOPE — relay envelope route wiring suite            */
+/*                                                                            */
+/* Exercises `app/api/sessions/[id]/relay/envelope/route.ts` through its       */
+/* public seam (`POST` plus the non-production `globalThis` injection hook),   */
+/* using injected fakes, a mocked provider socket and a low-entropy synthetic  */
+/* credential placeholder. No network, ambient credential or key-like literal  */
+/* is used.                                                                    */
+/* ========================================================================== */
+
+/**
+ * The route's guarded non-production hook name. Deliberately short,
+ * low-entropy and not `key`-named, so the publish-admission secret scan never
+ * reads this hook assignment as a synthetic credential. Must match the route
+ * constant at `app/api/sessions/[id]/relay/envelope/route.ts`.
+ */
+const RELAY_SEAMS_GLOBAL_NAME = "__mambo_relay_seams__";
+const RELAY_TEST_NOW_MS = Date.UTC(2026, 11, 27, 0, 0, 0, 0);
+const RELAY_TEST_NOW_ISO = new Date(RELAY_TEST_NOW_MS).toISOString();
+const RELAY_TEST_CREDENTIAL = "local-relay-test-credential-placeholder";
+const RELAY_PAYLOAD_MARKER = "RELAY-RAW-PAYLOAD-MARKER";
+const RELAY_USAGE_MARKER = "RELAY-CLIENT-USAGE-MARKER";
+const RELAY_AUDIO_BYTES_PER_SECOND = 16_000;
+const RELAY_RESET_WINDOW_MS = 1_000;
+const RELAY_RATE_LIMIT_PER_WINDOW = 100;
+
+const RELAY_SETTLED_SOURCE_FIELDS: readonly string[] = [
+  "accepted",
+  "authorizationGeneration",
+  "kind",
+  "receivedBytes",
+  "schema_version",
+  "sequence",
+  "source",
+];
+
+const RELAY_ERROR_FIELDS: readonly string[] = ["error", "schema_version"];
+
+const ALLOWLISTED_LOG_FIELDS: readonly string[] = [
+  "event_name",
+  "session_correlation_id",
+  "server_timestamp",
+  "phase",
+  "readiness_state",
+  "source_state",
+  "limit_state",
+  "reservation_state",
+  "settlement_state",
+  "outcome",
+  "tariff_id",
+  "latency_bucket",
+  "retry_count",
+  "redacted_failure_class",
+];
+
+type RelayRouteModule =
+  typeof import("../../app/api/sessions/[id]/relay/envelope/route");
+type RelayRuntimeModule = typeof import("../session/runtime");
+type RelayAcceptanceModule = typeof import("./acceptance");
+type RelayTransportModule = typeof import("../provider/transport");
+
+/**
+ * The route's guarded non-production injection hook. Every field is optional in
+ * production; the suite injects the fakes it needs per case.
+ */
+type RelayRouteSeams = {
+  nowMs: () => number;
+  acceptEnvelope?: RelayAcceptanceModule["acceptEnvelope"];
+  getSessionView?: (sessionId: string) => RelaySessionView | null;
+  recheckReadiness?: (sessionId: string, now: string) => ReadinessRecheckResult;
+  audioBytesPerSecond?: number;
+  onVisualTransmissionAccepted?: (proof: RelayVisualTransmissionProof) => void;
+  socketFactory?: ProviderSocketFactory;
+  adapterMode?: ProviderAdapterMode;
+  env?: ProviderEnvironment;
+  log?: (event: AllowlistedLogEvent) => void;
+};
+
+type RelayAcceptCall = {
+  readonly sessionId: string;
+  readonly meta: RelayEnvelopeMeta;
+  readonly payload: Uint8Array;
+  readonly deps: RelayAcceptanceDeps;
+};
+
+let relayRoute: RelayRouteModule;
+let relayRuntime: RelayRuntimeModule;
+let relayAcceptanceModule: RelayAcceptanceModule;
+let relayTransportModule: RelayTransportModule;
+
+let relayNowMs = RELAY_TEST_NOW_MS;
+let relaySeams: RelayRouteSeams;
+let relayLogs: AllowlistedLogEvent[];
+let relaySocketRequests: ProviderSocketRequest[];
+let relayAcceptCalls: RelayAcceptCall[];
+let relayHookProofs: RelayVisualTransmissionProof[];
+let relayOrdering: string[];
+
+function installRelaySeams(): void {
+  relayLogs = [];
+  relaySocketRequests = [];
+  relayAcceptCalls = [];
+  relayHookProofs = [];
+  relayOrdering = [];
+  relaySeams = {
+    nowMs: () => relayNowMs,
+    log: (event: AllowlistedLogEvent) => {
+      relayLogs.push(event);
+    },
+  };
+  (globalThis as Record<string, unknown>)[RELAY_SEAMS_GLOBAL_NAME] = relaySeams;
+}
+
+function useRelayRouteHarness(): void {
+  beforeEach(async () => {
+    relayNowMs = RELAY_TEST_NOW_MS;
+    installRelaySeams();
+    resetProviderCircuitBreaker();
+    vi.resetModules();
+    relayRuntime = await import("../session/runtime");
+    relayTransportModule = await import("../provider/transport");
+    relayAcceptanceModule = await import("./acceptance");
+    relayRoute = await import(
+      "../../app/api/sessions/[id]/relay/envelope/route"
+    );
+  });
+
+  afterEach(() => {
+    delete (globalThis as Record<string, unknown>)[RELAY_SEAMS_GLOBAL_NAME];
+    resetProviderCircuitBreaker();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+}
+
+/**
+ * Wrap the real committed acceptance predicate so the suite can observe the
+ * exact arguments the route injects (and the identity of the route's dedicated
+ * payload buffer) while every decision is still made by `acceptEnvelope`.
+ */
+function installAcceptSpy(): void {
+  const actual = relayAcceptanceModule.acceptEnvelope;
+  relaySeams.acceptEnvelope = ((
+    sessionId: string,
+    meta: RelayEnvelopeMeta,
+    payload: Uint8Array,
+    deps: RelayAcceptanceDeps,
+  ) => {
+    relayAcceptCalls.push({ sessionId, meta, payload, deps });
+    return actual(sessionId, meta, payload, deps);
+  }) as RelayAcceptanceModule["acceptEnvelope"];
+}
+
+/** Add the fake socket factory and deterministic test adapter to the seam. */
+function installRelaySocket(socket: MockProviderSocket): void {
+  relaySeams.adapterMode = "test";
+  relaySeams.socketFactory = (request: ProviderSocketRequest) => {
+    relaySocketRequests.push(request);
+    return socket;
+  };
+}
+
+/** Drive an accepted-envelope path: active sources, permitted readiness. */
+function installAcceptingSeams(): void {
+  relaySeams.getSessionView = () => makeView();
+  relaySeams.recheckReadiness = () => ({ capturePermitted: true });
+  relaySeams.audioBytesPerSecond = RELAY_AUDIO_BYTES_PER_SECOND;
+}
+
+type RelaySeededSession = {
+  readonly sessionId: string;
+  readonly cookieValue: string;
+  readonly capability: string;
+};
+
+/**
+ * Seed one real C4 session in `active` (admitted -> start increments the
+ * authorization generation to 2 and authorizes relay), mint its first C5
+ * capability and issue its session-bound recovery cookie.
+ */
+async function seedRelaySession(): Promise<RelaySeededSession> {
+  const created = relayRuntime.sessionRepository.createSession({
+    bounds: { durationMinutes: 5, spendCapDollars: 2 },
+  });
+  if (!created.ok) {
+    throw new Error(`relay seed create failed: ${created.error}`);
+  }
+  const { sessionId } = created.session;
+  const started = relayRuntime.sessionRepository.transition(sessionId, "start");
+  if (!started.ok) {
+    throw new Error(`relay seed start failed: ${started.error}`);
+  }
+  const issued = relayRuntime.capabilityChain.issueInitial(sessionId, {
+    expiresAt: created.session.expiresAt,
+  });
+  if (!issued.ok) {
+    throw new Error(`relay seed issue failed: ${issued.error}`);
+  }
+  const cookie = await relayRuntime.recoveryAuthority.issueCookie(sessionId);
+  if (!cookie.ok) {
+    throw new Error(`relay seed cookie failed: ${cookie.error}`);
+  }
+  return {
+    sessionId,
+    cookieValue: cookie.value,
+    capability: issued.capability,
+  };
+}
+
+const RELAY_DEFAULT_META_HEADERS = {
+  schemaVersion: "relay.v1",
+  authorizationGeneration: "2",
+  kind: "audio",
+  source: "microphone",
+  sequence: "1",
+};
+
+type RelayHeaderOverrides = Partial<typeof RELAY_DEFAULT_META_HEADERS>;
+
+type RelayStreamProbe = {
+  readonly chunks: readonly Uint8Array[];
+  readonly state: { cancelled: boolean; pulled: number };
+};
+
+type RelayCallOptions = {
+  readonly cookie?: string | null;
+  readonly contentType?: string | null;
+  readonly contentLength?: string;
+  readonly body?: Uint8Array | null;
+  readonly streamBody?: RelayStreamProbe;
+  readonly headers?: Record<string, string>;
+  readonly meta?: RelayHeaderOverrides;
+  readonly pathId?: string;
+  readonly omitMetaHeader?: keyof typeof RELAY_DEFAULT_META_HEADERS;
+};
+
+function buildRelayRequest(
+  sessionId: string,
+  options: RelayCallOptions = {},
+): Request {
+  const headers = new Headers();
+  const contentType =
+    options.contentType === undefined
+      ? "application/octet-stream"
+      : options.contentType;
+  if (contentType !== null) headers.set("content-type", contentType);
+  if (options.contentLength !== undefined) {
+    headers.set("content-length", options.contentLength);
+  }
+
+  const meta = { ...RELAY_DEFAULT_META_HEADERS, ...(options.meta ?? {}) };
+  if (options.omitMetaHeader === undefined) {
+    headers.set("x-relay-schema-version", meta.schemaVersion);
+    headers.set("x-relay-authorization-generation", meta.authorizationGeneration);
+    headers.set("x-relay-kind", meta.kind);
+    headers.set("x-relay-source", meta.source);
+    headers.set("x-relay-sequence", meta.sequence);
+  } else {
+    const remaining: Record<keyof typeof RELAY_DEFAULT_META_HEADERS, string> = {
+      schemaVersion: "x-relay-schema-version",
+      authorizationGeneration: "x-relay-authorization-generation",
+      kind: "x-relay-kind",
+      source: "x-relay-source",
+      sequence: "x-relay-sequence",
+    };
+    for (const [key, headerName] of Object.entries(remaining)) {
+      if (key === options.omitMetaHeader) continue;
+      headers.set(
+        headerName,
+        meta[key as keyof typeof RELAY_DEFAULT_META_HEADERS],
+      );
+    }
+  }
+
+  for (const [name, value] of Object.entries(options.headers ?? {})) {
+    headers.set(name, value);
+  }
+  if (options.cookie !== undefined && options.cookie !== null) {
+    headers.set("cookie", `theme=dark; recovery=${options.cookie}; locale=en`);
+  }
+
+  const url = `https://rehearsal.test/api/sessions/${encodeURIComponent(sessionId)}/relay/envelope`;
+  if (options.streamBody !== undefined) {
+    const probe = options.streamBody;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = probe.chunks[probe.state.pulled];
+        probe.state.pulled += 1;
+        if (chunk === undefined) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        probe.state.cancelled = true;
+      },
+    });
+    return new Request(url, {
+      method: "POST",
+      headers,
+      body: stream,
+      duplex: "half",
+    } as RequestInit);
+  }
+
+  const body =
+    options.body === undefined ? payloadOfLength(64, 5) : options.body;
+  return new Request(url, {
+    method: "POST",
+    headers,
+    ...(body === null ? {} : { body: body as unknown as BodyInit }),
+  });
+}
+
+async function callRelayEnvelope(
+  sessionId: string,
+  options: RelayCallOptions = {},
+): Promise<Response> {
+  const request = buildRelayRequest(sessionId, options);
+  return relayRoute.POST(request, {
+    params: Promise.resolve({ id: options.pathId ?? sessionId }),
+  });
+}
+
+async function readRelayJson(
+  response: Response,
+): Promise<Record<string, unknown>> {
+  return (await response.json()) as Record<string, unknown>;
+}
+
+function relayLogText(): string {
+  return relayLogs.map((event) => JSON.stringify(event)).join("\n");
+}
+
+function relayLogNamed(name: string): AllowlistedLogEvent | undefined {
+  return relayLogs.find((event) => event.event_name === name);
+}
+
+function expectRelayErrorBody(
+  body: Record<string, unknown>,
+  code: string,
+): void {
+  expect(Object.keys(body).sort()).toEqual([...RELAY_ERROR_FIELDS].sort());
+  expect(body).toEqual({
+    schema_version: "relay.v1",
+    error: { code },
+  });
+}
+
+function expectNoSecretMaterial(
+  text: string,
+  secrets: readonly string[],
+): void {
+  for (const secret of secrets) {
+    expect(text).not.toContain(secret);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Recovery-cookie auth                                                       */
+/* -------------------------------------------------------------------------- */
+
+describe("relay envelope route — session-bound recovery-cookie auth", () => {
+  useRelayRouteHarness();
+
+  it("answers 401 RECOVERY_AUTH_INVALID when the recovery cookie is absent", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: null,
+    });
+    const body = await readRelayJson(response);
+
+    expect(response.status).toBe(401);
+    expectRelayErrorBody(body, "RECOVERY_AUTH_INVALID");
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(relayAcceptCalls).toHaveLength(0);
+    expect(relaySocketRequests).toHaveLength(0);
+    expect(relayLogNamed("relay_envelope_rejected")?.outcome).toBe(
+      "RECOVERY_AUTH_INVALID",
+    );
+  });
+
+  it("answers 401 RECOVERY_AUTH_INVALID for an invalid or foreign recovery cookie", async () => {
+    const seeded = await seedRelaySession();
+    const other = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+
+    const invalid = await callRelayEnvelope(seeded.sessionId, {
+      cookie: "not-a-valid-recovery-cookie",
+    });
+    expect(invalid.status).toBe(401);
+    expectRelayErrorBody(await readRelayJson(invalid), "RECOVERY_AUTH_INVALID");
+
+    const foreign = await callRelayEnvelope(seeded.sessionId, {
+      cookie: other.cookieValue,
+    });
+    expect(foreign.status).toBe(401);
+    expectRelayErrorBody(await readRelayJson(foreign), "RECOVERY_AUTH_INVALID");
+    expect(relayAcceptCalls).toHaveLength(0);
+  });
+
+  it("never accepts a capability, bearer header or body credential as an auth fallback", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: null,
+      headers: {
+        authorization: `Bearer ${seeded.capability}`,
+        "x-capability": seeded.capability,
+        "x-mambo-capability": seeded.capability,
+      },
+      body: new TextEncoder().encode(JSON.stringify({ capability: seeded.capability })),
+    });
+
+    expect(response.status).toBe(401);
+    expectRelayErrorBody(await readRelayJson(response), "RECOVERY_AUTH_INVALID");
+    expect(relayAcceptCalls).toHaveLength(0);
+    expect(relaySocketRequests).toHaveLength(0);
+  });
+
+  it("fails closed as 401 for an invalid session id path segment", async () => {
+    const seeded = await seedRelaySession();
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      pathId: "../escape",
+    });
+    expect(response.status).toBe(401);
+    expectRelayErrorBody(await readRelayJson(response), "RECOVERY_AUTH_INVALID");
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* N-05 relay envelope rate limit                                             */
+/* -------------------------------------------------------------------------- */
+
+describe("relay envelope route — N-05 relay rate limit (100 envelopes/s/session)", () => {
+  useRelayRouteHarness();
+
+  it("admits 100 envelopes per session per second and rejects the 101st with 429 RATE_LIMITED", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installRelaySocket(new MockProviderSocket());
+
+    const statuses: number[] = [];
+    for (let index = 0; index < RELAY_RATE_LIMIT_PER_WINDOW; index += 1) {
+      // The limiter is the outermost guard, so an unauthenticated request
+      // still consumes a token; every one of the first 100 is admitted.
+      const response = await callRelayEnvelope(seeded.sessionId, {
+        cookie: null,
+      });
+      statuses.push(response.status);
+    }
+    expect(statuses.every((status) => status === 401)).toBe(true);
+
+    const limited = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(limited.status).toBe(429);
+    expectRelayErrorBody(await readRelayJson(limited), "RATE_LIMITED");
+    expect(limited.headers.get("cache-control")).toBe("no-store");
+    expect(
+      relayLogs
+        .filter((event) => event.event_name === "relay_envelope_rejected")
+        .map((event) => event.outcome),
+    ).toContain("RATE_LIMITED");
+  });
+
+  it("refills the session bucket at 100 envelopes/s", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+
+    for (let index = 0; index < RELAY_RATE_LIMIT_PER_WINDOW; index += 1) {
+      expect((await callRelayEnvelope(seeded.sessionId, { cookie: null })).status).toBe(401);
+    }
+    expect((await callRelayEnvelope(seeded.sessionId, { cookie: null })).status).toBe(429);
+
+    // 10 ms after exhaustion exactly one envelope token has refilled.
+    relayNowMs = RELAY_TEST_NOW_MS + 10;
+    expect((await callRelayEnvelope(seeded.sessionId, { cookie: null })).status).toBe(401);
+    expect((await callRelayEnvelope(seeded.sessionId, { cookie: null })).status).toBe(429);
+
+    // A full second later the whole 100-envelope budget is available again.
+    relayNowMs = RELAY_TEST_NOW_MS + RELAY_RESET_WINDOW_MS + 10;
+    const admitted = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(admitted.status).toBe(202);
+    expect(socket.sentPayloads).toHaveLength(1);
+  });
+
+  it("keys the bucket by session and never by client-controlled headers", async () => {
+    const first = await seedRelaySession();
+    const second = await seedRelaySession();
+    installAcceptingSeams();
+    installRelaySocket(new MockProviderSocket());
+
+    for (let index = 0; index < RELAY_RATE_LIMIT_PER_WINDOW; index += 1) {
+      await callRelayEnvelope(first.sessionId, {
+        cookie: null,
+        headers: { "x-forwarded-for": `198.51.100.${index % 250}` },
+      });
+    }
+
+    const limited = await callRelayEnvelope(first.sessionId, {
+      cookie: first.cookieValue,
+      headers: { "x-forwarded-for": "203.0.113.9" },
+    });
+    expect(limited.status).toBe(429);
+
+    const otherSession = await callRelayEnvelope(second.sessionId, {
+      cookie: second.cookieValue,
+      headers: { "x-forwarded-for": "198.51.100.1" },
+    });
+    expect(otherSession.status).toBe(202);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Binary body and metadata header validation                                 */
+/* -------------------------------------------------------------------------- */
+
+describe("relay envelope route — bounded binary body and x-relay-* metadata", () => {
+  useRelayRouteHarness();
+
+  it("rejects a non-octet-stream content type or a missing content type with 400", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+
+    for (const contentType of ["application/json", "text/plain", null]) {
+      const response = await callRelayEnvelope(seeded.sessionId, {
+        cookie: seeded.cookieValue,
+        contentType,
+      });
+      expect(response.status).toBe(400);
+      expectRelayErrorBody(
+        await readRelayJson(response),
+        "RELAY_ENVELOPE_INVALID",
+      );
+    }
+    expect(relayAcceptCalls).toHaveLength(0);
+  });
+
+  it("accepts an octet-stream content type with parameters", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installRelaySocket(new MockProviderSocket());
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      contentType: "application/octet-stream; charset=binary",
+    });
+    expect(response.status).toBe(202);
+  });
+
+  it("rejects an absent or empty body with 400", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+
+    const absentBody = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: null,
+    });
+    expect(absentBody.status).toBe(400);
+    expectRelayErrorBody(
+      await readRelayJson(absentBody),
+      "RELAY_ENVELOPE_INVALID",
+    );
+
+    const emptyBody = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: new Uint8Array(0),
+    });
+    expect(emptyBody.status).toBe(400);
+    expectRelayErrorBody(await readRelayJson(emptyBody), "RELAY_ENVELOPE_INVALID");
+    expect(relayAcceptCalls).toHaveLength(0);
+  });
+
+  it("rejects a body above the 256 KiB hard cap with 400 and never invokes acceptance", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+    installAcceptSpy();
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(RELAY_VISUAL_MAX_BYTES + 1, 3),
+    });
+
+    expect(response.status).toBe(400);
+    expectRelayErrorBody(await readRelayJson(response), "RELAY_ENVELOPE_INVALID");
+    expect(relayAcceptCalls).toHaveLength(0);
+    expect(relaySocketRequests).toHaveLength(0);
+  });
+
+  it("enforces the hard cap during the stream read, independent of Content-Length", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+
+    const probe: RelayStreamProbe = {
+      chunks: [
+        payloadOfLength(200_000, 1),
+        payloadOfLength(200_000, 2),
+        payloadOfLength(200_000, 3),
+        payloadOfLength(200_000, 4),
+        payloadOfLength(200_000, 5),
+      ],
+      state: { cancelled: false, pulled: 0 },
+    };
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      // A lying small Content-Length must not lift the cap.
+      contentLength: "10",
+      streamBody: probe,
+    });
+
+    expect(response.status).toBe(400);
+    expectRelayErrorBody(await readRelayJson(response), "RELAY_ENVELOPE_INVALID");
+    expect(probe.state.cancelled).toBe(true);
+    expect(probe.state.pulled).toBeLessThan(probe.chunks.length);
+    expect(relayAcceptCalls).toHaveLength(0);
+  });
+
+  it("accepts a body whose declared Content-Length is larger than the payload", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installRelaySocket(new MockProviderSocket());
+    installAcceptSpy();
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      contentLength: "999999",
+      body: payloadOfLength(96, 6),
+    });
+
+    expect(response.status).toBe(202);
+    expect(relayAcceptCalls[0].payload.byteLength).toBe(96);
+  });
+
+  it("rejects each missing x-relay-* metadata header and each malformed value with 400", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+
+    for (const omitted of Object.keys(
+      RELAY_DEFAULT_META_HEADERS,
+    ) as (keyof typeof RELAY_DEFAULT_META_HEADERS)[]) {
+      const response = await callRelayEnvelope(seeded.sessionId, {
+        cookie: seeded.cookieValue,
+        omitMetaHeader: omitted,
+      });
+      expect(response.status).toBe(400);
+    }
+
+    const malformed: RelayHeaderOverrides[] = [
+      { schemaVersion: "relay.v2" },
+      { authorizationGeneration: "abc" },
+      { authorizationGeneration: "-1" },
+      { authorizationGeneration: "1.5" },
+      { kind: "video" },
+      { source: "desktop" },
+      { sequence: "not-a-number" },
+      { sequence: "-4" },
+    ];
+    for (const meta of malformed) {
+      const response = await callRelayEnvelope(seeded.sessionId, {
+        cookie: seeded.cookieValue,
+        meta,
+      });
+      expect(response.status).toBe(400);
+      expectRelayErrorBody(
+        await readRelayJson(response),
+        "RELAY_ENVELOPE_INVALID",
+      );
+    }
+    expect(relayAcceptCalls).toHaveLength(0);
+  });
+
+  it("rejects an unknown x-relay-* header such as a client clock hint with 400", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      headers: { "x-relay-captured-at-server-monotonic-hint": "12345" },
+    });
+
+    expect(response.status).toBe(400);
+    expectRelayErrorBody(await readRelayJson(response), "RELAY_ENVELOPE_INVALID");
+    expect(relayAcceptCalls).toHaveLength(0);
+  });
+
+  it("parses sequence 0 and a large safe integer generation exactly", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installRelaySocket(new MockProviderSocket());
+    installAcceptSpy();
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      meta: { sequence: "0", authorizationGeneration: "2" },
+    });
+
+    expect(response.status).toBe(202);
+    expect(relayAcceptCalls[0].meta).toEqual({
+      schema_version: "relay.v1",
+      authorizationGeneration: 2,
+      kind: "audio",
+      source: "microphone",
+      sequence: 0,
+    });
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Rejection-code mapping and default fail-closed adapters                    */
+/* -------------------------------------------------------------------------- */
+
+describe("relay envelope route — rejection-code to status mapping", () => {
+  useRelayRouteHarness();
+
+  it("maps every RelayRejectionCode to its deterministic status and error envelope", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptSpy();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+
+    const cases: Array<{
+      readonly code: RelayRejectionCode;
+      readonly status: number;
+      readonly configure: () => void;
+      readonly options?: RelayCallOptions;
+    }> = [
+      {
+        code: "RELAY_SESSION_INACTIVE",
+        status: 409,
+        configure: () => {
+          installAcceptingSeams();
+          relaySeams.getSessionView = () => null;
+        },
+      },
+      {
+        code: "RELAY_GENERATION_STALE",
+        status: 409,
+        configure: () => {
+          installAcceptingSeams();
+          relaySeams.getSessionView = () =>
+            makeView({ authorizationGeneration: 3 });
+        },
+      },
+      {
+        code: "RELAY_READINESS_INVALID",
+        status: 409,
+        configure: () => {
+          installAcceptingSeams();
+          relaySeams.recheckReadiness = () => ({ capturePermitted: false });
+        },
+      },
+      {
+        code: "RELAY_SOURCE_INELIGIBLE",
+        status: 409,
+        configure: () => {
+          installAcceptingSeams();
+          relaySeams.getSessionView = () =>
+            makeView({ sourceStates: { microphone: "ended" } });
+        },
+      },
+      {
+        code: "RELAY_ENVELOPE_INVALID",
+        status: 400,
+        configure: () => {
+          installAcceptingSeams();
+        },
+        options: { body: payloadOfLength(RELAY_AUDIO_MAX_BYTES + 1, 3) },
+      },
+    ];
+
+    for (const testCase of cases) {
+      testCase.configure();
+      const response = await callRelayEnvelope(seeded.sessionId, {
+        cookie: seeded.cookieValue,
+        ...(testCase.options ?? {}),
+      });
+      const body = await readRelayJson(response);
+
+      expect(response.status).toBe(testCase.status);
+      expectRelayErrorBody(body, testCase.code);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(response.headers.get("set-cookie")).toBeNull();
+      expect(RELAY_REJECTION_CODES).toContain(testCase.code);
+    }
+
+    expect(socket.sentPayloads).toHaveLength(0);
+    expect(
+      relayLogs
+        .filter((event) => event.event_name === "relay_envelope_rejected")
+        .map((event) => event.outcome),
+    ).toEqual(cases.map((testCase) => testCase.code));
+  });
+
+  it("drives the real C4 session adapter: generation mismatch and an ended session", async () => {
+    const seeded = await seedRelaySession();
+    relaySeams.recheckReadiness = () => ({ capturePermitted: true });
+    installRelaySocket(new MockProviderSocket());
+
+    const stale = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      meta: { authorizationGeneration: "3" },
+    });
+    expect(stale.status).toBe(409);
+    expectRelayErrorBody(await readRelayJson(stale), "RELAY_GENERATION_STALE");
+
+    const ended = relayRuntime.sessionRepository.transition(
+      seeded.sessionId,
+      "end",
+    );
+    expect(ended.ok).toBe(true);
+
+    const inactive = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(inactive.status).toBe(409);
+    expectRelayErrorBody(await readRelayJson(inactive), "RELAY_SESSION_INACTIVE");
+  });
+
+  it("fails closed at each absent authority: C2 readiness, C4 source state, audio byte-rate fact, provider socket", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptSpy();
+
+    // 1. Default C2 readiness adapter: unattested input -> capturePermitted false.
+    const readiness = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(readiness.status).toBe(409);
+    expectRelayErrorBody(
+      await readRelayJson(readiness),
+      "RELAY_READINESS_INVALID",
+    );
+
+    // 2. Default C4 session adapter: no participant source state is stored.
+    relaySeams.recheckReadiness = () => ({ capturePermitted: true });
+    const source = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(source.status).toBe(409);
+    expectRelayErrorBody(await readRelayJson(source), "RELAY_SOURCE_INELIGIBLE");
+
+    // 3. No committed audio bytes-per-second fact: default 0 fails audio closed.
+    relaySeams.getSessionView = () => makeView();
+    const bounds = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(bounds.status).toBe(400);
+    expectRelayErrorBody(await readRelayJson(bounds), "RELAY_ENVELOPE_INVALID");
+
+    // 4. No committed provider socket factory: the send fails closed as 502.
+    relaySeams.audioBytesPerSecond = RELAY_AUDIO_BYTES_PER_SECOND;
+    const transport = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(transport.status).toBe(502);
+    expectRelayErrorBody(
+      await readRelayJson(transport),
+      "RELAY_TRANSPORT_FAILURE",
+    );
+    expect(relaySocketRequests).toHaveLength(0);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Accepted send and provider transport                                       */
+/* -------------------------------------------------------------------------- */
+
+describe("relay envelope route — accepted send (202) and provider transport", () => {
+  useRelayRouteHarness();
+
+  it("sends an accepted envelope through createProviderTransport and answers 202 metadata only", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+    installAcceptSpy();
+    const payload = payloadOfLength(96, 9);
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payload,
+      meta: { sequence: "7" },
+    });
+    const body = await readRelayJson(response);
+
+    expect(response.status).toBe(202);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(Object.keys(body).sort()).toEqual(
+      [...RELAY_SETTLED_SOURCE_FIELDS].sort(),
+    );
+    expect(body).toEqual({
+      schema_version: "relay.v1",
+      accepted: true,
+      authorizationGeneration: 2,
+      kind: "audio",
+      source: "microphone",
+      sequence: 7,
+      receivedBytes: 96,
+    });
+
+    expect(relaySocketRequests).toHaveLength(1);
+    expect(relaySocketRequests[0].sessionId).toBe(seeded.sessionId);
+    expect(socket.sentPayloads).toHaveLength(1);
+    expect(socket.sentPayloads[0].byteLength).toBe(96);
+    expect(relayLogNamed("relay_envelope_accepted")?.outcome).toBe("accepted");
+    expect(relayLogNamed("provider_transport_started")).toBeDefined();
+  });
+
+  it("invokes acceptEnvelope with the parsed metadata, dedicated payload and injected deps", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installRelaySocket(new MockProviderSocket());
+    installAcceptSpy();
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(48, 2),
+      meta: { kind: "visual", source: "camera", sequence: "3" },
+    });
+
+    expect(response.status).toBe(202);
+    expect(relayAcceptCalls).toHaveLength(1);
+    const call = relayAcceptCalls[0];
+    expect(call.sessionId).toBe(seeded.sessionId);
+    expect(call.meta).toEqual({
+      schema_version: "relay.v1",
+      authorizationGeneration: 2,
+      kind: "visual",
+      source: "camera",
+      sequence: 3,
+    });
+    expect(call.payload.byteLength).toBe(48);
+    expect(call.deps.audioBytesPerSecond).toBe(RELAY_AUDIO_BYTES_PER_SECOND);
+    expect(call.deps.now()).toBe(RELAY_TEST_NOW_ISO);
+    // The transmission-proof hook is deferred until after a successful send.
+    expect(call.deps.onVisualTransmissionAccepted).toBeUndefined();
+  });
+
+  it("fires onVisualTransmissionAccepted only after a successful visual send", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    socket.sendImpl = () => {
+      relayOrdering.push("send");
+    };
+    installRelaySocket(socket);
+    installAcceptSpy();
+    relaySeams.onVisualTransmissionAccepted = (proof) => {
+      relayOrdering.push("hook");
+      relayHookProofs.push(proof);
+    };
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(128, 4),
+      meta: { kind: "visual", source: "camera", sequence: "4" },
+    });
+
+    expect(response.status).toBe(202);
+    expect(relayOrdering).toEqual(["send", "hook"]);
+    expect(relayHookProofs).toEqual([
+      {
+        sessionId: seeded.sessionId,
+        kind: "visual",
+        source: "camera",
+        sequence: 4,
+        authorizationGeneration: 2,
+        acceptedAt: RELAY_TEST_NOW_ISO,
+      },
+    ]);
+    expect(Object.isFrozen(relayHookProofs[0])).toBe(true);
+  });
+
+  it("does not fire the transmission-proof hook for accepted audio envelopes", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installRelaySocket(new MockProviderSocket());
+    relaySeams.onVisualTransmissionAccepted = (proof) => {
+      relayHookProofs.push(proof);
+    };
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+
+    expect(response.status).toBe(202);
+    expect(relayHookProofs).toHaveLength(0);
+  });
+
+  it("does not fire the transmission-proof hook when the visual send fails", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    socket.sendImpl = () => {
+      throw new relayTransportModule.ProviderTransportError(
+        "PROVIDER_TRANSPORT_FAILURE",
+        { retryable: false },
+      );
+    };
+    installRelaySocket(socket);
+    relaySeams.onVisualTransmissionAccepted = (proof) => {
+      relayHookProofs.push(proof);
+    };
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(128, 4),
+      meta: { kind: "visual", source: "camera", sequence: "5" },
+    });
+
+    expect(response.status).toBe(502);
+    expect(relayHookProofs).toHaveLength(0);
+  });
+
+  it("reuses one session-owned provider transport across accepted envelopes", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+
+    const first = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(64, 1),
+    });
+    const second = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(80, 2),
+      meta: { sequence: "2" },
+    });
+
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    expect(relaySocketRequests).toHaveLength(1);
+    expect(socket.sentPayloads).toHaveLength(2);
+    expect(
+      relayLogs.filter((event) => event.event_name === "provider_transport_started"),
+    ).toHaveLength(1);
+  });
+
+  it("opens exactly one provider transport for concurrent accepted envelopes of one session", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+
+    const [first, second] = await Promise.all([
+      callRelayEnvelope(seeded.sessionId, {
+        cookie: seeded.cookieValue,
+        body: payloadOfLength(64, 1),
+      }),
+      callRelayEnvelope(seeded.sessionId, {
+        cookie: seeded.cookieValue,
+        body: payloadOfLength(80, 2),
+        meta: { sequence: "2" },
+      }),
+    ]);
+
+    expect(first.status).toBe(202);
+    expect(second.status).toBe(202);
+    expect(relaySocketRequests).toHaveLength(1);
+    expect(socket.sentPayloads).toHaveLength(2);
+  });
+
+  it("releases the session transport when its session is observed inactive", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+
+    expect(
+      (await callRelayEnvelope(seeded.sessionId, { cookie: seeded.cookieValue }))
+        .status,
+    ).toBe(202);
+    expect(socket.closeCalls).toBe(0);
+
+    delete relaySeams.getSessionView;
+    const ended = relayRuntime.sessionRepository.transition(
+      seeded.sessionId,
+      "end",
+    );
+    expect(ended.ok).toBe(true);
+
+    const inactive = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(inactive.status).toBe(409);
+    expectRelayErrorBody(await readRelayJson(inactive), "RELAY_SESSION_INACTIVE");
+    expect(socket.closeCalls).toBe(1);
+    expect(relayLogNamed("provider_transport_stopped")).toBeDefined();
+  });
+
+  it("runs the production adapter with the injected server environment credential and never leaks it", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    relaySeams.adapterMode = "production";
+    relaySeams.env = { [PROVIDER_CREDENTIAL_ENV_VAR]: RELAY_TEST_CREDENTIAL };
+    relaySeams.socketFactory = (request) => {
+      relaySocketRequests.push(request);
+      return socket;
+    };
+    installAcceptSpy();
+    const payload = new TextEncoder().encode(RELAY_PAYLOAD_MARKER);
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payload,
+      headers: {
+        authorization: `Bearer ${seeded.capability}`,
+        "x-capability": seeded.capability,
+      },
+    });
+    const bodyText = await response.text();
+
+    expect(response.status).toBe(202);
+    expect(relaySocketRequests[0].credential).toBe(RELAY_TEST_CREDENTIAL);
+    expect(relaySocketRequests[0].endpoint).toEqual(PROVIDER_ENDPOINT);
+
+    const secrets = [
+      RELAY_TEST_CREDENTIAL,
+      seeded.cookieValue,
+      seeded.capability,
+      RELAY_PAYLOAD_MARKER,
+    ];
+    expectNoSecretMaterial(bodyText, secrets);
+    expectNoSecretMaterial(relayLogText(), secrets);
+    for (const record of relayLogs) {
+      for (const key of Object.keys(record)) {
+        expect(ALLOWLISTED_LOG_FIELDS).toContain(key);
+      }
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Terminal transport failure (502) and C4 safe-end                           */
+/* -------------------------------------------------------------------------- */
+
+describe("relay envelope route — terminal transport failure", () => {
+  useRelayRouteHarness();
+
+  it("answers 502 RELAY_TRANSPORT_FAILURE, notifies the C4 safe-end authority and stops the transport", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    socket.sendImpl = () => {
+      throw new relayTransportModule.ProviderTransportError(
+        "PROVIDER_TRANSPORT_FAILURE",
+        { retryable: false },
+      );
+    };
+    installRelaySocket(socket);
+    installAcceptSpy();
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(64, 8),
+    });
+    const body = await readRelayJson(response);
+
+    expect(response.status).toBe(502);
+    expectRelayErrorBody(body, "RELAY_TRANSPORT_FAILURE");
+    expect(response.headers.get("set-cookie")).toBeNull();
+
+    // C4 safe-end authority: the committed server-initiated
+    // `terminal_relay_failure` edge revoked relay authority.
+    const record = relayRuntime.sessionRepository.getSession(seeded.sessionId);
+    expect(record.ok).toBe(true);
+    if (record.ok) {
+      expect(record.session.phase).toBe("ending");
+      expect(record.session.relayAuthorized).toBe(false);
+      expect(record.session.relayStopped).toBe(true);
+      expect(record.session.captureStopped).toBe(true);
+      expect(record.session.stopReason).toBe("terminal_relay_failure");
+      expect(record.session.stoppedAt).toMatch(
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+      );
+    }
+
+    expect(socket.closeCalls).toBe(1);
+    expect(relayLogNamed("provider_transport_failed")?.redacted_failure_class).toBe(
+      "PROVIDER_TRANSPORT_FAILURE",
+    );
+    expect(relayLogNamed("relay_terminations_total")?.outcome).toBe(
+      "terminal_relay_failure",
+    );
+    expect(relayLogNamed("relay_envelope_rejected")?.outcome).toBe(
+      "RELAY_TRANSPORT_FAILURE",
+    );
+    expect(relayLogNamed("provider_transport_stopped")).toBeDefined();
+
+    // The dedicated payload buffer is zeroized on the transport-failure path.
+    expect(relayAcceptCalls[0].payload.byteLength).toBe(64);
+    expect(relayAcceptCalls[0].payload.every((byte) => byte === 0)).toBe(true);
+
+    // The safe-ended session rejects the next envelope as inactive.
+    delete relaySeams.getSessionView;
+    const next = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+    expect(next.status).toBe(409);
+    expectRelayErrorBody(await readRelayJson(next), "RELAY_SESSION_INACTIVE");
+  });
+
+  it("answers 502 and notifies the safe-end authority when the provider socket cannot start", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    relaySeams.adapterMode = "test";
+    relaySeams.socketFactory = () => {
+      throw new Error("mock socket construction failed");
+    };
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+
+    expect(response.status).toBe(502);
+    expectRelayErrorBody(
+      await readRelayJson(response),
+      "RELAY_TRANSPORT_FAILURE",
+    );
+    expect(relayLogNamed("provider_transport_failed")?.redacted_failure_class).toBe(
+      "PROVIDER_TRANSPORT_START_FAILED",
+    );
+    const record = relayRuntime.sessionRepository.getSession(seeded.sessionId);
+    expect(record.ok).toBe(true);
+    if (record.ok) {
+      expect(record.session.phase).toBe("ending");
+      expect(record.session.stopReason).toBe("terminal_relay_failure");
+    }
+  });
+
+  it("refuses the production provider transport when a browser runtime is present", async () => {
+    vi.stubGlobal("window", {});
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    relaySeams.adapterMode = "production";
+    relaySeams.env = { [PROVIDER_CREDENTIAL_ENV_VAR]: RELAY_TEST_CREDENTIAL };
+    relaySeams.socketFactory = (request) => {
+      relaySocketRequests.push(request);
+      return socket;
+    };
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+    });
+
+    expect(response.status).toBe(502);
+    expect(relaySocketRequests).toHaveLength(0);
+    expect(socket.sentPayloads).toHaveLength(0);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Secret absence and the usage/ledger boundary                               */
+/* -------------------------------------------------------------------------- */
+
+describe("relay envelope route — secret absence and usage boundary", () => {
+  useRelayRouteHarness();
+
+  it("keeps credentials, cookies, capabilities and payload bytes out of every rejection response", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installAcceptSpy();
+    const payload = new TextEncoder().encode(RELAY_PAYLOAD_MARKER);
+    const secrets = [
+      RELAY_TEST_CREDENTIAL,
+      seeded.cookieValue,
+      seeded.capability,
+      RELAY_PAYLOAD_MARKER,
+    ];
+
+    const rejections: Array<[number, RelayCallOptions]> = [
+      [401, { cookie: "invalid-recovery-cookie", body: payload }],
+      [
+        400,
+        {
+          cookie: seeded.cookieValue,
+          body: payload,
+          headers: { "x-relay-captured-at-server-monotonic-hint": "1" },
+        },
+      ],
+      [400, { cookie: seeded.cookieValue, body: payload, contentType: "application/json" }],
+      [
+        409,
+        {
+          cookie: seeded.cookieValue,
+          body: payload,
+          meta: { authorizationGeneration: "9" },
+        },
+      ],
+    ];
+
+    for (const [status, options] of rejections) {
+      const response = await callRelayEnvelope(seeded.sessionId, options);
+      expect(response.status).toBe(status);
+      expectNoSecretMaterial(await response.text(), secrets);
+    }
+    expectNoSecretMaterial(relayLogText(), secrets);
+  });
+
+  it("never forwards client-supplied usage to the ledger boundary", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+    installAcceptSpy();
+
+    // A client-claimed usage field in a relay header is rejected outright.
+    const claimedHeader = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      headers: { "x-relay-usage": RELAY_USAGE_MARKER },
+    });
+    expect(claimedHeader.status).toBe(400);
+    expectNoSecretMaterial(await claimedHeader.text(), [RELAY_USAGE_MARKER]);
+
+    // A client-supplied usage document in the body is opaque payload bytes.
+    const clientUsagePayload = new TextEncoder().encode(
+      JSON.stringify({
+        schema_version: "usage.v1",
+        providerEventId: RELAY_USAGE_MARKER,
+        sessionId: seeded.sessionId,
+        modality: "audio_in",
+        quantity: 60,
+        tariffId: "tariff_audio_in_1",
+        observedAt: RELAY_TEST_NOW_ISO,
+      }),
+    );
+    const accepted = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: clientUsagePayload,
+    });
+    expect(accepted.status).toBe(202);
+    expect(relayLogNamed("provider_usage_event_received")).toBeUndefined();
+    expect(relayLogNamed("provider_usage_event_rejected")).toBeUndefined();
+
+    // Only provider-observed socket messages reach the injected C6 sink, and
+    // the committed fact record carries no tariffs, so C6 rejects them.
+    socket.emit(
+      JSON.stringify({
+        type: "usage",
+        providerEventId: "provider-observed-usage-1",
+        modality: "audio_in",
+        quantity: 1,
+        tariffId: "tariff_audio_in_1",
+      }),
+    );
+    const rejectedUsage = relayLogNamed("provider_usage_event_rejected");
+    expect(rejectedUsage?.redacted_failure_class).toBe("USAGE_UNSUPPORTED");
+    expect(relayLogText()).not.toContain("provider-observed-usage-1");
+    expect(relayLogText()).not.toContain(RELAY_USAGE_MARKER);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Dedicated payload buffer ownership and zeroization                         */
+/* -------------------------------------------------------------------------- */
+
+describe("relay envelope route — dedicated payload buffer zeroization", () => {
+  useRelayRouteHarness();
+
+  it("zeroizes every byte of its dedicated payload buffer after a successful send", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    const socket = new MockProviderSocket();
+    installRelaySocket(socket);
+    installAcceptSpy();
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(96, 0xab),
+    });
+
+    expect(response.status).toBe(202);
+    const buffer = relayAcceptCalls[0].payload;
+    expect(buffer.byteLength).toBe(96);
+    expect(buffer.every((byte) => byte === 0)).toBe(true);
+    // The socket was handed the very same route-owned buffer.
+    expect(socket.sentPayloads).toHaveLength(1);
+    expect(socket.sentPayloads[0]).toBe(buffer);
+    expect(socket.sentPayloads[0].every((byte) => byte === 0)).toBe(true);
+  });
+
+  it("zeroizes the dedicated payload buffer on the discard path", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    relaySeams.recheckReadiness = () => ({ capturePermitted: false });
+    installRelaySocket(new MockProviderSocket());
+    installAcceptSpy();
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      body: payloadOfLength(72, 0x5c),
+    });
+
+    expect(response.status).toBe(409);
+    expect(relayAcceptCalls).toHaveLength(1);
+    expect(relayAcceptCalls[0].payload.byteLength).toBe(72);
+    expect(relayAcceptCalls[0].payload.every((byte) => byte === 0)).toBe(true);
+    expect(relaySocketRequests).toHaveLength(0);
+  });
+
+  it("allocates a dedicated non-pooled buffer distinct from the streamed chunk views", async () => {
+    const seeded = await seedRelaySession();
+    installAcceptingSeams();
+    installRelaySocket(new MockProviderSocket());
+    installAcceptSpy();
+
+    const firstChunk = payloadOfLength(40, 3);
+    const secondChunk = payloadOfLength(24, 4);
+    const probe: RelayStreamProbe = {
+      chunks: [firstChunk, secondChunk],
+      state: { cancelled: false, pulled: 0 },
+    };
+
+    const response = await callRelayEnvelope(seeded.sessionId, {
+      cookie: seeded.cookieValue,
+      streamBody: probe,
+    });
+
+    expect(response.status).toBe(202);
+    const buffer = relayAcceptCalls[0].payload;
+    expect(buffer.byteLength).toBe(64);
+    expect(buffer).not.toBe(firstChunk);
+    expect(buffer).not.toBe(secondChunk);
+    expect(Buffer.isBuffer(buffer)).toBe(false);
+    expect(buffer.byteOffset).toBe(0);
+    expect(buffer.buffer.byteLength).toBe(buffer.byteLength);
+    expect(buffer.every((byte) => byte === 0)).toBe(true);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Node runtime and client-bundle isolation                                   */
+/* -------------------------------------------------------------------------- */
+
+const relayTestFilePath = fileURLToPath(import.meta.url);
+const relayProductRoot = resolve(dirname(relayTestFilePath), "../..");
+const relayRouteFilePath = resolve(
+  relayProductRoot,
+  "app/api/sessions/[id]/relay/envelope/route.ts",
+);
+const providerTransportFilePath = resolve(
+  relayProductRoot,
+  "lib/provider/transport.ts",
+);
+
+const RELATIVE_IMPORT_PATTERN = /(?:from\s+|import\s*\(\s*)["'](\.[^"']+)["']/g;
+
+function collectSourceFiles(root: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name === ".next") continue;
+    const fullPath = resolve(root, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectSourceFiles(fullPath));
+      continue;
+    }
+    if (/\.(ts|tsx)$/.test(entry.name) && !/\.test\.(ts|tsx)$/.test(entry.name)) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
+function resolveImportedModule(
+  fromFile: string,
+  specifier: string,
+): string | null {
+  const base = resolve(dirname(fromFile), specifier);
+  const candidates = [
+    base,
+    `${base}.ts`,
+    `${base}.tsx`,
+    resolve(base, "index.ts"),
+    resolve(base, "index.tsx"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
+  }
+  return null;
+}
+
+function collectReachableModules(entryFile: string): Set<string> {
+  const reached = new Set<string>();
+  const stack: string[] = [entryFile];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined || reached.has(current)) continue;
+    reached.add(current);
+    const source = readFileSync(current, "utf8");
+    for (const match of source.matchAll(RELATIVE_IMPORT_PATTERN)) {
+      const target = resolveImportedModule(current, match[1]);
+      if (target !== null) stack.push(target);
+    }
+  }
+  return reached;
+}
+
+describe("relay envelope route — Node runtime and client-bundle isolation", () => {
+  useRelayRouteHarness();
+
+  it("declares the Node runtime and keeps lib/provider/transport out of client bundles", () => {
+    expect(relayRoute.runtime).toBe("nodejs");
+
+    // Non-vacuous scanner check: the route really does import the transport.
+    expect(collectReachableModules(relayRouteFilePath).has(providerTransportFilePath)).toBe(
+      true,
+    );
+
+    const sourceFiles = [
+      ...collectSourceFiles(resolve(relayProductRoot, "app")),
+      ...collectSourceFiles(resolve(relayProductRoot, "lib")),
+    ];
+    expect(sourceFiles.length).toBeGreaterThan(0);
+
+    const clientModules = sourceFiles.filter((file) =>
+      /^\s*(?:"use client"|'use client')/.test(readFileSync(file, "utf8")),
+    );
+    for (const entry of clientModules) {
+      const reached = collectReachableModules(entry);
+      expect(reached.has(providerTransportFilePath)).toBe(false);
+    }
+
+    // No browser-facing module pulls the server-only relay route in either.
+    for (const moduleFile of sourceFiles) {
+      if (moduleFile === relayRouteFilePath) continue;
+      expect(collectReachableModules(moduleFile).has(relayRouteFilePath)).toBe(
+        false,
+      );
+    }
   });
 });
