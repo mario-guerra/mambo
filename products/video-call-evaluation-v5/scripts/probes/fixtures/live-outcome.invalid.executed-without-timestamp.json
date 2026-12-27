@@ -1,0 +1,23 @@
+{
+  "schemaVersion": "live-outcome.v1",
+  "status": "executed",
+  "executed": true,
+  "liveSuccess": false,
+  "recordedAtServer": "2026-01-01T00:00:00.000Z",
+  "executedAtServer": null,
+  "pendingReason": null,
+  "environment": {
+    "commit": "executed-commit",
+    "runtime": "operator-live-harness",
+    "operator": "operator-one"
+  },
+  "checks": [
+    {
+      "checkId": "provider-transport",
+      "category": "provider",
+      "status": "failed",
+      "detail": "Invalid fixture: an executed outcome requires a server timestamp."
+    }
+  ],
+  "notes": ["Negative schema fixture."]
+}

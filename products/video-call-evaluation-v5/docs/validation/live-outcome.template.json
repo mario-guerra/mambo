@@ -1,0 +1,31 @@
+{
+  "schemaVersion": "live-outcome.v1",
+  "status": "pending",
+  "executed": false,
+  "liveSuccess": false,
+  "recordedAtServer": "2026-01-01T00:00:00.000Z",
+  "executedAtServer": null,
+  "pendingReason": "Template for pending live work. Replace only after an operator executes the live runbook.",
+  "environment": {
+    "commit": "pending-commit",
+    "runtime": "operator-live-harness",
+    "operator": "pending-operator"
+  },
+  "checks": [
+    {
+      "checkId": "provider-transport",
+      "category": "provider",
+      "status": "pending",
+      "detail": "Pending live provider transport check."
+    },
+    {
+      "checkId": "capture-activation",
+      "category": "capture",
+      "status": "pending",
+      "detail": "Pending live capture activation check."
+    }
+  ],
+  "notes": [
+    "Pending template: no live run has been executed and no live-success claim is made."
+  ]
+}
