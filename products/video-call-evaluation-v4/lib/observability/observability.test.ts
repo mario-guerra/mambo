@@ -1,0 +1,1027 @@
+/**
+ * MAMBO-4752-12-F1 — typed metrics registry deterministic suite.
+ *
+ * PHASE-0 VERIFIED FACTS (read from the pinned-base tree 7462dd0 before this
+ * suite was written; see
+ * `products/video-call-evaluation-v4/docs/reports/MAMBO-4752-12-verified-facts.md`):
+ *
+ * - `products/video-call-evaluation-v4/lib/contracts/index.ts:279-292`
+ *   declares the closed `MetricName` union (13 names), `:294` declares
+ *   `MetricUnit = "count" | "seconds"`, and `:296-303` declares
+ *   `AllowlistedMetricLabels`.
+ * - `docs/tickets/01a2a98d-6aac-7612-868b-8798da0bc650/spec.md:526-542`
+ *   fixes each metric's kind and label domain.
+ * - `products/video-call-evaluation-v4/vitest.config.ts:24-29` already
+ *   collects `lib/**\/*.test.{ts,tsx}` under the registered `pnpm run test`.
+ * - `.lockedfiles:5-18` protects no path under `lib/observability/`.
+ *
+ * Every test is offline and deterministic: no network, filesystem
+ * persistence, console output, ambient clock, or external telemetry is used.
+ */
+
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+
+import type {
+  AllowlistedMetricLabels,
+  MetricName,
+  MetricUnit,
+} from "../contracts";
+import {
+  MetricsRegistryError,
+  createMetricsRegistry,
+  isMetricsRegistryError,
+} from "./metrics";
+import type {
+  CounterMetricName,
+  GaugeMetricName,
+  HistogramMetricName,
+  MetricLabelsByName,
+  MetricsRegistry,
+  MetricsRegistryErrorCode,
+  MetricsSnapshot,
+} from "./metrics";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const REGISTERED_METRIC_NAMES = [
+  "readiness_blocks_total",
+  "capture_before_readiness_rejections_total",
+  "active_sessions_gauge",
+  "cutoffs_total",
+  "stale_acquisition_disposals_total",
+  "stuck_reservations_total",
+  "settlement_latency_seconds",
+  "recovery_outcomes_total",
+  "relay_terminations_total",
+  "evaluation_retries_total",
+  "invalid_evidence_total",
+  "redaction_rejections_total",
+  "retention_expiries_total",
+] as const satisfies readonly MetricName[];
+
+const LABELED_COUNTER_NAMES = [
+  "readiness_blocks_total",
+  "cutoffs_total",
+  "stale_acquisition_disposals_total",
+  "recovery_outcomes_total",
+  "relay_terminations_total",
+  "evaluation_retries_total",
+  "invalid_evidence_total",
+  "retention_expiries_total",
+] as const;
+
+const NO_LABEL_COUNTER_NAMES = [
+  "capture_before_readiness_rejections_total",
+  "stuck_reservations_total",
+  "redaction_rejections_total",
+] as const;
+
+type ExpectedLabelDomain = {
+  readonly key: keyof AllowlistedMetricLabels;
+  readonly allowedValues: readonly string[] | null;
+};
+
+type ExpectedMetricDefinition = {
+  readonly name: MetricName;
+  readonly kind: "counter" | "gauge" | "histogram";
+  readonly unit: MetricUnit;
+  readonly labels: readonly ExpectedLabelDomain[];
+};
+
+const EXPECTED_DEFINITIONS: readonly ExpectedMetricDefinition[] = [
+  {
+    name: "readiness_blocks_total",
+    kind: "counter",
+    unit: "count",
+    labels: [{ key: "reason", allowedValues: null }],
+  },
+  {
+    name: "capture_before_readiness_rejections_total",
+    kind: "counter",
+    unit: "count",
+    labels: [],
+  },
+  {
+    name: "active_sessions_gauge",
+    kind: "gauge",
+    unit: "count",
+    labels: [],
+  },
+  {
+    name: "cutoffs_total",
+    kind: "counter",
+    unit: "count",
+    labels: [{ key: "trigger", allowedValues: ["time", "spend"] }],
+  },
+  {
+    name: "stale_acquisition_disposals_total",
+    kind: "counter",
+    unit: "count",
+    labels: [{ key: "cause", allowedValues: null }],
+  },
+  {
+    name: "stuck_reservations_total",
+    kind: "counter",
+    unit: "count",
+    labels: [],
+  },
+  {
+    name: "settlement_latency_seconds",
+    kind: "histogram",
+    unit: "seconds",
+    labels: [],
+  },
+  {
+    name: "recovery_outcomes_total",
+    kind: "counter",
+    unit: "count",
+    labels: [{ key: "outcome", allowedValues: null }],
+  },
+  {
+    name: "relay_terminations_total",
+    kind: "counter",
+    unit: "count",
+    labels: [{ key: "cause", allowedValues: null }],
+  },
+  {
+    name: "evaluation_retries_total",
+    kind: "counter",
+    unit: "count",
+    labels: [{ key: "result", allowedValues: null }],
+  },
+  {
+    name: "invalid_evidence_total",
+    kind: "counter",
+    unit: "count",
+    labels: [{ key: "reason", allowedValues: null }],
+  },
+  {
+    name: "redaction_rejections_total",
+    kind: "counter",
+    unit: "count",
+    labels: [],
+  },
+  {
+    name: "retention_expiries_total",
+    kind: "counter",
+    unit: "count",
+    labels: [{ key: "class", allowedValues: null }],
+  },
+];
+
+function metricByName(
+  snapshot: MetricsSnapshot,
+  name: MetricName,
+): MetricsSnapshot["metrics"][number] {
+  const metric = snapshot.metrics.find((entry) => entry.name === name);
+  if (metric === undefined) {
+    throw new Error(`missing registered metric ${name}`);
+  }
+  return metric;
+}
+
+function definitionView(snapshot: MetricsSnapshot): ExpectedMetricDefinition[] {
+  return snapshot.metrics.map((metric) => ({
+    name: metric.name,
+    kind: metric.kind,
+    unit: metric.unit,
+    labels: metric.labels.map((domain) => ({
+      key: domain.key,
+      allowedValues:
+        domain.allowedValues === null ? null : [...domain.allowedValues],
+    })),
+  }));
+}
+
+function scalarSeries(
+  snapshot: MetricsSnapshot,
+  name: MetricName,
+): Array<{ labels: AllowlistedMetricLabels; value: number }> {
+  const metric = metricByName(snapshot, name);
+  if (metric.kind === "histogram") {
+    throw new Error(`metric ${name} is a histogram, not scalar`);
+  }
+  return metric.series.map((series) => ({
+    labels: { ...series.labels },
+    value: series.value,
+  }));
+}
+
+function histogramSeries(
+  snapshot: MetricsSnapshot,
+  name: HistogramMetricName,
+): Array<{
+  labels: AllowlistedMetricLabels;
+  count: number;
+  sumSeconds: number;
+  observations: number[];
+}> {
+  const metric = metricByName(snapshot, name);
+  if (metric.kind !== "histogram") {
+    throw new Error(`metric ${name} is not a histogram`);
+  }
+  return metric.series.map((series) => ({
+    labels: { ...series.labels },
+    count: series.count,
+    sumSeconds: series.sumSeconds,
+    observations: [...series.observations],
+  }));
+}
+
+type UnsafeRegistry = {
+  increment(name: unknown, labels?: unknown): void;
+  setGauge(name: unknown, value: unknown, labels?: unknown): void;
+  observeSeconds(name: unknown, seconds: unknown, labels?: unknown): void;
+};
+
+function unsafe(registry: MetricsRegistry): UnsafeRegistry {
+  return registry as unknown as UnsafeRegistry;
+}
+
+function seededRegistry(): MetricsRegistry {
+  const registry = createMetricsRegistry();
+  registry.increment("readiness_blocks_total", { reason: "REVOKED" });
+  registry.increment("stuck_reservations_total");
+  registry.setGauge("active_sessions_gauge", 2);
+  registry.observeSeconds("settlement_latency_seconds", 1.5);
+  return registry;
+}
+
+function captureRegistryError(operation: () => void): MetricsRegistryError {
+  try {
+    operation();
+  } catch (error) {
+    expect(isMetricsRegistryError(error)).toBe(true);
+    expect(error instanceof MetricsRegistryError).toBe(true);
+    expect(error instanceof Error).toBe(true);
+    const registryError = error as MetricsRegistryError;
+    expect(registryError.name).toBe("MetricsRegistryError");
+    expect(registryError.message.length).toBeGreaterThan(0);
+    return registryError;
+  }
+  throw new Error("expected a MetricsRegistryError");
+}
+
+function expectRejectedWithoutMutation(
+  registry: MetricsRegistry,
+  operation: () => void,
+  expectedCode: MetricsRegistryErrorCode,
+): void {
+  const before = registry.snapshot();
+  const error = captureRegistryError(operation);
+  expect(error.code).toBe(expectedCode);
+  expect(registry.snapshot()).toEqual(before);
+}
+
+describe("metrics registry registration", () => {
+  it("registers exactly the 13 required observability metrics from the shared vocabulary", () => {
+    const snapshot = createMetricsRegistry().snapshot();
+
+    expect(snapshot.metrics).toHaveLength(13);
+    expect(snapshot.metrics.map((metric) => metric.name)).toEqual([
+      ...REGISTERED_METRIC_NAMES,
+    ]);
+    expect(new Set(snapshot.metrics.map((metric) => metric.name)).size).toBe(13);
+    expect(definitionView(snapshot)).toEqual(EXPECTED_DEFINITIONS);
+
+    expect(
+      snapshot.metrics.filter((metric) => metric.kind === "counter"),
+    ).toHaveLength(11);
+    expect(
+      snapshot.metrics.filter((metric) => metric.kind === "gauge"),
+    ).toHaveLength(1);
+    expect(
+      snapshot.metrics.filter((metric) => metric.kind === "histogram"),
+    ).toHaveLength(1);
+
+    for (const metric of snapshot.metrics) {
+      expect(metric.series).toEqual([]);
+    }
+  });
+
+  it("fixes the gauge and histogram names, kinds, and units from the vocabulary", () => {
+    const snapshot = createMetricsRegistry().snapshot();
+
+    expect(metricByName(snapshot, "active_sessions_gauge")).toMatchObject({
+      kind: "gauge",
+      unit: "count",
+      labels: [],
+    });
+    expect(metricByName(snapshot, "settlement_latency_seconds")).toMatchObject({
+      kind: "histogram",
+      unit: "seconds",
+      labels: [],
+    });
+    for (const name of REGISTERED_METRIC_NAMES) {
+      if (
+        name === "active_sessions_gauge" ||
+        name === "settlement_latency_seconds"
+      ) {
+        continue;
+      }
+      expect(metricByName(snapshot, name)).toMatchObject({
+        kind: "counter",
+        unit: "count",
+      });
+    }
+  });
+
+  it("constrains the trigger label domain to time or spend and every label key to the shared allowlist", () => {
+    const snapshot = createMetricsRegistry().snapshot();
+
+    const cutoffs = metricByName(snapshot, "cutoffs_total");
+    expect(cutoffs.labels).toEqual([
+      { key: "trigger", allowedValues: ["time", "spend"] },
+    ]);
+
+    const allowlistedKeys = new Set<string>([
+      "reason",
+      "trigger",
+      "cause",
+      "outcome",
+      "result",
+      "class",
+    ]);
+    for (const metric of snapshot.metrics) {
+      for (const domain of metric.labels) {
+        expect(allowlistedKeys.has(domain.key)).toBe(true);
+        expect(["reason", "trigger", "cause", "outcome", "result", "class"]).toContain(
+          domain.key,
+        );
+      }
+    }
+  });
+
+  it("exposes typed operation names and label domains", () => {
+    expectTypeOf<GaugeMetricName>().toEqualTypeOf<"active_sessions_gauge">();
+    expectTypeOf<HistogramMetricName>().toEqualTypeOf<"settlement_latency_seconds">();
+    expectTypeOf<CounterMetricName>().not.toBeAny();
+    expectTypeOf<MetricLabelsByName["cutoffs_total"]>().toEqualTypeOf<{
+      readonly trigger: "time" | "spend";
+    }>();
+    expectTypeOf<MetricLabelsByName["readiness_blocks_total"]>().toEqualTypeOf<{
+      readonly reason: string;
+    }>();
+    expectTypeOf<MetricsRegistry["snapshot"]>().returns.toEqualTypeOf<MetricsSnapshot>();
+    expectTypeOf<MetricName>().toEqualTypeOf<
+      (typeof REGISTERED_METRIC_NAMES)[number]
+    >();
+  });
+});
+
+describe("metrics registry operations", () => {
+  it("increments every required counter and keeps label series independent", () => {
+    const registry = createMetricsRegistry();
+
+    registry.increment("readiness_blocks_total", { reason: "REVOKED" });
+    registry.increment("readiness_blocks_total", { reason: "CONFIG_UNVERIFIABLE" });
+    registry.increment("readiness_blocks_total", { reason: "REVOKED" });
+    registry.increment("capture_before_readiness_rejections_total");
+    registry.increment("cutoffs_total", { trigger: "time" });
+    registry.increment("cutoffs_total", { trigger: "spend" });
+    registry.increment("stale_acquisition_disposals_total", {
+      cause: "generation_stale",
+    });
+    registry.increment("stuck_reservations_total");
+    registry.increment("recovery_outcomes_total", { outcome: "AUTH_INVALID" });
+    registry.increment("relay_terminations_total", {
+      cause: "RELAY_GENERATION_STALE",
+    });
+    registry.increment("evaluation_retries_total", { result: "retry_exhausted" });
+    registry.increment("invalid_evidence_total", { reason: "cross_session" });
+    registry.increment("redaction_rejections_total");
+    registry.increment("retention_expiries_total", { class: "report" });
+
+    const snapshot = registry.snapshot();
+
+    expect(scalarSeries(snapshot, "readiness_blocks_total")).toEqual([
+      { labels: { reason: "CONFIG_UNVERIFIABLE" }, value: 1 },
+      { labels: { reason: "REVOKED" }, value: 2 },
+    ]);
+    expect(
+      scalarSeries(snapshot, "capture_before_readiness_rejections_total"),
+    ).toEqual([{ labels: {}, value: 1 }]);
+    expect(scalarSeries(snapshot, "cutoffs_total")).toEqual([
+      { labels: { trigger: "spend" }, value: 1 },
+      { labels: { trigger: "time" }, value: 1 },
+    ]);
+    expect(
+      scalarSeries(snapshot, "stale_acquisition_disposals_total"),
+    ).toEqual([{ labels: { cause: "generation_stale" }, value: 1 }]);
+    expect(scalarSeries(snapshot, "stuck_reservations_total")).toEqual([
+      { labels: {}, value: 1 },
+    ]);
+    expect(scalarSeries(snapshot, "recovery_outcomes_total")).toEqual([
+      { labels: { outcome: "AUTH_INVALID" }, value: 1 },
+    ]);
+    expect(scalarSeries(snapshot, "relay_terminations_total")).toEqual([
+      { labels: { cause: "RELAY_GENERATION_STALE" }, value: 1 },
+    ]);
+    expect(scalarSeries(snapshot, "evaluation_retries_total")).toEqual([
+      { labels: { result: "retry_exhausted" }, value: 1 },
+    ]);
+    expect(scalarSeries(snapshot, "invalid_evidence_total")).toEqual([
+      { labels: { reason: "cross_session" }, value: 1 },
+    ]);
+    expect(scalarSeries(snapshot, "redaction_rejections_total")).toEqual([
+      { labels: {}, value: 1 },
+    ]);
+    expect(scalarSeries(snapshot, "retention_expiries_total")).toEqual([
+      { labels: { class: "report" }, value: 1 },
+    ]);
+  });
+
+  it("treats omitted and empty label objects as the same unlabeled series", () => {
+    const registry = createMetricsRegistry();
+
+    registry.increment("stuck_reservations_total");
+    registry.increment("stuck_reservations_total", {});
+    registry.increment("stuck_reservations_total");
+
+    expect(scalarSeries(registry.snapshot(), "stuck_reservations_total")).toEqual([
+      { labels: {}, value: 3 },
+    ]);
+  });
+
+  it("sets, overwrites, and resets the active sessions gauge", () => {
+    const registry = createMetricsRegistry();
+
+    registry.setGauge("active_sessions_gauge", 4);
+    expect(scalarSeries(registry.snapshot(), "active_sessions_gauge")).toEqual([
+      { labels: {}, value: 4 },
+    ]);
+
+    registry.setGauge("active_sessions_gauge", 0, {});
+    expect(scalarSeries(registry.snapshot(), "active_sessions_gauge")).toEqual([
+      { labels: {}, value: 0 },
+    ]);
+
+    registry.setGauge("active_sessions_gauge", 7);
+    expect(scalarSeries(registry.snapshot(), "active_sessions_gauge")).toEqual([
+      { labels: {}, value: 7 },
+    ]);
+  });
+
+  it("observes settlement latency seconds and aggregates count, sum, and observations", () => {
+    const registry = createMetricsRegistry();
+
+    registry.observeSeconds("settlement_latency_seconds", 0);
+    registry.observeSeconds("settlement_latency_seconds", 0.25, {});
+    registry.observeSeconds("settlement_latency_seconds", 1.5);
+
+    expect(
+      histogramSeries(registry.snapshot(), "settlement_latency_seconds"),
+    ).toEqual([
+      {
+        labels: {},
+        count: 3,
+        sumSeconds: 1.75,
+        observations: [0, 0.25, 1.5],
+      },
+    ]);
+  });
+
+  it("keeps separate registry instances fully isolated", () => {
+    const first = seededRegistry();
+    const second = createMetricsRegistry();
+
+    const secondSnapshot = second.snapshot();
+    expect(setSeriesValues(secondSnapshot)).toEqual([]);
+    expect(secondSnapshot.metrics).toHaveLength(13);
+
+    first.increment("readiness_blocks_total", { reason: "CONFIG_UNVERIFIABLE" });
+    expect(second.snapshot()).toEqual(secondSnapshot);
+  });
+});
+
+function setSeriesValues(snapshot: MetricsSnapshot): unknown[] {
+  const values: unknown[] = [];
+  for (const metric of snapshot.metrics) {
+    for (const series of metric.series) {
+      values.push(series);
+    }
+  }
+  return values;
+}
+
+describe("metrics registry rejections", () => {
+  it("rejects unknown metric names without mutating state", () => {
+    const registry = seededRegistry();
+
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("unknown_metric_name"),
+      "UNKNOWN_METRIC",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).setGauge("unknown_metric_name", 1),
+      "UNKNOWN_METRIC",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).observeSeconds("unknown_metric_name", 1),
+      "UNKNOWN_METRIC",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment(42),
+      "UNKNOWN_METRIC",
+    );
+  });
+
+  it("rejects wrong-kind operations without mutating state", () => {
+    const registry = seededRegistry();
+
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("active_sessions_gauge"),
+      "WRONG_METRIC_KIND",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("settlement_latency_seconds"),
+      "WRONG_METRIC_KIND",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).setGauge("readiness_blocks_total", 1, {
+          reason: "REVOKED",
+        }),
+      "WRONG_METRIC_KIND",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).setGauge("settlement_latency_seconds", 1),
+      "WRONG_METRIC_KIND",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).observeSeconds("readiness_blocks_total", 1, {
+          reason: "REVOKED",
+        }),
+      "WRONG_METRIC_KIND",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).observeSeconds("active_sessions_gauge", 1),
+      "WRONG_METRIC_KIND",
+    );
+  });
+
+  it("rejects missing labels on every labeled counter without mutating state", () => {
+    const registry = seededRegistry();
+
+    for (const name of LABELED_COUNTER_NAMES) {
+      expectRejectedWithoutMutation(
+        registry,
+        () => unsafe(registry).increment(name),
+        "MISSING_METRIC_LABEL",
+      );
+      expectRejectedWithoutMutation(
+        registry,
+        () => unsafe(registry).increment(name, {}),
+        "MISSING_METRIC_LABEL",
+      );
+    }
+  });
+
+  it("rejects extra labels on labeled and unlabeled metrics without mutating state", () => {
+    const registry = seededRegistry();
+
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).increment("readiness_blocks_total", {
+          reason: "REVOKED",
+          cause: "unexpected",
+        }),
+      "EXTRA_METRIC_LABEL",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).increment("cutoffs_total", {
+          trigger: "time",
+          reason: "unexpected",
+        }),
+      "EXTRA_METRIC_LABEL",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).increment("stuck_reservations_total", {
+          reason: "unexpected",
+        }),
+      "EXTRA_METRIC_LABEL",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).increment("readiness_blocks_total", {
+          reason: "REVOKED",
+          topic: "private topic",
+        }),
+      "EXTRA_METRIC_LABEL",
+    );
+    for (const name of NO_LABEL_COUNTER_NAMES) {
+      expectRejectedWithoutMutation(
+        registry,
+        () => unsafe(registry).increment(name, { reason: "unexpected" }),
+        "EXTRA_METRIC_LABEL",
+      );
+    }
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).setGauge("active_sessions_gauge", 1, {
+          reason: "unexpected",
+        }),
+      "EXTRA_METRIC_LABEL",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).observeSeconds("settlement_latency_seconds", 1, {
+          reason: "unexpected",
+        }),
+      "EXTRA_METRIC_LABEL",
+    );
+
+    const symbolLabels: Record<PropertyKey, unknown> = { reason: "REVOKED" };
+    symbolLabels[Symbol("extra")] = "unexpected";
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("readiness_blocks_total", symbolLabels),
+      "EXTRA_METRIC_LABEL",
+    );
+  });
+
+  it("rejects invalid label values and malformed label containers without mutating state", () => {
+    const registry = seededRegistry();
+
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("cutoffs_total", { trigger: "both" }),
+      "INVALID_METRIC_LABEL_VALUE",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("cutoffs_total", { trigger: "TIME" }),
+      "INVALID_METRIC_LABEL_VALUE",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("readiness_blocks_total", { reason: "" }),
+      "INVALID_METRIC_LABEL_VALUE",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("readiness_blocks_total", { reason: "   " }),
+      "INVALID_METRIC_LABEL_VALUE",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("readiness_blocks_total", { reason: 7 }),
+      "INVALID_METRIC_LABEL_VALUE",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("readiness_blocks_total", { reason: null }),
+      "INVALID_METRIC_LABEL_VALUE",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).increment("retention_expiries_total", {
+          class: "  ",
+        }),
+      "INVALID_METRIC_LABEL_VALUE",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).increment("recovery_outcomes_total", {
+          outcome: ["AUTH_INVALID"],
+        }),
+      "INVALID_METRIC_LABEL_VALUE",
+    );
+
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("readiness_blocks_total", null),
+      "INVALID_METRIC_LABELS",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("readiness_blocks_total", []),
+      "INVALID_METRIC_LABELS",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () => unsafe(registry).increment("readiness_blocks_total", "reason=REVOKED"),
+      "INVALID_METRIC_LABELS",
+    );
+    expectRejectedWithoutMutation(
+      registry,
+      () =>
+        unsafe(registry).increment(
+          "readiness_blocks_total",
+          new Date("2026-12-27T00:00:00.000Z"),
+        ),
+      "INVALID_METRIC_LABELS",
+    );
+  });
+
+  it("rejects invalid gauge values without mutating state", () => {
+    const registry = seededRegistry();
+    const invalidGaugeValues: unknown[] = [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      "3",
+      null,
+      undefined,
+      true,
+    ];
+
+    for (const value of invalidGaugeValues) {
+      expectRejectedWithoutMutation(
+        registry,
+        () => unsafe(registry).setGauge("active_sessions_gauge", value),
+        "INVALID_GAUGE_VALUE",
+      );
+    }
+  });
+
+  it("rejects invalid histogram values without mutating state", () => {
+    const registry = seededRegistry();
+    const invalidHistogramValues: unknown[] = [
+      -0.01,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      "1.5",
+      null,
+      undefined,
+      false,
+    ];
+
+    for (const seconds of invalidHistogramValues) {
+      expectRejectedWithoutMutation(
+        registry,
+        () =>
+          unsafe(registry).observeSeconds(
+            "settlement_latency_seconds",
+            seconds,
+          ),
+        "INVALID_HISTOGRAM_VALUE",
+      );
+    }
+  });
+
+  it("identifies registry rejections through the typed error guard", () => {
+    const registry = seededRegistry();
+
+    const error = captureRegistryError(() =>
+      unsafe(registry).increment("unknown_metric_name"),
+    );
+
+    expect(error).toBeInstanceOf(MetricsRegistryError);
+    expect(error.code).toBe("UNKNOWN_METRIC");
+    expect(isMetricsRegistryError(error)).toBe(true);
+    expect(isMetricsRegistryError(new Error("plain error"))).toBe(false);
+    expect(isMetricsRegistryError(null)).toBe(false);
+    expect(isMetricsRegistryError("UNKNOWN_METRIC")).toBe(false);
+  });
+});
+
+describe("metrics snapshot isolation and data boundary", () => {
+  it("returns deep-copied snapshots isolated from live registry internals", () => {
+    const registry = seededRegistry();
+    const first = registry.snapshot();
+
+    const mutableMetrics = first.metrics as unknown as Array<
+      Record<string, unknown>
+    >;
+    const readiness = first.metrics.find(
+      (metric) => metric.name === "readiness_blocks_total",
+    );
+    if (readiness === undefined || readiness.kind !== "counter") {
+      throw new Error("readiness metric missing");
+    }
+    const mutableSeries = readiness.series as unknown as Array<
+      Record<string, unknown>
+    >;
+    mutableSeries[0]!.value = 999;
+    (mutableSeries[0]!.labels as Record<string, unknown>).reason = "MUTATED";
+    mutableSeries.push({ labels: { reason: "INJECTED" }, value: 123 });
+    (readiness.labels as unknown as Array<Record<string, unknown>>)[0]!.key =
+      "class";
+
+    const cutoffs = first.metrics.find(
+      (metric) => metric.name === "cutoffs_total",
+    );
+    if (cutoffs === undefined) {
+      throw new Error("cutoffs metric missing");
+    }
+    (
+      cutoffs.labels as unknown as Array<Record<string, unknown>>
+    )[0]!.allowedValues = ["mutated"];
+
+    const histogram = first.metrics.find(
+      (metric) => metric.name === "settlement_latency_seconds",
+    );
+    if (histogram === undefined || histogram.kind !== "histogram") {
+      throw new Error("histogram metric missing");
+    }
+    (histogram.series as unknown as Array<Record<string, unknown>>)[0]!.count =
+      42;
+    const observations = (
+      histogram.series as unknown as Array<{ observations: number[] }>
+    )[0]!.observations;
+    observations.push(99);
+    mutableMetrics.push({ name: "injected" });
+    (first.metrics as unknown as unknown[]).push({ name: "injected" });
+
+    const second = registry.snapshot();
+    expect(second.metrics).toHaveLength(13);
+    expect(scalarSeries(second, "readiness_blocks_total")).toEqual([
+      { labels: { reason: "REVOKED" }, value: 1 },
+    ]);
+    expect(second.metrics.find((metric) => metric.name === "cutoffs_total")?.labels)
+      .toEqual([{ key: "trigger", allowedValues: ["time", "spend"] }]);
+    expect(histogramSeries(second, "settlement_latency_seconds")).toEqual([
+      {
+        labels: {},
+        count: 1,
+        sumSeconds: 1.5,
+        observations: [1.5],
+      },
+    ]);
+    expect(scalarSeries(second, "active_sessions_gauge")).toEqual([
+      { labels: {}, value: 2 },
+    ]);
+
+    registry.increment("readiness_blocks_total", { reason: "REVOKED" });
+    registry.setGauge("active_sessions_gauge", 5);
+    registry.observeSeconds("settlement_latency_seconds", 2.25);
+
+    expect(scalarSeries(second, "readiness_blocks_total")).toEqual([
+      { labels: { reason: "REVOKED" }, value: 1 },
+    ]);
+    expect(
+      histogramSeries(second, "settlement_latency_seconds"),
+    ).toEqual([
+      {
+        labels: {},
+        count: 1,
+        sumSeconds: 1.5,
+        observations: [1.5],
+      },
+    ]);
+    expect(scalarSeries(second, "active_sessions_gauge")).toEqual([
+      { labels: {}, value: 2 },
+    ]);
+
+    const third = registry.snapshot();
+    expect(scalarSeries(third, "readiness_blocks_total")).toEqual([
+      { labels: { reason: "REVOKED" }, value: 2 },
+    ]);
+    expect(histogramSeries(third, "settlement_latency_seconds")).toEqual([
+      {
+        labels: {},
+        count: 2,
+        sumSeconds: 3.75,
+        observations: [1.5, 2.25],
+      },
+    ]);
+  });
+
+  it("returns plain JSON data with no persistence or external telemetry references", () => {
+    const registry = seededRegistry();
+    registry.increment("cutoffs_total", { trigger: "spend" });
+    const snapshot = registry.snapshot();
+
+    expect(JSON.parse(JSON.stringify(snapshot))).toEqual(snapshot);
+
+    const forbiddenKeyPattern =
+      /persist|storage|file|path|url|uri|http|fetch|telemetry|socket|handle|stream|fs/i;
+    const visit = (value: unknown, location: string): void => {
+      if (
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "boolean"
+      ) {
+        return;
+      }
+      if (Array.isArray(value)) {
+        value.forEach((item, index) => visit(item, `${location}[${index}]`));
+        return;
+      }
+      if (typeof value === "object") {
+        expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+        for (const [key, child] of Object.entries(
+          value as Record<string, unknown>,
+        )) {
+          expect(key).not.toMatch(forbiddenKeyPattern);
+          visit(child, `${location}.${key}`);
+        }
+        return;
+      }
+      throw new Error(
+        `snapshot contains non-data value at ${location}: ${typeof value}`,
+      );
+    };
+
+    visit(snapshot, "snapshot");
+  });
+
+  it("performs no console output, filesystem, network, or telemetry calls during operations", () => {
+    const consoleSpies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "info"),
+      vi.spyOn(console, "warn"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "debug"),
+      vi.spyOn(console, "trace"),
+    ];
+    const stdoutSpy = vi.spyOn(process.stdout, "write");
+    const stderrSpy = vi.spyOn(process.stderr, "write");
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const registry = createMetricsRegistry();
+    registry.increment("readiness_blocks_total", { reason: "REVOKED" });
+    registry.setGauge("active_sessions_gauge", 1);
+    registry.observeSeconds("settlement_latency_seconds", 0.5);
+    registry.snapshot();
+    expect(() => unsafe(registry).increment("unknown_metric_name")).toThrow(
+      MetricsRegistryError,
+    );
+
+    for (const spy of consoleSpies) expect(spy).not.toHaveBeenCalled();
+    expect(stdoutSpy).not.toHaveBeenCalled();
+    expect(stderrSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("imports only the verified shared vocabulary and no I/O, storage, clock, or telemetry module", () => {
+    const source = readFileSync(resolve(HERE, "metrics.ts"), "utf8");
+
+    const importSpecifiers = [
+      ...source.matchAll(/\bfrom\s+["']([^"']+)["']/g),
+    ].map((match) => match[1]);
+    expect(importSpecifiers).toEqual(["../contracts"]);
+    expect(source.match(/^\s*import\b/gm)).toHaveLength(1);
+    expect(source).toMatch(/^\s*import type\s*\{/m);
+    expect(source).not.toMatch(/\brequire\s*\(/);
+    expect(source).not.toMatch(/\bimport\s*\(/);
+
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+
+    const forbiddenSourcePatterns: readonly RegExp[] = [
+      /\bnode:fs\b/,
+      /\bfrom\s+["'](?:node:)?fs["']/,
+      /\bwriteFile\b/,
+      /\breadFile\b/,
+      /\bappendFile\b/,
+      /\bcreateWriteStream\b/,
+      /\bnode:child_process\b/,
+      /\bfetch\s*\(/,
+      /\bXMLHttpRequest\b/,
+      /\bWebSocket\b/,
+      /\bhttp\s*\./,
+      /\bhttps\s*\./,
+      /\bnet\s*\./,
+      /\bconsole\s*\./,
+      /\bprocess\s*\./,
+      /\bDate\s*\.\s*now\b/,
+      /\bnew\s+Date\b/,
+      /\bsetInterval\s*\(/,
+      /\bsetTimeout\s*\(/,
+      /\blocalStorage\b/,
+      /\bsessionStorage\b/,
+      /\bindexedDB\b/,
+      /\btelemetry\b/i,
+    ];
+    for (const pattern of forbiddenSourcePatterns) {
+      expect(code).not.toMatch(pattern);
+    }
+  });
+});
