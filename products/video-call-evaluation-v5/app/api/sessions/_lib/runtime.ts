@@ -26,6 +26,7 @@ import type {
   Metrics,
   ProviderAdapter,
   ReadinessVerifier,
+  ReportRecord,
   SessionId,
 } from "../../../../lib/contracts";
 import type {
@@ -78,6 +79,14 @@ export interface SessionRuntimeOptions {
   readonly relayGate?: RelayGate;
 }
 
+/**
+ * Read-only report records produced by the runtime evaluator seam. Retrieval
+ * never extends the report's immutable creation or expiry timestamps.
+ */
+export interface SessionReportReader {
+  retrieve(sessionId: SessionId): ReportRecord | null;
+}
+
 /** Composed server runtime shared by the five session route handlers. */
 export interface SessionRuntime {
   readonly repository: SessionRepository;
@@ -91,6 +100,11 @@ export interface SessionRuntime {
   readonly providerAdapter: ProviderAdapter;
   readonly logger: Logger;
   readonly metrics: Metrics;
+  /**
+   * Reports recorded from the injected evaluator, keyed by session. The report
+   * route reads this cache without re-running evaluation or changing expiry.
+   */
+  readonly reports: SessionReportReader;
   /**
    * Runs one authenticated relay operation with the route-verified session
    * bound in async context, so the shared relay gateway authenticates exactly
@@ -129,6 +143,21 @@ export function assertServerRuntime(): void {
       "Session routes are server-only.",
     );
   }
+}
+
+function isRecordableReport(
+  value: unknown,
+  sessionId: SessionId,
+): value is ReportRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as { reportId?: unknown; sessionId?: unknown };
+  return (
+    candidate.sessionId === sessionId &&
+    typeof candidate.reportId === "string" &&
+    candidate.reportId.length > 0
+  );
 }
 
 function requirePortObject(
@@ -224,6 +253,21 @@ export function createSessionRuntime(
   });
   const rateBuckets =
     options.rateBuckets ?? new RateBuckets({ clock });
+  const recordedReports = new Map<SessionId, ReportRecord>();
+  const reportingEvaluator: Evaluator = {
+    async evaluate(session, evidence): Promise<ReportRecord> {
+      const report = await boundPorts.evaluator.evaluate(session, evidence);
+      if (isRecordableReport(report, session.sessionId)) {
+        recordedReports.set(session.sessionId, report);
+      }
+      return report;
+    },
+  };
+  const reports: SessionReportReader = {
+    retrieve(sessionId: SessionId): ReportRecord | null {
+      return recordedReports.get(sessionId) ?? null;
+    },
+  };
   const authority = new SessionAuthorityService({
     repository,
     cookieAuthority,
@@ -232,7 +276,7 @@ export function createSessionRuntime(
     scheduler,
     tariffRegistry,
     ledger: options.ledger,
-    evaluator: boundPorts.evaluator,
+    evaluator: reportingEvaluator,
     evidenceReader: options.evidenceReader,
     logger: boundPorts.logger,
     metrics: boundPorts.metrics,
@@ -273,6 +317,7 @@ export function createSessionRuntime(
     providerAdapter: boundPorts.providerAdapter,
     logger: boundPorts.logger,
     metrics: boundPorts.metrics,
+    reports,
     withSessionAuthentication,
   };
 }

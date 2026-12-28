@@ -41,6 +41,13 @@ export type {
   SessionSnapshotGetHandler,
 } from "./handler";
 export {
+  createSessionReportHandler,
+} from "./report";
+export type {
+  SessionReportGetHandler,
+  SessionReportHandlerDependencies,
+} from "./report";
+export {
   MAX_CONTROL_BODY_BYTES,
   MAX_RELAY_BODY_BYTES,
   readJsonBody,
