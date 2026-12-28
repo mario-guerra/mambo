@@ -304,6 +304,34 @@ framing; [field guide §0](./software-factory-field-guide.md#0-vocabulary-and-ho
 and the incident sections for evidence. Do not link the internal notes from
 the published post; verify each capability against the current system.
 
+### 13. Put the Frontier Model in the Foreman's Office
+
+**Audience:** teams trying to control the cost of multi-agent development.
+
+**Thesis:** A capable Foreman can supervise a governed pipeline that routes
+repetitive work to cheaper or open-weight models, without paying frontier
+rates for every stage.
+
+**Outline:**
+1. Start with the difference between a model making occasional operational
+   judgments and a model invoked for every pipeline step.
+2. Explain the MCP boundary: the Foreman reads evidence and costs, dispatches
+   work, and operates within scoped permissions; pipeline stages use their
+   own model routing and independent checks.
+3. Use a clearly hypothetical cost comparison to illustrate the leverage;
+   include Foreman calls, retries, review, hosting, and human time in the
+   real accounting.
+4. Explain that lower model price does not guarantee lower cost per accepted
+   change, and open weights do not mean free inference.
+5. Close with the measurement needed to substantiate actual savings: compare
+   attributable end-to-end costs and quality across comparable work.
+
+**Evidence:** [Field guide §5](./software-factory-field-guide.md#5-budget--spend-controls)
+for metering and model-specific reservations, and
+[§10](./software-factory-field-guide.md#10-operator-workflows) for Foreman
+authority and event-driven watching. The notes do not establish a measured
+frontier-versus-mixed-model savings figure; do not claim one.
+
 ## Suggested sequence
 
 Publish 1–3 as a practical series on composition, convergence, and cost;
@@ -311,4 +339,5 @@ follow with 4 for a candid assurance decision and 5 for the end-user outcome.
 Use 6–11 as standalone incident reports. Publish 12 as an orientation piece
 once it can link to several of the concrete stories rather than standing on
 positioning alone. Sequence is editorial, not a claim that the underlying
-work happened in that order.
+work happened in that order. Pair 13 with the updated Foreman article: the
+article introduces the model split; the separate post examines its economics.
