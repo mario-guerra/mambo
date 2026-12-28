@@ -290,11 +290,23 @@ pub fn decomposition_instruction(
          a subsequent ticket (the UI ticket or a dedicated final vertical-integration \
          ticket) MUST list that entry point in `Deliverable paths:` and replace the \
          placeholder with the real wired application connecting all UI components \
-         and backend routes. Cross-cutting backend seams deferred as out of scope \
-         in an earlier route ticket MUST be wired by the ticket that introduces them \
-         or by the final integration ticket. Browser E2E tests MUST navigate to the \
-         real application entry point (`/`) rather than only a synthetic test-harness \
-         page.\n\
+         and backend routes, including the real server bootstrap (such as \
+         `instrumentation.ts`) that binds runtime dependencies from environment \
+         variables without test-harness injection. Cross-cutting backend seams \
+         deferred as out of scope in an earlier route ticket MUST be wired by the \
+         ticket that introduces them or by the final integration ticket. When an \
+         epic forbids live external credentials at merge, the product MUST still \
+         ship the real wire-protocol adapter (e.g., real WebSocket/HTTP client) \
+         exercised against a local loopback fake server rather than a stub or \
+         in-process harness. Browser E2E tests (`tests/e2e/**`) MUST be black-box \
+         browser-only against the running server at `/`: they MUST NOT import \
+         server route handlers, `app/**`/`lib/**` server code, or runtime test \
+         harnesses in-process, MUST NOT mock internal app routes on the happy path, \
+         and MUST click real UI controls and assert observable state transitions \
+         (not merely element presence or enabled state). For UI products, the \
+         final integration ticket MUST register `test:e2e` in \
+         `config/test-commands.v2.toml` (and declare `config/test-commands.v2.toml` \
+         in `Deliverable paths:`).\n\
          - CONTRACT-FIRST FAN-OUT: whenever the program DAG fans out into two or \
          more parallel lanes, their common upstream foundation ticket MUST commit \
          every cross-lane type, closed enum, API request/response envelope, error \
@@ -3203,6 +3215,7 @@ None. The widget fixture stubs no external boundary.
             None,
         );
         assert!(!instruction.contains("INVARIANT STAMPING"));
+        assert!(instruction.contains("black-box browser-only"));
         assert!(instruction.contains("CONTRACT-FIRST FAN-OUT"));
         assert!(instruction.ends_with(&format!(
             "parallel fan-out.{}",

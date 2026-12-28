@@ -977,6 +977,26 @@ reason in the LLM — polling inside an agent loop is pure token burn.*
     product entry points (`app/page.tsx`) to a non-scaffold ticket, require
     a real `/` Playwright check, and guard against placeholder entry points
     once `components/` exists.
+23. **Enforce black-box E2E, click-through ACs, and real server/protocol
+    wiring.** In Rehearsal v5 (`MAMBO-57569-05`), 805/805 unit tests and
+    the Playwright suite all passed while the live app failed on the first
+    click: `RehearsalApp.tsx` never passed `onEnableSource` to `SetupView`,
+    `startSession()` stopped at phase `created`, no `instrumentation.ts`
+    bound the server runtime, and `ProviderTransport` opened a raw TLS
+    socket instead of OpenAI's Realtime WebSocket protocol. The E2E spec
+    hid all four defects by importing route handlers and a test harness
+    in-process (`import { POST as createSessionPost }`) and asserting only
+    that `Enable` buttons were enabled without ever clicking them.
+    Four rules close this permanently: (a) `tests/e2e/**` must be black-box
+    browser-only — zero imports of server route handlers or runtime
+    harnesses, zero `page.route()` mocks on the happy path; (b) vertical
+    integration ACs must specify click-through journeys as *user action →
+    observable state transition*, never presence/enabled checks; (c) "no
+    live credentials at merge" still requires a real server bootstrap
+    reading env vars and the real wire-protocol adapter, tested against a
+    local loopback fake provider server; and (d) register `test:e2e` in
+    `config/test-commands.v2.toml` so the deterministic `test` stage runs
+    it before merge.
 
 ---
 

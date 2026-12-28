@@ -58,6 +58,12 @@ repository's own conventions, prioritizing:\n\
    production logic deleted — one that asserts constants, configuration\n\
    values, types, or identifiers instead of exercising the behavior\n\
    through its public seam — is an unmet test requirement, not coverage.\n\
+   For browser E2E suites (`tests/e2e/**`), importing server route\n\
+   handlers or runtime harnesses in-process, mocking internal app routes\n\
+   on the happy path, leaving UI callbacks unwired (e.g., buttons that\n\
+   are checked for enabled state but never clicked to verify the\n\
+   resulting state transition), or omitting the server runtime bootstrap\n\
+   are blocking defects.\n\
 5. **Locked-file compliance.** If `.lockedfiles` exists at the repository\n\
    root, any change to a matching path is a blocking defect.\n\
 Every judgement cites concrete evidence: file, location, and why.\n";
