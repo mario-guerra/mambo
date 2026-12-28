@@ -36,8 +36,7 @@ use super::feature_sessions::{
 };
 use super::{
     DispatchControl, PARK_MEASURE_PREFIX, PROGRAM_DISPATCH_GATE, ParkReason,
-    ProgramDispatchDecision, ProgramDispatchRefusal, derive, derive_queue, lineage_measure,
-    park_measure,
+    ProgramDispatchDecision, ProgramDispatchRefusal, derive, lineage_measure, park_measure,
 };
 use crate::DurablePlanRequest;
 use crate::autonomy::{self, AutonomyStep};
@@ -1657,11 +1656,13 @@ pub async fn program_queue_view(
     program_id: Uuid,
 ) -> Result<QueueView, String> {
     let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
-    let queue = derive_queue(&context.facts).map_err(|refusal| refusal.to_string())?;
-    let next = match derive(&context.facts) {
-        Ok(ProgramDispatchDecision::Dispatch { member_id, .. }) => Some(member_id),
-        _ => None,
-    };
+    let queue = super::derive_queue_with_limit(&context.facts, HARD_CAP_PROGRAM_MAX_CONCURRENCY)
+        .map_err(|refusal| refusal.to_string())?;
+    let next =
+        match super::derive_with_concurrency(&context.facts, HARD_CAP_PROGRAM_MAX_CONCURRENCY) {
+            Ok(ProgramDispatchDecision::Dispatch { member_id, .. }) => Some(member_id),
+            _ => None,
+        };
     Ok(QueueView {
         paused: context.facts.paused,
         spent_usd: context.facts.spent_usd,

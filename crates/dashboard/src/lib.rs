@@ -16,6 +16,7 @@
 //! all-or-nothing: either read failing yields a generic 500, never a
 //! partial page.
 
+mod api;
 mod board;
 mod floor;
 mod heartbeat;
@@ -122,12 +123,20 @@ impl DashboardState {
 pub fn router(state: DashboardState) -> Router {
     Router::new()
         .route("/health", get(health))
-        // Dashboard front door: `/` renders the ticket-centric program
-        // board (the same handler as `/board`), because "where is ticket
-        // X?" is the operator's first question. The legacy factory-floor
-        // overview keeps its full contract (including `?queue=`/`?view=`)
-        // at `/runs`.
-        .route("/", get(board::board_page))
+        // Dashboard front door: `/` renders the 3-level Pipeline Workbench
+        // (Entry Points -> Epic DAG & Parallel Lanes -> Slide-Over Inspector).
+        // The legacy board and factory-floor overview keep their full
+        // contracts at `/board` and `/runs`.
+        .route("/", get(workbench_page))
+        .route("/api/overview", get(api::overview_json))
+        .route("/api/programs/{program_id}", get(api::program_detail_json))
+        .route("/api/runs/{request_id}", get(api::run_inspector_json))
+        .route(
+            "/api/runs/{request_id}/transcript/{stage_id}",
+            get(api::transcript_tail_json),
+        )
+        .route("/assets/workbench.css", get(workbench_css))
+        .route("/assets/workbench.js", get(workbench_js))
         .route("/runs", get(index))
         .route("/runs/{request_id}", get(run_detail))
         .route("/sessions/{request_id}", get(session_view))
@@ -768,6 +777,40 @@ async fn floor_js() -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         include_str!("../assets/floor.js"),
+    )
+        .into_response()
+}
+
+/// Front-door 3-level Pipeline Workbench shell. Verifies database reachability
+/// through the typed `RunsStore` before serving so offline-DB requests fail
+/// closed with the standard 500 page (all-or-nothing contract).
+async fn workbench_page(State(state): State<DashboardState>) -> Response {
+    if let Err(error) = state.store.spend().await {
+        return database_error_page(&error);
+    }
+    Html(include_str!("../templates/workbench.html")).into_response()
+}
+
+async fn workbench_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/workbench.css"),
+    )
+        .into_response()
+}
+
+async fn workbench_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/workbench.js"),
     )
         .into_response()
 }

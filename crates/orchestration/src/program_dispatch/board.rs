@@ -21,7 +21,7 @@ use artifact_store::ArtifactStore;
 use uuid::Uuid;
 
 use super::facts::assemble_program_dispatch_facts;
-use super::{MemberLineage, MemberStatus, ProgramDispatchFacts, derive_queue};
+use super::{MemberLineage, MemberStatus, ProgramDispatchFacts, derive_queue_with_limit};
 use crate::execution::closure::{ClosureDecision, EscalationDisposition};
 
 /// The pipeline position of one member ticket, at the fidelity the
@@ -240,6 +240,14 @@ pub struct BoardRow {
     pub budget_usd: f64,
 }
 
+/// One directed dependency edge in the ratified program DAG: `from`
+/// depends on `to` (so `to` must merge before `from` can run).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardEdge {
+    pub from: String,
+    pub to: String,
+}
+
 /// The assembled program board: the rollup plus one row per ratified
 /// member, in build order.
 #[derive(Debug, Clone, PartialEq)]
@@ -250,6 +258,7 @@ pub struct ProgramBoard {
     pub envelope_budget_usd: f64,
     pub spent_usd: f64,
     pub rows: Vec<BoardRow>,
+    pub edges: Vec<BoardEdge>,
 }
 
 /// Derives the board rows from the sequencer's own facts. Pure: the same
@@ -265,7 +274,9 @@ pub fn board_rows(
     facts: &ProgramDispatchFacts,
     takes: &BTreeMap<Uuid, TakeFacts>,
 ) -> Result<Vec<BoardRow>, String> {
-    let queue = derive_queue(facts).map_err(|refusal| refusal.to_string())?;
+    let max_in_flight = facts.authority.members.len().max(1);
+    let queue =
+        derive_queue_with_limit(facts, max_in_flight).map_err(|refusal| refusal.to_string())?;
     let mut rows = Vec::with_capacity(queue.statuses.len());
     for (member_id, status) in &queue.statuses {
         let member = facts
@@ -396,6 +407,15 @@ pub async fn assemble_program_board(
 ) -> Result<ProgramBoard, String> {
     let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
     let rows = board_rows(&context.facts, &context.takes)?;
+    let edges = context
+        .facts
+        .edges
+        .iter()
+        .map(|edge| BoardEdge {
+            from: edge.from.clone(),
+            to: edge.to.clone(),
+        })
+        .collect();
     Ok(ProgramBoard {
         program_id,
         purpose: context.program.purpose.clone(),
@@ -403,6 +423,7 @@ pub async fn assemble_program_board(
         envelope_budget_usd: context.facts.effective_envelope_usd(),
         spent_usd: context.facts.spent_usd,
         rows,
+        edges,
     })
 }
 

@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>MAMBO · Pipeline Workbench</title>
+  <link rel="stylesheet" href="/assets/workbench.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a href="#/" class="brand" id="brand-home">
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <span class="brand-name">MAMBO</span>
+      </a>
+      <nav class="breadcrumbs" id="breadcrumbs" aria-label="Breadcrumb">
+        <span class="crumb-sep" aria-hidden="true">/</span>
+        <span class="crumb-current">Overview</span>
+      </nav>
+    </div>
+    <div class="topbar-right">
+      <div class="live-pill" id="live-pill" title="Auto-refreshes every 4 seconds">
+        <span class="live-dot" aria-hidden="true"></span>
+        <span id="live-label">Live</span>
+      </div>
+      <div class="topbar-nav">
+        <a href="/board" class="nav-link">Board</a>
+        <a href="/runs" class="nav-link">Runs</a>
+        <a href="/spend" class="nav-link">Spend</a>
+      </div>
+      <button type="button" class="icon-btn" id="theme-toggle" aria-label="Toggle color theme" title="Switch dark/light theme">
+        <span id="theme-icon" aria-hidden="true">◐</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="shell" id="app" aria-live="polite">
+    <div class="loading-state">
+      <div class="spinner" aria-hidden="true"></div>
+      <p>Loading pipeline hierarchy…</p>
+    </div>
+  </main>
+
+  <!-- Native modal dialog for Level-3 Slide-Over Inspector (Modern Web Guidance) -->
+  <dialog class="inspector-dialog" id="inspector-dialog" closedby="any" aria-labelledby="inspector-title">
+    <div class="inspector-sheet">
+      <header class="inspector-head">
+        <div class="inspector-head-main">
+          <button type="button" class="ghost-btn hidden" id="inspector-back">← Parent</button>
+          <div class="inspector-title-group">
+            <h1 id="inspector-title" class="inspector-title">Inspecting run</h1>
+            <p id="inspector-subtitle" class="inspector-subtitle"></p>
+          </div>
+        </div>
+        <div class="inspector-head-actions">
+          <a id="inspector-legacy-link" class="ghost-btn" href="/runs" target="_blank" rel="noopener">Raw page ↗</a>
+          <button type="button" class="close-btn" id="inspector-close" aria-label="Close inspector" autofocus>✕</button>
+        </div>
+      </header>
+      <div class="inspector-body" id="inspector-body">
+        <div class="loading-state">
+          <div class="spinner" aria-hidden="true"></div>
+          <p>Loading run details…</p>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/assets/workbench.js" defer></script>
+</body>
+</html>

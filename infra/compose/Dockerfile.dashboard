@@ -5,16 +5,19 @@ RUN apk add --no-cache build-base
 COPY crates /workspace/crates
 COPY contracts/schemas /workspace/contracts/schemas
 COPY contracts/stages /workspace/contracts/stages
-# stage.rs embeds the default harness registry via include_str!("../../../config/harness.v1.toml");
-# copying only this file prevents edits to config/plane-a.toml or routing files from busting the build cache.
+# stage.rs embeds config/harness.v1.toml and sandbox embeds config/plane-a.toml via include_str!.
 COPY config/harness.v1.toml /workspace/config/harness.v1.toml
+COPY config/plane-a.toml /workspace/config/plane-a.toml
 
 WORKDIR /workspace/crates
-RUN cargo build --release --package dashboard --bin dashboard
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/workspace/crates/target \
+    cargo build --release --package dashboard --bin dashboard \
+    && cp /workspace/crates/target/release/dashboard /tmp/dashboard
 
 FROM alpine:3.20
 # curl: the compose healthcheck probes /health over HTTP.
 RUN apk add --no-cache curl
-COPY --from=builder /workspace/crates/target/release/dashboard /usr/local/bin/dashboard
+COPY --from=builder /tmp/dashboard /usr/local/bin/dashboard
 
 ENTRYPOINT ["/usr/local/bin/dashboard"]

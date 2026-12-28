@@ -519,9 +519,15 @@ fn the_typefaces_are_self_hosted_with_their_licenses() {
 #[test]
 fn every_route_is_preserved_and_read_only() {
     let source = read("src/lib.rs");
-    const ROUTES: [&str; 20] = [
+    const ROUTES: [&str; 26] = [
         "\"/health\"",
         "\"/\"",
+        "\"/api/overview\"",
+        "\"/api/programs/{program_id}\"",
+        "\"/api/runs/{request_id}\"",
+        "\"/api/runs/{request_id}/transcript/{stage_id}\"",
+        "\"/assets/workbench.css\"",
+        "\"/assets/workbench.js\"",
         "\"/runs\"",
         "\"/runs/{request_id}\"",
         "\"/sessions/{request_id}\"",
