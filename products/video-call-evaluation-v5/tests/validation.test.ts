@@ -88,6 +88,16 @@ interface CliRun {
   readonly stderr: string;
 }
 
+/**
+ * Each probe CLI invocation is a fresh Node process that boots Vite's SSR
+ * loader (`scripts/probes/run-ts-module.mjs`) and compiles the probe's
+ * TypeScript graph, so a single spawn costs seconds and a test that spawns
+ * the CLI once per fixture costs tens of seconds. These budgets are sized
+ * from measured spawn cost and keep the assertions unchanged.
+ */
+const CLI_TEST_TIMEOUT_MS = 60_000;
+const MULTI_CLI_TEST_TIMEOUT_MS = 120_000;
+
 function runProbeScript(
   script: string,
   args: readonly string[] = [],
@@ -250,20 +260,24 @@ describe("dry-run probe", () => {
     });
   });
 
-  it("exits 0 offline with no credentials or hardware via its CLI", () => {
-    const run = runProbeScript("dry-run.mjs");
+  it(
+    "exits 0 offline with no credentials or hardware via its CLI",
+    () => {
+      const run = runProbeScript("dry-run.mjs");
 
-    expect(run.status).toBe(0);
-    expect(run.stderr).toBe("");
-    const outcome = JSON.parse(run.stdout) as DryRunProbeOutcome;
-    expect(outcome.probe).toBe("dry-run");
-    expect(outcome.credentialFree).toBe(true);
-    expect(outcome.offline).toBe(true);
-    expect(outcome.evidenceIds).toEqual(
-      EVIDENCE_FIXTURES.map((record) => record.evidenceId),
-    );
-    expect(outcome.reportItemCount).toBe(11);
-  });
+      expect(run.status).toBe(0);
+      expect(run.stderr).toBe("");
+      const outcome = JSON.parse(run.stdout) as DryRunProbeOutcome;
+      expect(outcome.probe).toBe("dry-run");
+      expect(outcome.credentialFree).toBe(true);
+      expect(outcome.offline).toBe(true);
+      expect(outcome.evidenceIds).toEqual(
+        EVIDENCE_FIXTURES.map((record) => record.evidenceId),
+      );
+      expect(outcome.reportItemCount).toBe(11);
+    },
+    CLI_TEST_TIMEOUT_MS,
+  );
 });
 
 /* -------------------------------------------------------------------------- */
@@ -469,28 +483,36 @@ describe("live probe configuration gate", () => {
     });
   });
 
-  it("exits non-zero via its CLI when configuration is absent", () => {
-    const run = runProbeScript("live.mjs");
+  it(
+    "exits non-zero via its CLI when configuration is absent",
+    () => {
+      const run = runProbeScript("live.mjs");
 
-    expect(run.status).toBe(1);
-    expect(run.stdout).toBe("");
-    expect(run.stderr).toContain("live probe failed closed");
-    for (const key of LIVE_PROBE_REQUIRED_ENV_KEYS) {
-      expect(run.stderr).toContain(key);
-    }
-  });
+      expect(run.status).toBe(1);
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain("live probe failed closed");
+      for (const key of LIVE_PROBE_REQUIRED_ENV_KEYS) {
+        expect(run.stderr).toContain(key);
+      }
+    },
+    CLI_TEST_TIMEOUT_MS,
+  );
 
-  it("never echoes an injected credential value on the CLI failure path", () => {
-    const run = runProbeScript("live.mjs", [], {
-      REHEARSAL_PROVIDER_API_KEY: SYNTHETIC_CREDENTIAL,
-    });
+  it(
+    "never echoes an injected credential value on the CLI failure path",
+    () => {
+      const run = runProbeScript("live.mjs", [], {
+        REHEARSAL_PROVIDER_API_KEY: SYNTHETIC_CREDENTIAL,
+      });
 
-    expect(run.status).toBe(1);
-    expect(run.stdout).toBe("");
-    expect(run.stderr).toContain("missing required configuration:");
-    expect(run.stderr).toContain("REHEARSAL_PROVIDER_ATTESTATION");
-    expect(run.stderr).not.toContain(SYNTHETIC_CREDENTIAL);
-  });
+      expect(run.status).toBe(1);
+      expect(run.stdout).toBe("");
+      expect(run.stderr).toContain("missing required configuration:");
+      expect(run.stderr).toContain("REHEARSAL_PROVIDER_ATTESTATION");
+      expect(run.stderr).not.toContain(SYNTHETIC_CREDENTIAL);
+    },
+    CLI_TEST_TIMEOUT_MS,
+  );
 });
 
 /* -------------------------------------------------------------------------- */
@@ -637,42 +659,46 @@ describe("live-outcome schema", () => {
     }
   });
 
-  it("asserts schema validation exit codes through the CLI", () => {
-    const positive = runProbeScript("validate-live-outcome.mjs", [
-      path.relative(PRODUCT_ROOT, LIVE_OUTCOME_EXAMPLE_PATH),
-    ]);
-    expect(positive.status).toBe(0);
-    expect(positive.stdout).toContain("valid:");
-
-    const negativeFixtures = readdirSync(PROBE_FIXTURES_DIR)
-      .filter((name) => name.endsWith(".json"))
-      .sort();
-    for (const fixture of negativeFixtures) {
-      const run = runProbeScript("validate-live-outcome.mjs", [
-        path.relative(PRODUCT_ROOT, path.join(PROBE_FIXTURES_DIR, fixture)),
+  it(
+    "asserts schema validation exit codes through the CLI",
+    () => {
+      const positive = runProbeScript("validate-live-outcome.mjs", [
+        path.relative(PRODUCT_ROOT, LIVE_OUTCOME_EXAMPLE_PATH),
       ]);
-      expect(run.status, fixture).toBe(1);
-      expect(run.stdout, fixture).toContain("invalid:");
-    }
+      expect(positive.status).toBe(0);
+      expect(positive.stdout).toContain("valid:");
 
-    const usage = runProbeScript("validate-live-outcome.mjs");
-    expect(usage.status).toBe(2);
-    expect(usage.stderr).toContain("usage:");
+      const negativeFixtures = readdirSync(PROBE_FIXTURES_DIR)
+        .filter((name) => name.endsWith(".json"))
+        .sort();
+      for (const fixture of negativeFixtures) {
+        const run = runProbeScript("validate-live-outcome.mjs", [
+          path.relative(PRODUCT_ROOT, path.join(PROBE_FIXTURES_DIR, fixture)),
+        ]);
+        expect(run.status, fixture).toBe(1);
+        expect(run.stdout, fixture).toContain("invalid:");
+      }
 
-    const unreadable = runProbeScript("validate-live-outcome.mjs", [
-      "does-not-exist.json",
-    ]);
-    expect(unreadable.status).toBe(2);
+      const usage = runProbeScript("validate-live-outcome.mjs");
+      expect(usage.status).toBe(2);
+      expect(usage.stderr).toContain("usage:");
 
-    const tempDir = makeTempDir();
-    const malformedPath = path.join(tempDir, "not-json.json");
-    writeFileSync(malformedPath, "{ not json", "utf8");
-    const malformed = runProbeScript("validate-live-outcome.mjs", [
-      malformedPath,
-    ]);
-    expect(malformed.status).toBe(1);
-    expect(malformed.stdout).toContain("invalid:");
-  });
+      const unreadable = runProbeScript("validate-live-outcome.mjs", [
+        "does-not-exist.json",
+      ]);
+      expect(unreadable.status).toBe(2);
+
+      const tempDir = makeTempDir();
+      const malformedPath = path.join(tempDir, "not-json.json");
+      writeFileSync(malformedPath, "{ not json", "utf8");
+      const malformed = runProbeScript("validate-live-outcome.mjs", [
+        malformedPath,
+      ]);
+      expect(malformed.status).toBe(1);
+      expect(malformed.stdout).toContain("invalid:");
+    },
+    MULTI_CLI_TEST_TIMEOUT_MS,
+  );
 
   it("rejects malformed JSON files through the file validator", () => {
     const tempDir = makeTempDir();

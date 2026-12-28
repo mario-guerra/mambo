@@ -178,12 +178,18 @@ describe("product entry point", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("ships no api route handlers", async () => {
+  it("ships only the readiness route and the five B1 session routes", async () => {
     // Foundation pinned the placeholder shell with no route handlers. The
-    // A1 readiness lane (MAMBO-57569-02-F2) adds exactly one route; any other
-    // route handler is still rejected.
+    // A1 readiness lane (MAMBO-57569-02-F2) adds exactly one route and the B1
+    // session API lane (MAMBO-57569-03-F4) adds exactly five; any other route
+    // handler is still rejected.
     expect(await findRouteHandlers(APP_ROOT)).toEqual([
       "app/api/readiness/route.ts",
+      "app/api/sessions/[id]/commands/route.ts",
+      "app/api/sessions/[id]/recovery/route.ts",
+      "app/api/sessions/[id]/relay/route.ts",
+      "app/api/sessions/[id]/snapshot/route.ts",
+      "app/api/sessions/route.ts",
     ]);
   });
 });
