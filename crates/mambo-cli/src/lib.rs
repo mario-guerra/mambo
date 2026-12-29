@@ -3376,11 +3376,14 @@ pub async fn resolve_escalation_inner(
                 },
                 (false, None, _) => ResumeKind::Test,
             };
-            return Ok((
+            return resolved_with_rearm(
+                pool,
+                request_id,
                 resolution.artifact_digest.clone(),
                 latest_record.seq,
                 Some(kind),
-            ));
+            )
+            .await;
         }
         // Crash-window recovery for the gap #74 answer-in-place resume: an
         // accepted resolution citing exactly this document, recorded with
@@ -3423,11 +3426,14 @@ pub async fn resolve_escalation_inner(
                     latest_record.seq,
                 )
                 .await?;
-                return Ok((
+                return resolved_with_rearm(
+                    pool,
+                    request_id,
                     resolution.artifact_digest.clone(),
                     latest_record.seq,
                     Some(ResumeKind::PlanRevise),
-                ));
+                )
+                .await;
             }
         }
         // Crash-window recovery for the decomposition rework: a rejected
@@ -3455,20 +3461,26 @@ pub async fn resolve_escalation_inner(
                 _ => false,
             };
             if exhausted {
-                return Ok((
+                return resolved_with_rearm(
+                    pool,
+                    request_id,
                     resolution.artifact_digest.clone(),
                     latest_record.seq,
                     Some(ResumeKind::DecompositionReworkExhausted),
-                ));
+                )
+                .await;
             }
             let inputs = dag::prepare_decomposition_rework(pool, &records).await?;
             let note = decomposition_rework_note(disposition_bytes)?;
             dag::dispatch_decomposition_rework(pool, request_id, &inputs, note).await?;
-            return Ok((
+            return resolved_with_rearm(
+                pool,
+                request_id,
                 resolution.artifact_digest.clone(),
                 latest_record.seq,
                 Some(ResumeKind::DecompositionRework),
-            ));
+            )
+            .await;
         }
         return Err(CommandFailure::new(format!(
             "latest evidence outcome is {}, expected escalated; nothing to resolve",
@@ -3912,24 +3924,77 @@ pub async fn resolve_escalation_inner(
             },
             (false, None, None) => ResumeKind::Test,
         };
-        return Ok((digest, seq, Some(kind)));
+        return resolved_with_rearm(pool, request_id, digest, seq, Some(kind)).await;
     }
     if let Some(request_uuid) = plan_resume_context {
         submit_plan_resume(pool, request_uuid, &digest, seq).await?;
-        return Ok((digest, seq, Some(ResumeKind::PlanRevise)));
+        return resolved_with_rearm(pool, request_id, digest, seq, Some(ResumeKind::PlanRevise))
+            .await;
     }
     match &decomposition_rework_inputs {
         Some(DecompositionReworkPlan::Dispatch(inputs)) => {
             let note = decomposition_rework_note(disposition_bytes)?;
             dag::dispatch_decomposition_rework(pool, request_id, inputs, note).await?;
-            return Ok((digest, seq, Some(ResumeKind::DecompositionRework)));
+            return resolved_with_rearm(
+                pool,
+                request_id,
+                digest,
+                seq,
+                Some(ResumeKind::DecompositionRework),
+            )
+            .await;
         }
         Some(DecompositionReworkPlan::Exhausted) => {
-            return Ok((digest, seq, Some(ResumeKind::DecompositionReworkExhausted)));
+            return resolved_with_rearm(
+                pool,
+                request_id,
+                digest,
+                seq,
+                Some(ResumeKind::DecompositionReworkExhausted),
+            )
+            .await;
         }
         None => {}
     }
-    Ok((digest, seq, None))
+    resolved_with_rearm(pool, request_id, digest, seq, None).await
+}
+
+/// Delegates the recorded escalation disposition to the shared
+/// orchestration re-arm helper through `mambo-cli`. Both operator surfaces
+/// — the CLI's [`resolve_escalation_inner`] and the MCP
+/// `resolve_escalation` verb — call this one function, so `mcp-operator`
+/// reaches the helper without importing `orchestration` or changing any
+/// Cargo dependency.
+pub async fn rearm_program_dispatch_after_disposition(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+) -> Result<orchestration::program_dispatch::driver::DispatchRearmOutcome, String> {
+    let artifacts = ArtifactStore::new(pool.clone());
+    let store = run_state::RunStateStore::Postgres(pool.clone());
+    orchestration::program_dispatch::driver::rearm_program_dispatch_after_disposition(
+        pool, &artifacts, &store, request_id,
+    )
+    .await
+}
+
+/// Finalizes a recorded disposition: re-arms the program dispatch driver
+/// when the resolved request belongs to a ratified, unpaused program.
+async fn resolved_with_rearm(
+    pool: &sqlx::PgPool,
+    request_id: &str,
+    digest: String,
+    seq: i64,
+    resume: Option<ResumeKind>,
+) -> Result<(String, i64, Option<ResumeKind>), CommandFailure> {
+    rearm_program_dispatch_after_disposition(pool, request_id)
+        .await
+        .map_err(|error| {
+            CommandFailure::new(format!(
+                "escalation disposition was recorded, but program-dispatch re-arm failed: \
+                 {error}"
+            ))
+        })?;
+    Ok((digest, seq, resume))
 }
 
 /// What a rejected decomposition escalation buys: the one bounded rework
@@ -6676,6 +6741,12 @@ mod tests {
         .unwrap();
         sqlx::raw_sql(include_str!(
             "../../gh/migrations/0002_publication_target.sql"
+        ))
+        .execute(&migrator)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../run-state/migrations/0001_run_state.sql"
         ))
         .execute(&migrator)
         .await
@@ -10724,6 +10795,45 @@ actions = ["append-evidence"]
         assert_eq!(
             orchestration::plan_resume::plan_resume_run_key(request_id, &digest),
             format!("{request_id}:plan-resume:{digest}")
+        );
+    }
+
+    /// The CLI delegation reaches the shared orchestration helper: a
+    /// non-UUID request id is refused by THAT helper's parser (the
+    /// delegation constructs no DB work and adds no second
+    /// implementation).
+    #[tokio::test]
+    async fn rearm_delegation_reaches_the_shared_orchestration_helper() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://factory@127.0.0.1:1/factory")
+            .expect("lazy pool");
+        let error = super::rearm_program_dispatch_after_disposition(&pool, "not-a-uuid")
+            .await
+            .expect_err("the shared helper validates the request id");
+        assert!(
+            error.contains("disposition request id") && error.contains("is not a UUID"),
+            "expected the shared helper's validation error, got: {error}"
+        );
+    }
+
+    /// Every recorded-disposition return path of the CLI resolver runs
+    /// through `resolved_with_rearm`, which delegates the re-arm; its
+    /// failure is surfaced with the recorded-disposition context rather
+    /// than swallowed.
+    #[tokio::test]
+    async fn resolved_with_rearm_surfaces_delegation_errors() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://factory@127.0.0.1:1/factory")
+            .expect("lazy pool");
+        let failure =
+            super::resolved_with_rearm(&pool, "not-a-uuid", "sha256:fixture".to_owned(), 1, None)
+                .await
+                .expect_err("delegation failure is returned");
+        assert!(
+            failure.message.contains("program-dispatch re-arm failed")
+                && failure.message.contains("is not a UUID"),
+            "unexpected failure: {}",
+            failure.message
         );
     }
 }

@@ -1,0 +1,6 @@
+base = "db7308852b7ccf218a2ac0e4ba6891a10fc5e85d"
+
+[[declarations]]
+path = "crates/orchestration/tests/program_dispatch_workflow.rs"
+categories = ["test-path"]
+justification = "Updated two existing queue-view assertions from Option<(String, ...)> to Vec<(String, ...)> to match the ticket's required concurrent in-flight lane shape; tests were adapted, not weakened or removed."

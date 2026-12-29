@@ -37,7 +37,8 @@ use super::feature_sessions::{
 };
 use super::{
     DispatchControl, PARK_MEASURE_PREFIX, PROGRAM_DISPATCH_GATE, ParkReason,
-    ProgramDispatchDecision, ProgramDispatchRefusal, derive, lineage_measure, park_measure,
+    ProgramDispatchDecision, ProgramDispatchFacts, ProgramDispatchRefusal, derive, lineage_measure,
+    park_measure,
 };
 use crate::DurablePlanRequest;
 use crate::autonomy::{self, AutonomyStep};
@@ -46,8 +47,9 @@ use crate::execution::closure::{self, ClosureDecision};
 use crate::plan_resume::{
     PlanRevisionBasis, REVISION_PLATEAU_LIMIT, revision_basis_measure, revision_plateau_measure,
 };
-use crate::program_authority::AuthorityMember;
+use crate::program_authority::{AuthorityMember, load_chain_authority};
 use crate::workflow::PlanningRequest;
+use run_state::{RunStateStore, WorkflowKind};
 
 /// Default checkout alias and context budget for a member plan, matching
 /// the Gate P dispatch defaults so a member is planned exactly as a
@@ -180,11 +182,41 @@ const DEFAULT_PROGRAM_MAX_CONCURRENCY: usize = 2;
 const HARD_CAP_PROGRAM_MAX_CONCURRENCY: usize = 4;
 
 fn program_max_concurrency() -> usize {
-    std::env::var("MAMBO_PROGRAM_MAX_CONCURRENCY")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, HARD_CAP_PROGRAM_MAX_CONCURRENCY))
+    parse_program_max_concurrency(
+        std::env::var("MAMBO_PROGRAM_MAX_CONCURRENCY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Parses the concurrency knob: absent or unparseable falls back to the
+/// default (`2`), and every parsed value is clamped to `1..=4`.
+fn parse_program_max_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(1, HARD_CAP_PROGRAM_MAX_CONCURRENCY))
         .unwrap_or(DEFAULT_PROGRAM_MAX_CONCURRENCY)
+}
+
+/// Run-key suffix of the dependency-aware dispatch driver, deterministic
+/// per program (`{id}--dispatch-1`).
+pub const DISPATCH_RUN_SUFFIX: &str = "--dispatch-1";
+
+/// Step stamped on a dispatch row re-armed by an escalation resolution.
+pub const DISPATCH_REARM_STEP: &str = "dispatch-rearmed";
+
+/// The outcome of an escalation-resolution re-arm attempt, returned to
+/// both operator surfaces for observability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchRearmOutcome {
+    /// The dispatch row moved (terminal or parked -> in-flight).
+    Rearmed,
+    /// The program is paused; no dispatch-row update was attempted.
+    Paused,
+    /// The request does not belong to a ratified program.
+    NoRatifiedProgram,
+    /// The conditional update touched no row (already in-flight, absent,
+    /// or awaiting human) — a clean no-op, never a double-enqueue.
+    NoTransition,
 }
 
 async fn program_dispatch_step_locked(
@@ -1815,39 +1847,228 @@ fn dispatch_lock_key(program_id: Uuid) -> i64 {
     i64::from_be_bytes(bytes)
 }
 
+// ---------------------------------------------------------------------------
+// Escalation-resolution re-arm (MAMBO-4754-01 §2.2).
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct PlanRunPayloadProbe {
+    request: PlanningRequestProbe,
+}
+
+#[derive(Deserialize)]
+struct PlanningRequestProbe {
+    request: RequestEnvelopeProbe,
+}
+
+#[derive(Deserialize)]
+struct RequestEnvelopeProbe {
+    requester: RequesterProbe,
+}
+
+#[derive(Deserialize)]
+struct RequesterProbe {
+    #[serde(default)]
+    parent_request_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct ExecutionRunPayloadProbe {
+    planning_request_id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct ResumeRunPayloadProbe {
+    request_id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct ProgramDispatchRunPayloadProbe {
+    program_id: Uuid,
+}
+
+/// Maps an escalation-resolution request id to its ratified program id,
+/// using the run-state payloads the engine already stores:
+///
+/// * a program request is its own program (`program` / decomposition rows);
+/// * a member planning run joins back to its program through
+///   `request.request.requester.parent_request_id`;
+/// * a member execution run joins to its planning run via
+///   `planning_request_id`, then to the program by the planning rule;
+/// * resume rows point at the original planning/execution request.
+///
+/// A request with no program join is `None`, which the caller treats as a
+/// clean no-op. Malformed payloads are not recognized as program members
+/// rather than breaking a request that may be an ordinary standalone run.
+async fn program_for_disposition_request(
+    store: &RunStateStore,
+    request_id: Uuid,
+) -> Result<Option<Uuid>, String> {
+    let mut current = request_id;
+    for _ in 0..4 {
+        let Some(row) = store
+            .find(&current.to_string())
+            .await
+            .map_err(|error| format!("run-state lookup failed for {current}: {error}"))?
+        else {
+            return Ok(None);
+        };
+        match row.workflow {
+            WorkflowKind::Program | WorkflowKind::ProgramDecomposition => {
+                return Ok(Some(current));
+            }
+            WorkflowKind::Plan => {
+                let Ok(probe) = serde_json::from_value::<PlanRunPayloadProbe>(row.payload) else {
+                    return Ok(None);
+                };
+                return Ok(probe.request.request.requester.parent_request_id);
+            }
+            WorkflowKind::Execution => {
+                let Ok(probe) = serde_json::from_value::<ExecutionRunPayloadProbe>(row.payload)
+                else {
+                    return Ok(None);
+                };
+                current = probe.planning_request_id;
+            }
+            WorkflowKind::PlanResume | WorkflowKind::ExecutionResume => {
+                let Ok(probe) = serde_json::from_value::<ResumeRunPayloadProbe>(row.payload) else {
+                    return Ok(None);
+                };
+                current = probe.request_id;
+            }
+            WorkflowKind::ProgramDispatch => {
+                let Ok(probe) =
+                    serde_json::from_value::<ProgramDispatchRunPayloadProbe>(row.payload)
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(probe.program_id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The one shared re-arm helper (MAMBO-4754-01 §2.2): maps a recorded
+/// disposition's request id to its ratified program, reads the
+/// authoritative pause state ONLY through
+/// [`assemble_program_dispatch_facts`] (`facts.paused`), and — when not
+/// paused — atomically moves `<program-id>--dispatch-1` from `terminal`
+/// or `parked` to `in_flight` in one conditional update.
+///
+/// Returns cleanly when the request belongs to no ratified program or the
+/// program is paused. Database errors raise to the caller; there is no
+/// retry loop here.
+pub async fn rearm_program_dispatch_after_disposition(
+    pool: &sqlx::PgPool,
+    artifacts: &ArtifactStore,
+    store: &RunStateStore,
+    request_id: &str,
+) -> Result<DispatchRearmOutcome, String> {
+    let request_uuid = Uuid::parse_str(request_id)
+        .map_err(|_| format!("disposition request id {request_id:?} is not a UUID"))?;
+    let evidence = EvidenceStore::new(pool.clone());
+    let program_id = match program_for_disposition_request(store, request_uuid).await? {
+        Some(program_id) => program_id,
+        None => {
+            // A program request may have no run row in a replay/fixture;
+            // its own evidence chain still carries the ratified authority.
+            if load_chain_authority(&evidence, artifacts, &request_uuid.to_string())
+                .await?
+                .is_some()
+            {
+                request_uuid
+            } else {
+                return Ok(DispatchRearmOutcome::NoRatifiedProgram);
+            }
+        }
+    };
+    if load_chain_authority(&evidence, artifacts, &program_id.to_string())
+        .await?
+        .is_none()
+    {
+        return Ok(DispatchRearmOutcome::NoRatifiedProgram);
+    }
+    let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
+    rearm_dispatch_row_for_program(store, program_id, &context.facts).await
+}
+
+/// The conditional-row half of the shared helper, over the authoritative
+/// program facts: paused is a complete no-op; otherwise exactly one
+/// conditional update re-arms the dispatch row.
+async fn rearm_dispatch_row_for_program(
+    store: &RunStateStore,
+    program_id: Uuid,
+    facts: &ProgramDispatchFacts,
+) -> Result<DispatchRearmOutcome, String> {
+    if facts.paused {
+        return Ok(DispatchRearmOutcome::Paused);
+    }
+    let run_key = format!("{program_id}{DISPATCH_RUN_SUFFIX}");
+    let rearmed = store
+        .rearm_terminal_or_parked(&run_key, DISPATCH_REARM_STEP)
+        .await
+        .map_err(|error| format!("dispatch row re-arm failed for {run_key}: {error}"))?;
+    Ok(if rearmed {
+        DispatchRearmOutcome::Rearmed
+    } else {
+        DispatchRearmOutcome::NoTransition
+    })
+}
+
 /// The derived queue rendered for `mambo program show`, assembled live.
+/// Concurrency comes from `MAMBO_PROGRAM_MAX_CONCURRENCY` (default `2`,
+/// capped at `4`) so every live lane is displayed instead of tripping the
+/// serial-invariant refusal at `N > 1`.
 pub async fn program_queue_view(
     pool: &sqlx::PgPool,
     artifacts: &ArtifactStore,
     program_id: Uuid,
 ) -> Result<QueueView, String> {
     let context = assemble_program_dispatch_facts(pool, artifacts, program_id).await?;
-    let queue = super::derive_queue_with_limit(&context.facts, HARD_CAP_PROGRAM_MAX_CONCURRENCY)
+    let max_concurrency = program_max_concurrency();
+    let queue = super::derive_queue_with_limit(&context.facts, max_concurrency)
         .map_err(|refusal| refusal.to_string())?;
-    let next =
-        match super::derive_with_concurrency(&context.facts, HARD_CAP_PROGRAM_MAX_CONCURRENCY) {
-            Ok(ProgramDispatchDecision::Dispatch { member_id, .. }) => Some(member_id),
-            _ => None,
-        };
-    Ok(QueueView {
-        paused: context.facts.paused,
-        spent_usd: context.facts.spent_usd,
-        envelope_budget_usd: context.facts.envelope_budget_usd,
-        in_flight: queue.in_flight().map(|(id, plan)| (id.to_owned(), plan)),
-        ready: queue.ready.clone(),
-        blocked: queue.blocked.clone(),
-        parked: queue
-            .parked()
-            .into_iter()
-            .map(|(id, status)| (id.to_owned(), status.as_str().to_owned()))
-            .collect(),
-        statuses: queue
-            .statuses
-            .iter()
-            .map(|(id, status)| (id.clone(), status.as_str().to_owned()))
-            .collect(),
-        next_dispatch: next,
-    })
+    let next = match super::derive_with_concurrency(&context.facts, max_concurrency) {
+        Ok(ProgramDispatchDecision::Dispatch { member_id, .. }) => Some(member_id),
+        _ => None,
+    };
+    Ok(QueueView::from_derived(&context.facts, &queue, next))
+}
+
+impl QueueView {
+    /// Projects one derived queue into the operator view, preserving
+    /// every concurrent in-flight lane in build order.
+    #[must_use]
+    pub fn from_derived(
+        facts: &ProgramDispatchFacts,
+        queue: &super::ProgramQueue,
+        next_dispatch: Option<String>,
+    ) -> Self {
+        Self {
+            paused: facts.paused,
+            spent_usd: facts.spent_usd,
+            envelope_budget_usd: facts.envelope_budget_usd,
+            in_flight: queue
+                .in_flight_lanes()
+                .into_iter()
+                .map(|(id, plan)| (id.to_owned(), plan))
+                .collect(),
+            ready: queue.ready.clone(),
+            blocked: queue.blocked.clone(),
+            parked: queue
+                .parked()
+                .into_iter()
+                .map(|(id, status)| (id.to_owned(), status.as_str().to_owned()))
+                .collect(),
+            statuses: queue
+                .statuses
+                .iter()
+                .map(|(id, status)| (id.clone(), status.as_str().to_owned()))
+                .collect(),
+            next_dispatch,
+        }
+    }
 }
 
 /// The live queue state `mambo program show` renders.
@@ -1856,7 +2077,7 @@ pub struct QueueView {
     pub paused: bool,
     pub spent_usd: f64,
     pub envelope_budget_usd: f64,
-    pub in_flight: Option<(String, Uuid)>,
+    pub in_flight: Vec<(String, Uuid)>,
     pub ready: Vec<String>,
     pub blocked: Vec<String>,
     pub parked: Vec<(String, String)>,
@@ -2581,5 +2802,355 @@ mod tests {
             1,
             "a repeated poll never re-attempts a recovered take"
         );
+    }
+
+    fn memory_store() -> RunStateStore {
+        RunStateStore::Memory(run_state::MemoryRuns::default())
+    }
+
+    fn fixture_program_id() -> Uuid {
+        Uuid::parse_str(PROGRAM).expect("fixture program id")
+    }
+
+    fn rearm_facts(paused: bool) -> ProgramDispatchFacts {
+        use crate::program_authority::{PROGRAM_AUTHORITY_SCHEMA_VERSION, ProgramAuthority};
+        let program_id = fixture_program_id();
+        ProgramDispatchFacts {
+            program_id,
+            authority: ProgramAuthority {
+                schema_version: PROGRAM_AUTHORITY_SCHEMA_VERSION.to_owned(),
+                program_id,
+                gate: "dag".to_owned(),
+                approver: "operator/fixture".to_owned(),
+                approval_id: "approval-row".to_owned(),
+                approved_digest: format!("sha256:{}", "ab".repeat(32)),
+                members: Vec::new(),
+            },
+            edges: Vec::new(),
+            lineages: Vec::new(),
+            envelope_budget_usd: 100.0,
+            spent_usd: 0.0,
+            paused,
+            retry_grants: BTreeMap::new(),
+            budget_grants: BTreeMap::new(),
+            feature_tickets: Vec::new(),
+            session_grants: BTreeMap::new(),
+            member_deliverables: BTreeMap::new(),
+        }
+    }
+
+    fn dispatch_run_key(program_id: Uuid) -> String {
+        format!("{program_id}{DISPATCH_RUN_SUFFIX}")
+    }
+
+    /// Program, member planning and member execution requests all map to
+    /// the ratified program; standalone requests map to none. The plan
+    /// join is the envelope's `requester.parent_request_id`, and an
+    /// execution joins through its planning request.
+    #[tokio::test]
+    async fn disposition_requests_map_through_run_payloads_to_their_program() {
+        let store = memory_store();
+        let program_id = fixture_program_id();
+        let plan_id = Uuid::parse_str("01900000-0000-7000-8000-000000000401").expect("id");
+        let execution_id = Uuid::parse_str("01900000-0000-7000-8000-000000000402").expect("id");
+        let standalone_plan = Uuid::parse_str("01900000-0000-7000-8000-000000000403").expect("id");
+        let standalone_execution =
+            Uuid::parse_str("01900000-0000-7000-8000-000000000404").expect("id");
+
+        store
+            .enqueue(
+                &program_id.to_string(),
+                WorkflowKind::Program,
+                &serde_json::json!({"program_id": program_id}),
+            )
+            .await
+            .expect("program row");
+        store
+            .enqueue(
+                &plan_id.to_string(),
+                WorkflowKind::Plan,
+                &serde_json::json!({
+                    "request": {"request": {"requester": {"parent_request_id": program_id}}}
+                }),
+            )
+            .await
+            .expect("member plan row");
+        store
+            .enqueue(
+                &execution_id.to_string(),
+                WorkflowKind::Execution,
+                &serde_json::json!({"planning_request_id": plan_id}),
+            )
+            .await
+            .expect("member execution row");
+        store
+            .enqueue(
+                &standalone_plan.to_string(),
+                WorkflowKind::Plan,
+                &serde_json::json!({
+                    "request": {"request": {"requester": {"parent_request_id": null}}}
+                }),
+            )
+            .await
+            .expect("standalone plan row");
+        store
+            .enqueue(
+                &standalone_execution.to_string(),
+                WorkflowKind::Execution,
+                &serde_json::json!({"planning_request_id": standalone_plan}),
+            )
+            .await
+            .expect("standalone execution row");
+
+        assert_eq!(
+            program_for_disposition_request(&store, program_id)
+                .await
+                .expect("lookup"),
+            Some(program_id)
+        );
+        assert_eq!(
+            program_for_disposition_request(&store, plan_id)
+                .await
+                .expect("lookup"),
+            Some(program_id)
+        );
+        assert_eq!(
+            program_for_disposition_request(&store, execution_id)
+                .await
+                .expect("lookup"),
+            Some(program_id)
+        );
+        assert_eq!(
+            program_for_disposition_request(&store, standalone_plan)
+                .await
+                .expect("lookup"),
+            None
+        );
+        assert_eq!(
+            program_for_disposition_request(&store, standalone_execution)
+                .await
+                .expect("lookup"),
+            None
+        );
+        assert_eq!(
+            program_for_disposition_request(&store, Uuid::now_v7())
+                .await
+                .expect("lookup"),
+            None
+        );
+    }
+
+    /// A terminal dispatch row re-arms to in-flight exactly once.
+    #[tokio::test]
+    async fn terminal_dispatch_row_rearms_to_in_flight() {
+        let store = memory_store();
+        let program_id = fixture_program_id();
+        let run_key = dispatch_run_key(program_id);
+        store
+            .enqueue(
+                &run_key,
+                WorkflowKind::ProgramDispatch,
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("enqueue");
+        store
+            .complete(&run_key, run_state::RunStatus::Terminal, "dispatch-parked")
+            .await
+            .expect("terminal");
+
+        let outcome = rearm_dispatch_row_for_program(&store, program_id, &rearm_facts(false))
+            .await
+            .expect("re-arm");
+        assert_eq!(outcome, DispatchRearmOutcome::Rearmed);
+        let row = store.find(&run_key).await.expect("find").expect("row");
+        assert_eq!(row.status, run_state::RunStatus::InFlight);
+        assert_eq!(row.step, DISPATCH_REARM_STEP);
+        assert_eq!(row.attempts, 0);
+        assert!(row.last_error.is_none());
+    }
+
+    /// A parked dispatch row re-arms to in-flight and clears the park
+    /// error and attempt count.
+    #[tokio::test]
+    async fn parked_dispatch_row_rearms_to_in_flight() {
+        let store = memory_store();
+        let program_id = fixture_program_id();
+        let run_key = dispatch_run_key(program_id);
+        store
+            .enqueue(
+                &run_key,
+                WorkflowKind::ProgramDispatch,
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("enqueue");
+        assert_eq!(
+            store
+                .record_failure(&run_key, "parked on escalation", 1)
+                .await
+                .expect("park"),
+            run_state::RunStatus::Parked
+        );
+
+        let outcome = rearm_dispatch_row_for_program(&store, program_id, &rearm_facts(false))
+            .await
+            .expect("re-arm");
+        assert_eq!(outcome, DispatchRearmOutcome::Rearmed);
+        let row = store.find(&run_key).await.expect("find").expect("row");
+        assert_eq!(row.status, run_state::RunStatus::InFlight);
+        assert_eq!(row.step, DISPATCH_REARM_STEP);
+        assert_eq!(row.attempts, 0);
+        assert!(row.last_error.is_none());
+    }
+
+    /// The authoritative pause state is a complete no-op: a terminal (or
+    /// parked) dispatch row is never touched while paused.
+    #[tokio::test]
+    async fn paused_program_performs_no_dispatch_row_update() {
+        let store = memory_store();
+        let program_id = fixture_program_id();
+        let run_key = dispatch_run_key(program_id);
+        store
+            .enqueue(
+                &run_key,
+                WorkflowKind::ProgramDispatch,
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("enqueue");
+        store
+            .complete(&run_key, run_state::RunStatus::Terminal, "dispatch-parked")
+            .await
+            .expect("terminal");
+
+        let outcome = rearm_dispatch_row_for_program(&store, program_id, &rearm_facts(true))
+            .await
+            .expect("paused no-op");
+        assert_eq!(outcome, DispatchRearmOutcome::Paused);
+        let row = store.find(&run_key).await.expect("find").expect("row");
+        assert_eq!(row.status, run_state::RunStatus::Terminal);
+        assert_eq!(row.step, "dispatch-parked");
+    }
+
+    /// A repeated re-arm is a clean zero-row no-op, and an already
+    /// in-flight row is never moved or double-enqueued.
+    #[tokio::test]
+    async fn repeated_and_in_flight_rearms_are_clean_noops() {
+        let store = memory_store();
+        let program_id = fixture_program_id();
+        let run_key = dispatch_run_key(program_id);
+        store
+            .enqueue(
+                &run_key,
+                WorkflowKind::ProgramDispatch,
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("enqueue");
+        assert_eq!(
+            rearm_dispatch_row_for_program(&store, program_id, &rearm_facts(false))
+                .await
+                .expect("in-flight no-op"),
+            DispatchRearmOutcome::NoTransition
+        );
+
+        store
+            .complete(&run_key, run_state::RunStatus::Terminal, "dispatch-parked")
+            .await
+            .expect("terminal");
+        assert_eq!(
+            rearm_dispatch_row_for_program(&store, program_id, &rearm_facts(false))
+                .await
+                .expect("first re-arm"),
+            DispatchRearmOutcome::Rearmed
+        );
+        assert_eq!(
+            rearm_dispatch_row_for_program(&store, program_id, &rearm_facts(false))
+                .await
+                .expect("repeat"),
+            DispatchRearmOutcome::NoTransition
+        );
+        let row = store.find(&run_key).await.expect("find").expect("row");
+        assert_eq!(row.status, run_state::RunStatus::InFlight);
+    }
+
+    /// Concurrent re-arm attempts race on the one conditional update:
+    /// exactly one observes the transition and the rest see a clean
+    /// no-op, so the dispatch row is never double-enqueued.
+    #[tokio::test]
+    async fn concurrent_rearms_transition_the_dispatch_row_exactly_once() {
+        let store = memory_store();
+        let program_id = fixture_program_id();
+        let run_key = dispatch_run_key(program_id);
+        store
+            .enqueue(
+                &run_key,
+                WorkflowKind::ProgramDispatch,
+                &serde_json::json!({}),
+            )
+            .await
+            .expect("enqueue");
+        store
+            .complete(&run_key, run_state::RunStatus::Terminal, "dispatch-parked")
+            .await
+            .expect("terminal");
+
+        let facts = rearm_facts(false);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let facts = facts.clone();
+            handles.push(tokio::spawn(async move {
+                rearm_dispatch_row_for_program(&store, program_id, &facts).await
+            }));
+        }
+        let mut rearmed = 0;
+        let mut unchanged = 0;
+        for handle in handles {
+            match handle.await.expect("task").expect("outcome") {
+                DispatchRearmOutcome::Rearmed => rearmed += 1,
+                DispatchRearmOutcome::NoTransition => unchanged += 1,
+                other => panic!("unexpected concurrent outcome: {other:?}"),
+            }
+        }
+        assert_eq!(rearmed, 1, "exactly one caller re-arms the row");
+        assert_eq!(unchanged, 7, "the rest see a zero-row no-op");
+        let row = store.find(&run_key).await.expect("find").expect("row");
+        assert_eq!(row.status, run_state::RunStatus::InFlight);
+    }
+
+    /// A store/database failure from the conditional update is returned
+    /// to the caller, never swallowed into a retry loop.
+    #[tokio::test]
+    async fn rearm_database_errors_are_returned_to_the_caller() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://factory@127.0.0.1:1/factory")
+            .expect("lazy pool");
+        let store = RunStateStore::Postgres(pool);
+        let error =
+            rearm_dispatch_row_for_program(&store, fixture_program_id(), &rearm_facts(false))
+                .await
+                .expect_err("database failure is returned");
+        assert!(
+            error.contains("dispatch row re-arm failed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// The concurrency knob defaults to 2, honours `1..=4`, and clamps
+    /// anything outside the bounded range.
+    #[test]
+    fn program_max_concurrency_reads_default_and_caps_at_four() {
+        assert_eq!(parse_program_max_concurrency(None), 2);
+        assert_eq!(parse_program_max_concurrency(Some("")), 2);
+        assert_eq!(parse_program_max_concurrency(Some("nonsense")), 2);
+        assert_eq!(parse_program_max_concurrency(Some("1")), 1);
+        assert_eq!(parse_program_max_concurrency(Some(" 2 ")), 2);
+        assert_eq!(parse_program_max_concurrency(Some("3")), 3);
+        assert_eq!(parse_program_max_concurrency(Some("4")), 4);
+        assert_eq!(parse_program_max_concurrency(Some("5")), 4);
+        assert_eq!(parse_program_max_concurrency(Some("0")), 1);
     }
 }
