@@ -1456,6 +1456,221 @@ button {
   transform: translateY(0);
 }
 
+/* ------------------------------------------------------------------------- */
+/* MAMBO-4755-01 — Running now, paused toggle, rollup and slice rows         */
+/* ------------------------------------------------------------------------- */
+
+.running-strip {
+  max-width: 1380px;
+  margin: 18px auto 0;
+  padding: 14px 18px;
+  background: var(--surface);
+  border: 1px solid var(--amber-border);
+  border-radius: var(--radius-lg);
+}
+
+.running-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.running-strip-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--amber);
+}
+
+.running-strip-hint {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+
+.running-empty {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  padding: 6px 2px;
+}
+
+.running-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.running-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  flex-wrap: wrap;
+}
+
+.running-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.running-ticket {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.running-slice {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.running-stage {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--amber);
+}
+
+.running-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  flex-wrap: wrap;
+}
+
+.running-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* An explicit [hidden] rule: author `display` declarations (e.g. the
+   paused list's flex column) would otherwise outrank the UA stylesheet and
+   keep a hidden mount on screen. */
+.running-strip[hidden],
+.paused-mount[hidden],
+.paused-list[hidden],
+.inspector-rollup[hidden],
+.inspector-slices[hidden] {
+  display: none;
+}
+
+.paused-mount {
+  margin: 0 0 18px;
+}
+
+.paused-toggle {
+  font-size: 12px;
+}
+
+.paused-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.paused-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  flex-wrap: wrap;
+}
+
+.rollup-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.rollup-box {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.rollup-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+}
+
+.rollup-value {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.slice-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.slice-row-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.slice-name {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.slice-meta {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.slice-link {
+  font-size: 12px;
+  color: var(--amber);
+  text-decoration: none;
+}
+
+.slice-link:hover {
+  text-decoration: underline;
+}
+
+.ticket-slices-cell {
+  padding: 0 12px 12px;
+}
+
+.inspector-rollup {
+  margin-bottom: 14px;
+}
+
+.inspector-slices {
+  margin-bottom: 14px;
+}
+
 @media (max-width: 900px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .epics-grid { grid-template-columns: 1fr; }

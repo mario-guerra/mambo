@@ -25,6 +25,12 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use dashboard::{DashboardState, read_only_pool, router};
+use tower::ServiceExt;
+
 /// Class names that are allowed to carry **emerald** — each one names a
 /// verified or passing state, never an artifact.
 const EMERALD_STATES: [&str; 7] = [
@@ -1536,4 +1542,204 @@ fn every_preview_explains_the_state_its_row_shows() {
         quoted_nothing > 0,
         "no disposed preview exercises the missing-document case (a dash and the pointer)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// MAMBO-4755-01 — live-status projection contract
+//
+// The projections themselves (zombie-plan exclusion, slice parsing /
+// mapping / rollup / spend, paused-item separation, running-now ordering)
+// are deterministic unit scenarios in `src/api.rs` (`mod tests`), where the
+// pure functions live. This half drives the *served* contract through the
+// real router: the workbench mounts the operator sees, the text-safe DOM
+// rendering and GET-only fetch discipline of the script that fills them,
+// and the read-only method rejection on every projection route.
+// ---------------------------------------------------------------------------
+
+/// The production router over an unreachable lazy pool: a request that
+/// answers below proves it never touched the database.
+fn offline_router() -> Router {
+    let pool = read_only_pool("postgres://dashboard_fidelity_probe@127.0.0.1:1/void")
+        .expect("parseable database URL");
+    router(DashboardState::new(pool))
+}
+
+async fn send(request: Request<Body>) -> (StatusCode, String) {
+    let response = offline_router()
+        .oneshot(request)
+        .await
+        .expect("router answers");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("response body reads");
+    (
+        status,
+        String::from_utf8(body.to_vec()).expect("utf-8 body"),
+    )
+}
+
+async fn get(path: &str) -> (StatusCode, String) {
+    send(
+        Request::get(path)
+            .body(Body::empty())
+            .expect("request builds"),
+    )
+    .await
+}
+
+/// The braces-balanced body of `function name(...) { ... }` in `source`.
+fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let needle = format!("function {name}(");
+    let start = source
+        .find(&needle)
+        .unwrap_or_else(|| panic!("`{name}` is missing from workbench.js"));
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("function declares a body");
+    let mut depth = 0usize;
+    for (offset, ch) in source[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[open..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("`{name}` has an unbalanced body");
+}
+
+/// AC — the workbench page carries the stable mounts the Running-now rail
+/// and the paused list render into, and its empty state is the exact
+/// sentence the operator asked for. The page itself fails closed while the
+/// database is unreachable, so the contract is read from the template the
+/// binary embeds.
+#[test]
+fn the_workbench_template_carries_the_running_now_and_paused_mounts() {
+    let html = read("templates/workbench.html");
+    for mount in [
+        "running-now",
+        "running-now-empty",
+        "running-now-list",
+        "paused-items",
+        "paused-toggle",
+        "paused-list",
+        "inspector-rollup",
+        "inspector-slices",
+        "inspector-detail",
+    ] {
+        assert!(
+            html.contains(&format!("id=\"{mount}\"")),
+            "workbench.html must provide the stable `{mount}` mount"
+        );
+    }
+    assert!(
+        html.contains("No active executions right now"),
+        "the Running-now empty state text must be in the served page"
+    );
+}
+
+/// AC — the script renders the live projections through text-safe DOM
+/// APIs: no `innerHTML` markup built from API data in any of the new
+/// projection renderers.
+#[tokio::test]
+async fn the_live_projections_render_through_text_safe_dom_apis() {
+    let (status, js) = get("/assets/workbench.js").await;
+    assert_eq!(status, StatusCode::OK, "the workbench script serves");
+    for renderer in [
+        "renderRunningNow",
+        "renderPausedItems",
+        "fillSliceRows",
+        "fillLiveCell",
+        "renderInspectorRollup",
+        "renderInspectorSlices",
+    ] {
+        let body = function_body(&js, renderer);
+        assert!(
+            !body.contains("innerHTML"),
+            "`{renderer}` must build its nodes with text-safe DOM APIs, not markup strings"
+        );
+        assert!(
+            body.contains("textContent") && body.contains("dom("),
+            "`{renderer}` must set text through textContent on created elements"
+        );
+    }
+    for label in ["Show paused (", "Hide paused ("] {
+        assert!(
+            js.contains(label),
+            "the paused toggle must speak `{label}N)`"
+        );
+    }
+}
+
+/// AC — the workbench is read-only at the client boundary too: every
+/// fetch is a plain GET (no verb, body or headers), so no projection
+/// control can become a mutation.
+#[tokio::test]
+async fn the_workbench_script_only_issues_get_fetches() {
+    let (_, js) = get("/assets/workbench.js").await;
+    for forbidden in [
+        "method:", "body:", "headers:", "POST", "PUT", "PATCH", "DELETE",
+    ] {
+        assert!(
+            !js.contains(forbidden),
+            "workbench.js must not send `{forbidden}` — the dashboard is GET-only"
+        );
+    }
+    let fetches = js.matches("fetch(").count();
+    assert!(fetches > 0, "the script still polls its read endpoints");
+    for (index, _) in js.match_indices("fetch(") {
+        let call = js[index + "fetch(".len()..].trim_start();
+        assert!(
+            call.starts_with("`/api/") || call.starts_with("'/api/"),
+            "every fetch target must be a read endpoint of this dashboard: {}",
+            &call[..call.len().min(48)]
+        );
+    }
+}
+
+/// AC — routes remain GET-only. Every projection route (and both served
+/// assets) rejects the mutation verbs with 405, and the GET forms are
+/// still routed.
+#[tokio::test]
+async fn every_projection_route_rejects_mutation_methods() {
+    let run_id = "0193c9e4-7f3a-7000-8000-0123456789ab";
+    let paths = [
+        "/".to_owned(),
+        "/api/overview".to_owned(),
+        format!("/api/programs/{run_id}"),
+        format!("/api/runs/{run_id}"),
+        format!("/api/runs/{run_id}/transcript/stage-1"),
+        "/assets/workbench.js".to_owned(),
+        "/assets/workbench.css".to_owned(),
+    ];
+    for path in &paths {
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .expect("request builds");
+            let (status, _) = send(request).await;
+            assert_eq!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path} must be rejected"
+            );
+        }
+    }
+    // The GET forms stay routed. The data routes fail closed while the
+    // database is unreachable (and each such probe would pay a pool acquire
+    // timeout), so the static assets — the contract this ticket adds —
+    // carry the positive half here; the route table's GET registrations are
+    // held by `every_route_is_preserved_and_read_only` above.
+    for path in ["/assets/workbench.js", "/assets/workbench.css", "/health"] {
+        let (status, _) = get(path).await;
+        assert_eq!(status, StatusCode::OK, "GET {path} must stay routed");
+    }
 }

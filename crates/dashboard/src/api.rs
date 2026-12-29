@@ -27,8 +27,8 @@ use orchestration::program_dispatch::board::{
     BoardPosition, BoardRow, ProgramBoard, assemble_program_board,
 };
 use runs::{
-    Queue, RunSummary, RunsFilter, StageFact, StageOperation, SubStatus, TimelineEvent,
-    program_generation_label,
+    EnvelopeFacts, Queue, RunDetail, RunSummary, RunsFilter, StageFact, StageOperation, SubStatus,
+    TimelineEvent, program_generation_label,
 };
 use serde::Serialize;
 use sqlx::{PgPool, Row};
@@ -68,7 +68,9 @@ pub(crate) struct OverviewResponse {
     generated_at: String,
     counts: OverviewCounts,
     total_spend_usd: f64,
+    running_now: Vec<RunningNowDto>,
     needs_move: Vec<ActionItemDto>,
+    paused_items: Vec<ActionItemDto>,
     programs: Vec<ProgramEntryDto>,
     standalone: Vec<StandaloneEntryDto>,
 }
@@ -104,6 +106,30 @@ struct ActiveMemberPillDto {
     model: Option<String>,
 }
 
+/// One genuinely executing run — the overview's Running-now rail
+/// (MAMBO-4755-01). Only runs in flight with a live stage signal (an open
+/// stage operation or a fresh heartbeat) are ever emitted, newest
+/// activity first.
+#[derive(Debug, Serialize)]
+pub(crate) struct RunningNowDto {
+    request_id: String,
+    parent_request_id: Option<String>,
+    ticket_name: String,
+    slice_id: Option<String>,
+    slice_title: Option<String>,
+    slice_index: Option<usize>,
+    slice_total: Option<usize>,
+    stage_name: Option<String>,
+    attempt: Option<i64>,
+    duration: String,
+    heartbeat_state: Option<String>,
+    last_beat_age: Option<String>,
+    calls: i64,
+    cost_usd: f64,
+    transcript_url: Option<String>,
+    detail_url: String,
+}
+
 #[derive(Debug, Serialize)]
 struct ProgramEntryDto {
     program_id: String,
@@ -118,6 +144,8 @@ struct ProgramEntryDto {
     member_queued: usize,
     paused: bool,
     spent_usd: f64,
+    total_spend_usd: f64,
+    slice_progress: SliceProgressDto,
     envelope_budget_usd: f64,
     age: String,
     last_activity_at: String,
@@ -138,8 +166,12 @@ struct StandaloneEntryDto {
     status_label: String,
     live_stage: Option<String>,
     live_calls: i64,
+    live: Option<LiveStageDto>,
     child_count: usize,
     spent_usd: f64,
+    total_spend_usd: f64,
+    slices: Vec<PlanSliceDto>,
+    slice_progress: SliceProgressDto,
     age: String,
     last_activity_at: String,
 }
@@ -177,7 +209,7 @@ struct PlanningGenDto {
     age: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct LiveStageDto {
     stage_name: String,
     stage_id: Option<String>,
@@ -220,6 +252,50 @@ struct PriorTakeDto {
     state: String,
 }
 
+/// One ordered plan slice (MAMBO-4755-01): a `# <MEMBER-ID>: <title>`
+/// member heading from the plan's `tickets` stage artifact, linked to the
+/// child execution that ran it. A slice with no child yet reads `pending`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct PlanSliceDto {
+    index: usize,
+    slice_id: String,
+    title: String,
+    status: String,
+    request_id: Option<String>,
+    short_id: Option<String>,
+    stage: Option<String>,
+    heartbeat_state: Option<String>,
+    heartbeat_age: Option<String>,
+    duration: String,
+    spent_usd: f64,
+    transcript_url: Option<String>,
+}
+
+/// Rolled-up progress over a plan's ordered slices: how many finished, how
+/// many are planned, and which slice is executing right now.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct SliceProgressDto {
+    completed: usize,
+    total: usize,
+    current_slice_id: Option<String>,
+    current_stage: Option<String>,
+    current_duration: Option<String>,
+    current_heartbeat_age: Option<String>,
+}
+
+impl SliceProgressDto {
+    fn empty() -> Self {
+        Self {
+            completed: 0,
+            total: 0,
+            current_slice_id: None,
+            current_stage: None,
+            current_duration: None,
+            current_heartbeat_age: None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct MemberDetailDto {
     member_id: String,
@@ -256,9 +332,15 @@ pub(crate) struct RunInspectorResponse {
     queue: String,
     sub_status: String,
     parent_request_id: Option<String>,
+    slice_id: Option<String>,
+    slice_index: Option<usize>,
+    slice_total: Option<usize>,
     age: String,
     duration: String,
     spend: RunSpendDto,
+    total_spend_usd: f64,
+    slices: Vec<PlanSliceDto>,
+    slice_progress: SliceProgressDto,
     stages: Vec<InspectorStageDto>,
     escalation: Option<EscalationDto>,
     children: Vec<SliceSummaryDto>,
@@ -886,6 +968,575 @@ fn classify_standalone_status(summary: &RunSummary) -> (&'static str, String) {
 }
 
 // ---------------------------------------------------------------------------
+// MAMBO-4755-01 — live-status projections.
+//
+// Everything in this block is pure in its arguments (explicit `now`, no
+// I/O): the handlers below gather the batched reads and hand them to
+// these functions, and the unit tests at the foot of the file drive the
+// exact same functions with deterministic fixtures.
+// ---------------------------------------------------------------------------
+
+/// A day without activity is history, not live work: `needs_move` keeps
+/// the operator's live queue and anything older collapses into
+/// `paused_items` behind the UI toggle.
+const STALE_ACTION_SECONDS: i64 = 86_400;
+
+/// The planning stage whose artifact declares a plan's execution slices.
+const TICKETS_STAGE: &str = "tickets";
+
+/// One `# <MEMBER-ID>: <title>` member heading from a plan's `tickets`
+/// stage artifact — one planned execution slice, in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanSliceSpec {
+    id: String,
+    title: String,
+}
+
+/// Why a `tickets` artifact yields no slices. Every variant degrades to
+/// `slices: []` (plan-only rollup) at the projection boundary: a display
+/// read never invents slices from an artifact it cannot read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SliceParseError {
+    NotUtf8,
+    NoPreamble,
+    NoMembers,
+    DuplicateMember(String),
+}
+
+/// Parses the ordered member headings of a `tickets` stage artifact.
+///
+/// Grammar (the one `orchestration::execution::tickets` enforces): the
+/// first level-one heading `# <PARENT>: <title>` is the preamble naming
+/// the parent ticket; every later level-one heading whose identifier
+/// extends it as `<PARENT>-<ASCII alphanumerics>` declares one member
+/// slice, in document order. A decomposition quotes ticket headings as
+/// examples, so headings inside fenced code blocks are skipped — the
+/// orchestration parser is dispatch-oriented and takes them at face
+/// value, which is wrong for a read-only display. A duplicate member
+/// identifier makes the artifact ambiguous and fails closed, exactly as
+/// the orchestration parser does.
+fn parse_plan_slices(artifact: &[u8]) -> Result<Vec<PlanSliceSpec>, SliceParseError> {
+    let text = std::str::from_utf8(artifact).map_err(|_| SliceParseError::NotUtf8)?;
+    let mut fence: Option<(char, usize)> = None;
+    let mut parent: Option<String> = None;
+    let mut members: Vec<PlanSliceSpec> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some((marker, width)) = fence {
+            if closes_fence(line, marker, width) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = opens_fence(line) {
+            fence = Some(open);
+            continue;
+        }
+        let Some(heading) = line.strip_prefix("# ") else {
+            continue;
+        };
+        let Some((id, title)) = heading.split_once(": ") else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() || id.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let Some(parent) = parent.as_deref() else {
+            parent = Some(id.to_owned());
+            continue;
+        };
+        let prefix = format!("{parent}-");
+        let Some(suffix) = id.strip_prefix(&prefix) else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            continue;
+        }
+        if !seen.insert(id.to_owned()) {
+            return Err(SliceParseError::DuplicateMember(id.to_owned()));
+        }
+        members.push(PlanSliceSpec {
+            id: id.to_owned(),
+            title: title.trim().to_owned(),
+        });
+    }
+
+    if parent.is_none() {
+        return Err(SliceParseError::NoPreamble);
+    }
+    if members.is_empty() {
+        return Err(SliceParseError::NoMembers);
+    }
+    Ok(members)
+}
+
+/// A CommonMark code fence opening on this line: up to three leading
+/// spaces then three or more backticks or tildes.
+fn opens_fence(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let width = trimmed.chars().take_while(|ch| *ch == marker).count();
+    (width >= 3).then_some((marker, width))
+}
+
+/// Closes a fence opened with `marker` × `width`: the same character
+/// repeated at least `width` times, followed only by whitespace.
+fn closes_fence(line: &str, marker: char, width: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let count = trimmed.chars().take_while(|ch| *ch == marker).count();
+    count >= width && trimmed.chars().skip(count).all(char::is_whitespace)
+}
+
+/// One child execution the slice mapping links a member heading to: its
+/// request id plus the ticket name that identifies it in the plan's
+/// decomposition (the dispatched member ticket's stem).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanSliceChild {
+    request_id: String,
+    ticket_name: String,
+}
+
+/// Links each ordered artifact slice to the child execution that ran it.
+///
+/// A child whose ticket name equals the slice identifier is that slice —
+/// the dispatch carries the member ticket path. Slices still unmatched
+/// take the remaining children in dispatch order, so an artifact whose
+/// members were dispatched under unrecognised ticket names still maps
+/// one-to-one instead of losing the link. A slice left with no child is
+/// pending. The returned vector is aligned with `specs`.
+fn map_plan_slices(specs: &[PlanSliceSpec], children: &[PlanSliceChild]) -> Vec<Option<usize>> {
+    let mut assigned: Vec<Option<usize>> = vec![None; specs.len()];
+    let mut used = vec![false; children.len()];
+
+    for (slot_index, spec) in specs.iter().enumerate() {
+        if let Some(child_index) = children.iter().enumerate().position(|(index, child)| {
+            !used[index] && child.ticket_name.eq_ignore_ascii_case(&spec.id)
+        }) {
+            used[child_index] = true;
+            assigned[slot_index] = Some(child_index);
+        }
+    }
+
+    for slot in &mut assigned {
+        if slot.is_some() {
+            continue;
+        }
+        let straggler = children.iter().enumerate().position(|(index, child)| {
+            !used[index]
+                && !specs
+                    .iter()
+                    .any(|spec| child.ticket_name.eq_ignore_ascii_case(&spec.id))
+        });
+        let Some(child_index) = straggler else {
+            break;
+        };
+        used[child_index] = true;
+        *slot = Some(child_index);
+    }
+
+    assigned
+}
+
+/// What one child execution contributes to its slice row.
+#[derive(Debug, Clone, PartialEq)]
+struct SliceChildFacts {
+    request_id: String,
+    ticket_name: String,
+    status: String,
+    stage: Option<String>,
+    heartbeat_state: Option<String>,
+    heartbeat_age: Option<String>,
+    duration: String,
+    spent_usd: f64,
+    transcript_url: Option<String>,
+    /// An open stage or fresh heartbeat — this child is executing now.
+    live: bool,
+    /// Terminal and completed: this slice is done.
+    completed: bool,
+}
+
+/// Builds one child's slice facts from its run summary, live stage
+/// signal, spend and transcript link. `live` wins over the queue state:
+/// a run with an open stage is executing whatever its evidence chain last
+/// narrated.
+fn slice_child_facts(
+    summary: &RunSummary,
+    live: Option<&LiveStageDto>,
+    spent_usd: f64,
+    transcript_url: Option<String>,
+) -> SliceChildFacts {
+    let completed = summary.queue == Queue::Terminal && summary.sub_status == SubStatus::Completed;
+    let status = if live.is_some() {
+        "running".to_owned()
+    } else {
+        match summary.queue {
+            Queue::InFlight => "queued".to_owned(),
+            _ => summary.sub_status.label().to_owned(),
+        }
+    };
+    let duration_seconds = (summary.last_activity_at - summary.first_activity_at)
+        .num_seconds()
+        .max(0);
+    SliceChildFacts {
+        request_id: summary.request_id.clone(),
+        ticket_name: ticket_display_name(&summary.ticket_path),
+        status,
+        stage: live.map(|stage| stage.stage_name.clone()),
+        heartbeat_state: live.map(|stage| stage.state.clone()),
+        heartbeat_age: live.map(|stage| stage.last_beat_age.clone()),
+        duration: live.map_or_else(
+            || format_duration_secs(duration_seconds),
+            |stage| stage.elapsed.clone(),
+        ),
+        spent_usd,
+        transcript_url,
+        live: live.is_some(),
+        completed,
+    }
+}
+
+/// The ordered slice rows plus the rolled-up progress of one plan.
+#[derive(Debug, Clone, PartialEq)]
+struct PlanSliceProjection {
+    slices: Vec<PlanSliceDto>,
+    progress: SliceProgressDto,
+}
+
+/// Projects a plan's ordered slices: each artifact member heading in
+/// document order, linked to its child execution when one exists, with
+/// the rolled-up progress (`completed`/`total` and the slice executing
+/// right now). An empty `specs` list is the documented degradation for a
+/// missing or malformed artifact: no slices, zeroed progress.
+fn project_plan_slices(
+    specs: &[PlanSliceSpec],
+    children: &[SliceChildFacts],
+) -> PlanSliceProjection {
+    let slice_children: Vec<PlanSliceChild> = children
+        .iter()
+        .map(|child| PlanSliceChild {
+            request_id: child.request_id.clone(),
+            ticket_name: child.ticket_name.clone(),
+        })
+        .collect();
+    let mapping = map_plan_slices(specs, &slice_children);
+
+    let mut slices = Vec::with_capacity(specs.len());
+    let mut completed = 0usize;
+    let mut current: Option<(String, Option<String>, String, Option<String>)> = None;
+
+    for (position, spec) in specs.iter().enumerate() {
+        let child = mapping
+            .get(position)
+            .copied()
+            .flatten()
+            .and_then(|index| children.get(index));
+        let Some(child) = child else {
+            slices.push(PlanSliceDto {
+                index: position + 1,
+                slice_id: spec.id.clone(),
+                title: spec.title.clone(),
+                status: "pending".to_owned(),
+                request_id: None,
+                short_id: None,
+                stage: None,
+                heartbeat_state: None,
+                heartbeat_age: None,
+                duration: "—".to_owned(),
+                spent_usd: 0.0,
+                transcript_url: None,
+            });
+            continue;
+        };
+        if child.completed {
+            completed += 1;
+        }
+        if child.live && current.is_none() {
+            current = Some((
+                spec.id.clone(),
+                child.stage.clone(),
+                child.duration.clone(),
+                child.heartbeat_age.clone(),
+            ));
+        }
+        slices.push(PlanSliceDto {
+            index: position + 1,
+            slice_id: spec.id.clone(),
+            title: spec.title.clone(),
+            status: child.status.clone(),
+            request_id: Some(child.request_id.clone()),
+            short_id: Some(short_request_id(&child.request_id)),
+            stage: child.stage.clone(),
+            heartbeat_state: child.heartbeat_state.clone(),
+            heartbeat_age: child.heartbeat_age.clone(),
+            duration: child.duration.clone(),
+            spent_usd: child.spent_usd,
+            transcript_url: child.transcript_url.clone(),
+        });
+    }
+
+    let progress = match current {
+        Some((slice_id, stage, duration, heartbeat_age)) => SliceProgressDto {
+            completed,
+            total: slices.len(),
+            current_slice_id: Some(slice_id),
+            current_stage: stage,
+            current_duration: Some(duration),
+            current_heartbeat_age: heartbeat_age,
+        },
+        None => SliceProgressDto {
+            completed,
+            total: slices.len(),
+            ..SliceProgressDto::empty()
+        },
+    };
+    PlanSliceProjection { slices, progress }
+}
+
+/// How a `plan` entry point's liveness is read from the run universe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanLiveness {
+    /// Its own live stage or a live child: genuinely active.
+    Active,
+    /// Its own queue already says it is not in flight; the queue-derived
+    /// classification stands untouched.
+    NotInFlight,
+    /// In flight only by a historical narration (`execution-dispatched`)
+    /// whose child executions are all terminal. Never active.
+    Historical { all_slices_completed: bool },
+}
+
+/// Classifies a plan's liveness (MAMBO-4755-01 bar 1). A plan is active
+/// only from its own live state (an open stage or fresh heartbeat) or a
+/// live child. The historical `execution-dispatched` narration is the one
+/// in-flight state that can outlive its work: once its planned slices are
+/// done (every child terminal and completed, none left pending) it is
+/// history — or, when they are not, a historical failure. Every other
+/// in-flight state (planning, ratified, resolution-accepted) is genuinely
+/// queued work even before its first heartbeat lands.
+fn classify_plan_liveness(
+    queue: Queue,
+    sub_status: &SubStatus,
+    own_live: bool,
+    any_child_live: bool,
+    all_slices_completed: bool,
+) -> PlanLiveness {
+    if queue != Queue::InFlight {
+        return PlanLiveness::NotInFlight;
+    }
+    if own_live || any_child_live {
+        return PlanLiveness::Active;
+    }
+    if matches!(sub_status, SubStatus::ExecutionDispatched) {
+        return PlanLiveness::Historical {
+            all_slices_completed,
+        };
+    }
+    PlanLiveness::Active
+}
+
+/// The overview status for a standalone `plan` entry given its liveness
+/// and slice counts: a zombie plan reads `completed` when every planned
+/// slice finished, `failed` (historical) when they did not — never
+/// `active`.
+fn classify_standalone_liveness_status(
+    summary: &RunSummary,
+    liveness: PlanLiveness,
+    slices_total: usize,
+    slices_completed: usize,
+) -> (String, String) {
+    match liveness {
+        PlanLiveness::Active | PlanLiveness::NotInFlight => {
+            let (status, label) = classify_standalone_status(summary);
+            (status.to_owned(), label)
+        }
+        PlanLiveness::Historical {
+            all_slices_completed: true,
+        } => (
+            "completed".to_owned(),
+            match slices_total {
+                0 => "Completed".to_owned(),
+                total => format!("Completed · {slices_completed}/{total} slices"),
+            },
+        ),
+        PlanLiveness::Historical {
+            all_slices_completed: false,
+        } => (
+            "failed".to_owned(),
+            match slices_total {
+                0 => "Historical".to_owned(),
+                total => format!("Historical · {slices_completed}/{total} slices"),
+            },
+        ),
+    }
+}
+
+/// Whether a run is genuinely executing right now: in flight and carrying
+/// a live stage signal (an open stage operation or a fresh heartbeat). A
+/// historical narration with no live stage is not work in progress.
+fn is_executing_now(queue: Queue, live: Option<&LiveStageDto>) -> bool {
+    queue == Queue::InFlight && live.is_some()
+}
+
+/// A running-now candidate plus the instant it is ordered by.
+struct RunningNowCandidate {
+    last_activity: DateTime<Utc>,
+    item: RunningNowDto,
+}
+
+/// Orders the Running-now rail newest activity first, request id
+/// ascending as the deterministic tie-break.
+fn order_running_now(candidates: Vec<RunningNowCandidate>) -> Vec<RunningNowDto> {
+    let mut ordered = candidates;
+    ordered.sort_by(|left, right| {
+        right
+            .last_activity
+            .cmp(&left.last_activity)
+            .then_with(|| left.item.request_id.cmp(&right.item.request_id))
+    });
+    ordered
+        .into_iter()
+        .map(|candidate| candidate.item)
+        .collect()
+}
+
+/// Where an operator-facing action item belongs: the live strip, or the
+/// collapsed paused list when it is paused, already ruled (resolved and
+/// parked), or older than [`STALE_ACTION_SECONDS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionBucket {
+    Live,
+    Paused,
+}
+
+/// Buckets one `needs_move` candidate. Paused programs and resolved-parked
+/// escalations are never live work; a stale entry loses its claim on the
+/// live strip too.
+fn classify_action_bucket(paused: bool, resolved_parked: bool, age_seconds: i64) -> ActionBucket {
+    if paused || resolved_parked || age_seconds >= STALE_ACTION_SECONDS {
+        ActionBucket::Paused
+    } else {
+        ActionBucket::Live
+    }
+}
+
+/// A `needs_move` candidate before bucketing.
+struct ActionCandidate {
+    item: ActionItemDto,
+    bucket: ActionBucket,
+}
+
+/// Splits candidates into the live `needs_move` strip and the additive
+/// `paused_items` list, preserving the order each was gathered in.
+fn partition_action_items(
+    candidates: Vec<ActionCandidate>,
+) -> (Vec<ActionItemDto>, Vec<ActionItemDto>) {
+    let mut needs_move = Vec::new();
+    let mut paused_items = Vec::new();
+    for candidate in candidates {
+        match candidate.bucket {
+            ActionBucket::Live => needs_move.push(candidate.item),
+            ActionBucket::Paused => paused_items.push(candidate.item),
+        }
+    }
+    (needs_move, paused_items)
+}
+
+/// The newest transcript link served for one run, as the stage transcript
+/// URL the slice rows link to.
+fn transcript_url_for(
+    links: &HashMap<String, Vec<transcript::TranscriptLink>>,
+    request_id: &str,
+) -> Option<String> {
+    let link = links.get(request_id)?.last()?;
+    Some(format!(
+        "/runs/{request_id}/stages/{}/transcript",
+        link.stage_id
+    ))
+}
+
+/// Whether `value` is exactly `sha256:` plus 64 lowercase hex digits — the
+/// only shape the CAS read accepts, checked before the query.
+fn is_artifact_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The digest of the newest `tickets` stage artifact recorded by these
+/// timeline events, when there is one.
+fn tickets_artifact_digest(events: &[TimelineEvent]) -> Option<String> {
+    events.iter().rev().find_map(|event| match event {
+        TimelineEvent::Stage {
+            name, artifacts, ..
+        } if name == TICKETS_STAGE => artifacts
+            .iter()
+            .rev()
+            .find(|digest| is_artifact_digest(digest))
+            .cloned(),
+        _ => None,
+    })
+}
+
+/// Reads and parses the ordered slices a plan's `tickets` stage artifact
+/// declares. Missing detail, a missing artifact, an unreadable CAS row and
+/// a malformed artifact all degrade to an empty slice list — never an
+/// error: the projection falls back to a plan-only rollup.
+async fn plan_slice_specs_from_detail(
+    state: &DashboardState,
+    detail: &RunDetail,
+) -> Vec<PlanSliceSpec> {
+    let Some(digest) = tickets_artifact_digest(&detail.events) else {
+        return Vec::new();
+    };
+    match state.store.artifact(&digest).await {
+        Ok(Some(blob)) => parse_plan_slices(&blob.content).unwrap_or_default(),
+        Ok(None) | Err(_) => Vec::new(),
+    }
+}
+
+/// [`plan_slice_specs_from_detail`] for a run known only by id: the
+/// existing single-run read supplies the stage artifact digests.
+async fn plan_slice_specs(state: &DashboardState, plan_id: &str) -> Vec<PlanSliceSpec> {
+    match state.store.show(plan_id).await {
+        Ok(Some(detail)) => plan_slice_specs_from_detail(state, &detail).await,
+        Ok(None) | Err(_) => Vec::new(),
+    }
+}
+
+/// One plan's child executions in the same total order every projection
+/// uses: `(first activity, request id)` ascending, i.e. dispatch order.
+fn ordered_children<'a>(
+    children_by_parent: &HashMap<String, Vec<&'a RunSummary>>,
+    parent: &str,
+) -> Vec<&'a RunSummary> {
+    let mut children = children_by_parent
+        .get(parent)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .to_vec();
+    children.sort_by(|left, right| {
+        (left.first_activity_at, &left.request_id)
+            .cmp(&(right.first_activity_at, &right.request_id))
+    });
+    children
+}
+
+// ---------------------------------------------------------------------------
 // Route 1: GET /api/overview.json
 // ---------------------------------------------------------------------------
 
@@ -977,27 +1628,42 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         })
         .collect();
 
+    // Standalone plan children in the one total order the slice mapping
+    // and the spend/transcript batches share.
+    let mut standalone_children: HashMap<String, Vec<&RunSummary>> = HashMap::new();
+    let mut slice_child_ids: Vec<String> = Vec::new();
     for s in &standalone_summaries {
         spend_query_ids.push(s.request_id.clone());
-        if let Some(children) = children_by_parent.get(&s.request_id) {
-            for child in children {
-                spend_query_ids.push(child.request_id.clone());
-                if child.queue == Queue::InFlight {
-                    active_exec_ids.push(child.request_id.clone());
-                }
-            }
+        let children = ordered_children(&children_by_parent, &s.request_id);
+        for child in &children {
+            spend_query_ids.push(child.request_id.clone());
+            slice_child_ids.push(child.request_id.clone());
         }
+        standalone_children.insert(s.request_id.clone(), children);
+    }
+
+    // Every in-flight run may carry a live stage signal; the program member
+    // rows add the plan/exec ids they point at (deduplicated: each id is
+    // bound once).
+    for s in &summaries {
         if s.queue == Queue::InFlight {
             active_exec_ids.push(s.request_id.clone());
         }
     }
+    let mut live_ids: Vec<String> = Vec::new();
+    let mut seen_live: HashSet<String> = HashSet::new();
+    for id in &active_exec_ids {
+        if seen_live.insert(id.clone()) {
+            live_ids.push(id.clone());
+        }
+    }
 
-    let heartbeats = heartbeat::stage_heartbeats(&state.pool, &active_exec_ids)
+    let heartbeats = heartbeat::stage_heartbeats(&state.pool, &live_ids)
         .await
         .unwrap_or_default();
     let stage_ops = state
         .store
-        .stage_operations(&active_exec_ids)
+        .stage_operations(&live_ids)
         .await
         .unwrap_or_default();
     let spend_map = fetch_spend(&state.pool, &spend_query_ids)
@@ -1009,7 +1675,112 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         .await
         .map_or(0.0, |report| report.total.cost_usd);
 
-    let mut needs_move = Vec::new();
+    // MAMBO-4755-01: each standalone plan's ordered slices, read once from
+    // its `tickets` stage artifact through the existing read-only CAS path
+    // (`show` for the stage digests, `artifact` for the bytes — the only
+    // reads that expose stage artifacts; no per-slice query is issued). A
+    // plan with no evidence cannot have one, so it is not read at all.
+    let mut plan_specs: HashMap<String, Vec<PlanSliceSpec>> = HashMap::new();
+    for s in &standalone_summaries {
+        if s.evidence_record_count == 0 {
+            continue;
+        }
+        let specs = plan_slice_specs(&state, &s.request_id).await;
+        // Cache the negative answer too: a plan with no usable artifact is
+        // not read a second time when a live child asks for its slices.
+        plan_specs.insert(s.request_id.clone(), specs);
+    }
+    let slice_transcripts = transcript::transcript_links(&state.pool, &slice_child_ids)
+        .await
+        .unwrap_or_default();
+
+    // Running now: only runs genuinely executing (in flight with a live
+    // stage signal), newest activity first.
+    let mut running_candidates: Vec<RunningNowCandidate> = Vec::new();
+    for s in &summaries {
+        let live = build_live_stage(
+            stage_ops.get(&s.request_id),
+            heartbeats.get(&s.request_id),
+            now,
+        );
+        if !is_executing_now(s.queue, live.as_ref()) {
+            continue;
+        }
+        let Some(live) = live else {
+            continue;
+        };
+        let parent = s
+            .parent_request_id
+            .as_deref()
+            .and_then(|id| summary_by_id.get(id).copied());
+        let ticket_name = parent.map_or_else(
+            || ticket_display_name(&s.ticket_path),
+            |plan| ticket_display_name(&plan.ticket_path),
+        );
+        let mut slice_id = None;
+        let mut slice_title = None;
+        let mut slice_index = None;
+        let mut slice_total = None;
+        if let (Some(parent_id), Some(plan)) = (s.parent_request_id.as_deref(), parent)
+            && plan.workflow_type == "plan"
+        {
+            if !plan_specs.contains_key(parent_id) {
+                let specs = plan_slice_specs(&state, parent_id).await;
+                plan_specs.insert(parent_id.to_owned(), specs);
+            }
+            let specs = plan_specs.get(parent_id).map_or(&[][..], Vec::as_slice);
+            if !specs.is_empty() {
+                let siblings = ordered_children(&children_by_parent, parent_id);
+                let sibling_names: Vec<PlanSliceChild> = siblings
+                    .iter()
+                    .map(|child| PlanSliceChild {
+                        request_id: child.request_id.clone(),
+                        ticket_name: ticket_display_name(&child.ticket_path),
+                    })
+                    .collect();
+                let mapping = map_plan_slices(specs, &sibling_names);
+                if let Some(position) = siblings
+                    .iter()
+                    .position(|child| child.request_id == s.request_id)
+                    && let Some(index) = mapping.iter().position(|slot| *slot == Some(position))
+                    && let Some(spec) = specs.get(index)
+                {
+                    slice_id = Some(spec.id.clone());
+                    slice_title = Some(spec.title.clone());
+                    slice_index = Some(index + 1);
+                    slice_total = Some(specs.len());
+                }
+            }
+        }
+        let transcript_url = live
+            .stage_id
+            .as_deref()
+            .map(|stage_id| format!("/runs/{}/stages/{stage_id}/transcript", s.request_id));
+        running_candidates.push(RunningNowCandidate {
+            last_activity: s.last_activity_at,
+            item: RunningNowDto {
+                request_id: s.request_id.clone(),
+                parent_request_id: s.parent_request_id.clone(),
+                ticket_name,
+                slice_id,
+                slice_title,
+                slice_index,
+                slice_total,
+                stage_name: Some(live.stage_name),
+                attempt: Some(live.attempt),
+                duration: live.elapsed,
+                heartbeat_state: Some(live.state),
+                last_beat_age: Some(live.last_beat_age),
+                calls: live.calls,
+                cost_usd: live.cost_usd,
+                transcript_url,
+                detail_url: format!("/runs/{}", s.request_id),
+            },
+        });
+    }
+    let running_now = order_running_now(running_candidates);
+
+    let mut action_candidates: Vec<ActionCandidate> = Vec::new();
     let mut programs = Vec::with_capacity(program_summaries.len());
     let mut active_lanes_total = 0usize;
 
@@ -1020,6 +1791,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         active_lanes_total += active;
 
         let mut active_members = Vec::new();
+        let mut program_current: Option<(String, String, String, String)> = None;
         let mut prog_spent = spend_map.get(&prog.request_id).copied().unwrap_or(0.0);
         let mut envelope_budget = 0.0;
         let mut paused = false;
@@ -1032,7 +1804,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             purpose = b.purpose.clone();
 
             for row in &b.rows {
-                if row.position.is_machine_running() {
+                let live = if row.position.is_machine_running() {
                     let target_id = row
                         .execution_request_id
                         .or(row.planning_request_id)
@@ -1045,8 +1817,21 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                         position: row.position.as_str().to_owned(),
                         live_stage: live.as_ref().map(|l| l.stage_name.clone()),
                         calls: live.as_ref().map_or(0, |l| l.calls),
-                        model: live.and_then(|l| l.model),
+                        model: live.as_ref().and_then(|l| l.model.clone()),
                     });
+                    live
+                } else {
+                    None
+                };
+                if program_current.is_none()
+                    && let Some(stage) = live
+                {
+                    program_current = Some((
+                        row.member_id.clone(),
+                        stage.stage_name,
+                        stage.elapsed,
+                        stage.last_beat_age,
+                    ));
                 }
 
                 let (wait_kind, wait_text, wait_cmd) = waiting_details(row, b.paused, b.program_id);
@@ -1057,19 +1842,34 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                         .execution_request_id
                         .or(row.planning_request_id)
                         .map_or_else(|| prog.request_id.clone(), |u| u.to_string());
-                    needs_move.push(ActionItemDto {
-                        kind: "member".to_owned(),
-                        title: format!(
-                            "{} · {}",
-                            ticket_display_name(&prog.ticket_path),
-                            row.member_id
-                        ),
-                        subtitle: wait_text,
-                        program_id: Some(prog.request_id.clone()),
-                        request_id: req_id,
-                        member_id: Some(row.member_id.clone()),
-                        command: cmd,
-                        age: relative_age(now, prog.last_activity_at),
+                    let row_paused = b.paused
+                        && (row.position.is_machine_running()
+                            || matches!(row.position, BoardPosition::Queued { .. }));
+                    let resolved_parked = matches!(
+                        row.position,
+                        BoardPosition::Escalated {
+                            disposition: EscalationDisposition::Accepted
+                                | EscalationDisposition::Rejected,
+                            ..
+                        }
+                    );
+                    let age_seconds = (now - prog.last_activity_at).num_seconds();
+                    action_candidates.push(ActionCandidate {
+                        bucket: classify_action_bucket(row_paused, resolved_parked, age_seconds),
+                        item: ActionItemDto {
+                            kind: "member".to_owned(),
+                            title: format!(
+                                "{} · {}",
+                                ticket_display_name(&prog.ticket_path),
+                                row.member_id
+                            ),
+                            subtitle: wait_text,
+                            program_id: Some(prog.request_id.clone()),
+                            request_id: req_id,
+                            member_id: Some(row.member_id.clone()),
+                            command: cmd,
+                            age: relative_age(now, prog.last_activity_at),
+                        },
                     });
                 }
             }
@@ -1084,17 +1884,37 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                     prog.request_id
                 ),
             };
-            needs_move.push(ActionItemDto {
-                kind: "program".to_owned(),
-                title: ticket_display_name(&prog.ticket_path),
-                subtitle: status_label.clone(),
-                program_id: Some(prog.request_id.clone()),
-                request_id: prog.request_id.clone(),
-                member_id: None,
-                command: cmd,
-                age: relative_age(now, prog.last_activity_at),
+            let age_seconds = (now - prog.last_activity_at).num_seconds();
+            action_candidates.push(ActionCandidate {
+                bucket: classify_action_bucket(false, false, age_seconds),
+                item: ActionItemDto {
+                    kind: "program".to_owned(),
+                    title: ticket_display_name(&prog.ticket_path),
+                    subtitle: status_label.clone(),
+                    program_id: Some(prog.request_id.clone()),
+                    request_id: prog.request_id.clone(),
+                    member_id: None,
+                    command: cmd,
+                    age: relative_age(now, prog.last_activity_at),
+                },
             });
         }
+
+        let slice_progress = match program_current {
+            Some((member_id, stage, duration, heartbeat_age)) => SliceProgressDto {
+                completed: merged,
+                total,
+                current_slice_id: Some(member_id),
+                current_stage: Some(stage),
+                current_duration: Some(duration),
+                current_heartbeat_age: Some(heartbeat_age),
+            },
+            None => SliceProgressDto {
+                completed: merged,
+                total,
+                ..SliceProgressDto::empty()
+            },
+        };
 
         programs.push(ProgramEntryDto {
             program_id: prog.request_id.clone(),
@@ -1109,6 +1929,8 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             member_queued: queued,
             paused,
             spent_usd: prog_spent,
+            total_spend_usd: prog_spent,
+            slice_progress,
             envelope_budget_usd: envelope_budget,
             age: relative_age(now, prog.last_activity_at),
             last_activity_at: prog
@@ -1121,28 +1943,66 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
 
     let mut standalone = Vec::with_capacity(standalone_summaries.len());
     for s in standalone_summaries {
-        let (status, status_label) = classify_standalone_status(s);
-        let children = children_by_parent
+        let children = standalone_children
             .get(&s.request_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .map_or(&[][..], Vec::as_slice);
+        let specs = plan_specs.get(&s.request_id).map_or(&[][..], Vec::as_slice);
 
-        let mut spent = spend_map.get(&s.request_id).copied().unwrap_or(0.0);
-        let mut live_stage = build_live_stage(
+        let plan_spend = spend_map.get(&s.request_id).copied().unwrap_or(0.0);
+        let children_spend: f64 = children
+            .iter()
+            .map(|child| spend_map.get(&child.request_id).copied().unwrap_or(0.0))
+            .sum();
+
+        // Liveness: the plan's own open stage or a live child keeps it
+        // active; a historical `execution-dispatched` narration whose
+        // children are all terminal is never active.
+        let plan_live_stage = build_live_stage(
             stage_ops.get(&s.request_id),
             heartbeats.get(&s.request_id),
             now,
         );
-        for child in children {
-            spent += spend_map.get(&child.request_id).copied().unwrap_or(0.0);
-            if live_stage.is_none() {
-                live_stage = build_live_stage(
+        let mut live_stage = plan_live_stage.clone();
+        let mut any_child_live = false;
+        let child_facts: Vec<SliceChildFacts> = children
+            .iter()
+            .map(|child| {
+                let live = build_live_stage(
                     stage_ops.get(&child.request_id),
                     heartbeats.get(&child.request_id),
                     now,
                 );
-            }
-        }
+                any_child_live = any_child_live || child.queue == Queue::InFlight || live.is_some();
+                if live_stage.is_none() {
+                    live_stage = live.clone();
+                }
+                slice_child_facts(
+                    child,
+                    live.as_ref(),
+                    spend_map.get(&child.request_id).copied().unwrap_or(0.0),
+                    transcript_url_for(&slice_transcripts, &child.request_id),
+                )
+            })
+            .collect();
+        let slices_completed = child_facts.iter().filter(|child| child.completed).count();
+        let slices_total = specs.len().max(children.len());
+        let all_slices_completed = !children.is_empty()
+            && slices_completed == slices_total
+            && children.iter().all(|child| {
+                child.queue == Queue::Terminal && child.sub_status == SubStatus::Completed
+            });
+        let liveness = classify_plan_liveness(
+            s.queue,
+            &s.sub_status,
+            plan_live_stage.is_some(),
+            any_child_live,
+            all_slices_completed,
+        );
+        let (status, status_label) =
+            classify_standalone_liveness_status(s, liveness, slices_total, slices_completed);
+        let projection = project_plan_slices(specs, &child_facts);
+
+        let spent = plan_spend + children_spend;
         if status == "active" {
             active_lanes_total += 1;
         }
@@ -1158,15 +2018,26 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                     s.request_id
                 )
             };
-            needs_move.push(ActionItemDto {
-                kind: "standalone".to_owned(),
-                title: ticket_display_name(&s.ticket_path),
-                subtitle: status_label.clone(),
-                program_id: None,
-                request_id: s.request_id.clone(),
-                member_id: None,
-                command: cmd,
-                age: relative_age(now, s.last_activity_at),
+            let age_seconds = (now - s.last_activity_at).num_seconds();
+            // A standalone plan's escalation is neither a paused program
+            // nor a resolved-parked ruling; age alone decides whether it
+            // still reads as live work.
+            action_candidates.push(ActionCandidate {
+                bucket: classify_action_bucket(
+                    s.sub_status == SubStatus::Paused,
+                    false,
+                    age_seconds,
+                ),
+                item: ActionItemDto {
+                    kind: "standalone".to_owned(),
+                    title: ticket_display_name(&s.ticket_path),
+                    subtitle: status_label.clone(),
+                    program_id: None,
+                    request_id: s.request_id.clone(),
+                    member_id: None,
+                    command: cmd,
+                    age: relative_age(now, s.last_activity_at),
+                },
             });
         }
 
@@ -1178,12 +2049,16 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             risk_tier: s.risk_tier.clone(),
             queue: s.queue.to_string(),
             sub_status: s.sub_status.label().to_owned(),
-            status: status.to_owned(),
+            status: status.clone(),
             status_label,
             live_stage: live_stage.as_ref().map(|l| l.stage_name.clone()),
-            live_calls: live_stage.map_or(0, |l| l.calls),
+            live_calls: live_stage.as_ref().map_or(0, |l| l.calls),
+            live: live_stage,
             child_count: children.len(),
             spent_usd: spent,
+            total_spend_usd: spent,
+            slices: projection.slices,
+            slice_progress: projection.progress,
             age: relative_age(now, s.last_activity_at),
             last_activity_at: s
                 .last_activity_at
@@ -1221,11 +2096,15 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         active_lanes: active_lanes_total,
     };
 
+    let (needs_move, paused_items) = partition_action_items(action_candidates);
+
     Json(OverviewResponse {
         generated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
         counts,
         total_spend_usd,
+        running_now,
         needs_move,
+        paused_items,
         programs,
         standalone,
     })
@@ -1864,21 +2743,31 @@ pub(crate) async fn run_inspector_json(
         .await
         .unwrap_or_default();
     let mut children = Vec::new();
+    // MAMBO-4755-01: ordered plan slices, rolled-up spend, and the slice
+    // identity of an inspected child execution.
+    let mut slices: Vec<PlanSliceDto> = Vec::new();
+    let mut slice_progress = SliceProgressDto::empty();
+    let mut slice_id: Option<String> = None;
+    let mut slice_index: Option<usize> = None;
+    let mut slice_total: Option<usize> = None;
+    let mut child_ops: HashMap<String, Vec<StageOperation>> = HashMap::new();
+    let mut child_beats: HashMap<String, Vec<StageHeartbeat>> = HashMap::new();
+    let mut child_spend: HashMap<String, f64> = HashMap::new();
     if !child_ids.is_empty() {
-        let child_ops = state
+        child_ops = state
             .store
             .stage_operations(&child_ids)
             .await
             .unwrap_or_default();
-        let child_beats = heartbeat::stage_heartbeats(&state.pool, &child_ids)
+        child_beats = heartbeat::stage_heartbeats(&state.pool, &child_ids)
             .await
             .unwrap_or_default();
-        let child_envs = state
+        child_spend = fetch_spend(&state.pool, &child_ids)
+            .await
+            .unwrap_or_default();
+        let child_envs: HashMap<String, EnvelopeFacts> = state
             .store
             .latest_envelope_facts(&child_ids)
-            .await
-            .unwrap_or_default();
-        let child_spend = fetch_spend(&state.pool, &child_ids)
             .await
             .unwrap_or_default();
         let child_newest = fetch_evidence_newest(&state.pool, &child_ids)
@@ -1915,6 +2804,115 @@ pub(crate) async fn run_inspector_json(
         }
     }
 
+    let children_spend: f64 = child_spend.values().copied().sum();
+
+    // The plan's own `tickets` artifact declares its ordered slices: the
+    // same order and mapping the overview's ticket entry uses, with the
+    // dispatched children linked by ticket name. Runs before any child is
+    // dispatched still project their pending slices.
+    if detail.summary.workflow_type == "plan" {
+        let specs = plan_slice_specs_from_detail(&state, &detail).await;
+        if !specs.is_empty() {
+            let listing = state
+                .store
+                .list(&RunsFilter::default())
+                .await
+                .unwrap_or_default();
+            let mut linked: Vec<&RunSummary> = Vec::new();
+            let mut orphans: Vec<String> = Vec::new();
+            for id in &child_ids {
+                match listing.iter().find(|run| &run.request_id == id) {
+                    Some(run) => linked.push(run),
+                    None => orphans.push(id.clone()),
+                }
+            }
+            linked.sort_by(|left, right| {
+                (left.first_activity_at, &left.request_id)
+                    .cmp(&(right.first_activity_at, &right.request_id))
+            });
+            let child_transcripts = transcript::transcript_links(&state.pool, &child_ids)
+                .await
+                .unwrap_or_default();
+            let mut facts: Vec<SliceChildFacts> = linked
+                .iter()
+                .map(|child| {
+                    let live = build_live_stage(
+                        child_ops.get(&child.request_id),
+                        child_beats.get(&child.request_id),
+                        now,
+                    );
+                    slice_child_facts(
+                        child,
+                        live.as_ref(),
+                        child_spend.get(&child.request_id).copied().unwrap_or(0.0),
+                        transcript_url_for(&child_transcripts, &child.request_id),
+                    )
+                })
+                .collect();
+            for id in &orphans {
+                facts.push(SliceChildFacts {
+                    request_id: id.clone(),
+                    ticket_name: String::new(),
+                    status: "unknown".to_owned(),
+                    stage: None,
+                    heartbeat_state: None,
+                    heartbeat_age: None,
+                    duration: "—".to_owned(),
+                    spent_usd: child_spend.get(id).copied().unwrap_or(0.0),
+                    transcript_url: transcript_url_for(&child_transcripts, id),
+                    live: false,
+                    completed: false,
+                });
+            }
+            let projection = project_plan_slices(&specs, &facts);
+            slices = projection.slices;
+            slice_progress = projection.progress;
+        }
+    }
+
+    // An execution dispatched by a plan declares which slice it is: the
+    // same artifact order and mapping the plan's own projection uses, so
+    // the two views can never disagree. Nulls for every run that is not a
+    // planned slice.
+    if let Some(parent_id) = detail.summary.parent_request_id.clone()
+        && let Ok(Some(parent_detail)) = state.store.show(&parent_id).await
+    {
+        let specs = plan_slice_specs_from_detail(&state, &parent_detail).await;
+        if !specs.is_empty() {
+            let listing = state
+                .store
+                .list(&RunsFilter::default())
+                .await
+                .unwrap_or_default();
+            let mut siblings: Vec<&RunSummary> = listing
+                .iter()
+                .filter(|run| run.parent_request_id.as_deref() == Some(parent_id.as_str()))
+                .collect();
+            siblings.sort_by(|left, right| {
+                (left.first_activity_at, &left.request_id)
+                    .cmp(&(right.first_activity_at, &right.request_id))
+            });
+            let sibling_names: Vec<PlanSliceChild> = siblings
+                .iter()
+                .map(|sibling| PlanSliceChild {
+                    request_id: sibling.request_id.clone(),
+                    ticket_name: ticket_display_name(&sibling.ticket_path),
+                })
+                .collect();
+            let mapping = map_plan_slices(&specs, &sibling_names);
+            if let Some(position) = siblings
+                .iter()
+                .position(|sibling| sibling.request_id == request_id)
+                && let Some(index) = mapping.iter().position(|slot| *slot == Some(position))
+                && let Some(spec) = specs.get(index)
+            {
+                slice_id = Some(spec.id.clone());
+                slice_index = Some(index + 1);
+                slice_total = Some(specs.len());
+            }
+        }
+    }
+
     let dur_secs = (detail.summary.last_activity_at - detail.summary.first_activity_at)
         .num_seconds()
         .max(0);
@@ -1931,6 +2929,9 @@ pub(crate) async fn run_inspector_json(
         queue: detail.summary.queue.to_string(),
         sub_status: detail.summary.sub_status.label().to_owned(),
         parent_request_id: detail.summary.parent_request_id.clone(),
+        slice_id,
+        slice_index,
+        slice_total,
         age: relative_age(now, detail.summary.last_activity_at),
         duration: format_duration_secs(dur_secs),
         spend: RunSpendDto {
@@ -1940,6 +2941,9 @@ pub(crate) async fn run_inspector_json(
             output_tokens: detail.spend.output_tokens,
             invocations: detail.spend.invocations,
         },
+        total_spend_usd: detail.spend.cost_usd + children_spend,
+        slices,
+        slice_progress,
         stages,
         escalation,
         children,
@@ -1978,5 +2982,526 @@ pub(crate) async fn transcript_tail_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to read transcript: {error}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic fixture instant `offset` seconds past the base.
+    fn at(offset: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_766_992_800 + offset, 0).expect("timestamp in range")
+    }
+
+    fn summary(
+        request_id: &str,
+        parent: Option<&str>,
+        ticket_path: &str,
+        queue: Queue,
+        sub_status: SubStatus,
+    ) -> RunSummary {
+        RunSummary {
+            request_id: request_id.to_owned(),
+            program_activity: None,
+            parent_request_id: parent.map(str::to_owned),
+            workflow_type: "plan".to_owned(),
+            ticket_path: ticket_path.to_owned(),
+            risk_tier: "tier-2".to_owned(),
+            queue,
+            sub_status,
+            first_activity_at: at(0),
+            last_activity_at: at(60),
+            evidence_record_count: 3,
+        }
+    }
+
+    fn stage(name: &str, state: &str, elapsed: &str, beat_age: &str) -> LiveStageDto {
+        LiveStageDto {
+            stage_name: name.to_owned(),
+            stage_id: Some("stage-1".to_owned()),
+            attempt: 1,
+            calls: 4,
+            cost_usd: 0.25,
+            model: Some("model".to_owned()),
+            state: state.to_owned(),
+            last_beat_age: beat_age.to_owned(),
+            elapsed: elapsed.to_owned(),
+        }
+    }
+
+    fn running_item(request_id: &str, ticket_name: &str) -> RunningNowDto {
+        RunningNowDto {
+            request_id: request_id.to_owned(),
+            parent_request_id: None,
+            ticket_name: ticket_name.to_owned(),
+            slice_id: None,
+            slice_title: None,
+            slice_index: None,
+            slice_total: None,
+            stage_name: Some("code".to_owned()),
+            attempt: Some(1),
+            duration: "1m 00s".to_owned(),
+            heartbeat_state: Some("active".to_owned()),
+            last_beat_age: Some("10s ago".to_owned()),
+            calls: 3,
+            cost_usd: 0.4,
+            transcript_url: None,
+            detail_url: format!("/runs/{request_id}"),
+        }
+    }
+
+    fn child_facts(
+        request_id: &str,
+        ticket_name: &str,
+        live: Option<&LiveStageDto>,
+        spent_usd: f64,
+    ) -> SliceChildFacts {
+        let summary = summary(
+            request_id,
+            Some("plan"),
+            &format!("docs/tickets/phase-1/{ticket_name}.md"),
+            if live.is_some() {
+                Queue::InFlight
+            } else {
+                Queue::Terminal
+            },
+            if live.is_some() {
+                SubStatus::ExecutionDispatched
+            } else {
+                SubStatus::Completed
+            },
+        );
+        slice_child_facts(&summary, live, spent_usd, None)
+    }
+
+    // -- (b) multi-slice parsing -------------------------------------------
+
+    #[test]
+    fn parses_ordered_member_headings_from_a_tickets_artifact() {
+        let artifact = "# MAMBO-100: Parent ticket\n\npreamble text\n\n\
+                        # MAMBO-100-B: Second slice\nbody b\n\
+                        # MAMBO-100-A: First slice\nbody a\n";
+        let slices = parse_plan_slices(artifact.as_bytes()).expect("artifact parses");
+        assert_eq!(
+            slices,
+            vec![
+                PlanSliceSpec {
+                    id: "MAMBO-100-B".to_owned(),
+                    title: "Second slice".to_owned(),
+                },
+                PlanSliceSpec {
+                    id: "MAMBO-100-A".to_owned(),
+                    title: "First slice".to_owned(),
+                },
+            ],
+            "member headings keep document order verbatim"
+        );
+    }
+
+    #[test]
+    fn member_headings_inside_fenced_code_blocks_are_not_slices() {
+        let artifact = "# MAMBO-100: Parent ticket\n\n\
+                        Example decomposition:\n\n\
+                        ```markdown\n\
+                        # MAMBO-100-EXAMPLE: quoted in a fence\n\
+                        ```\n\n\
+                        # MAMBO-100-A: Real slice\nbody\n";
+        let slices = parse_plan_slices(artifact.as_bytes()).expect("artifact parses");
+        assert_eq!(
+            slices
+                .iter()
+                .map(|slice| slice.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["MAMBO-100-A"],
+            "a heading quoted inside a fence is example text, never a slice"
+        );
+    }
+
+    #[test]
+    fn duplicate_member_headings_fail_closed_to_no_slices() {
+        let artifact = "# MAMBO-100: Parent ticket\n\n\
+                        # MAMBO-100-A: First slice\nbody\n\
+                        # MAMBO-100-A: Duplicated slice\nbody\n";
+        assert_eq!(
+            parse_plan_slices(artifact.as_bytes()),
+            Err(SliceParseError::DuplicateMember("MAMBO-100-A".to_owned()))
+        );
+        let projection =
+            project_plan_slices(&[], &[child_facts("exec-a", "MAMBO-100-A", None, 0.5)]);
+        assert!(projection.slices.is_empty());
+        assert_eq!(projection.progress, SliceProgressDto::empty());
+    }
+
+    #[test]
+    fn malformed_artifacts_degrade_to_empty_slices_and_plan_only_rollup() {
+        assert_eq!(
+            parse_plan_slices(b"# just a heading\nno members at all\n"),
+            Err(SliceParseError::NoPreamble)
+        );
+        assert_eq!(
+            parse_plan_slices(b"# MAMBO-100: preamble only\n"),
+            Err(SliceParseError::NoMembers)
+        );
+        assert_eq!(
+            parse_plan_slices(&[0xff, 0xfe]),
+            Err(SliceParseError::NotUtf8)
+        );
+
+        // The degraded projection: no slices, zeroed progress, no panic.
+        let projection = project_plan_slices(&[], &[child_facts("exec-a", "unknown", None, 1.0)]);
+        assert!(projection.slices.is_empty());
+        assert_eq!(
+            projection.progress,
+            SliceProgressDto {
+                completed: 0,
+                total: 0,
+                current_slice_id: None,
+                current_stage: None,
+                current_duration: None,
+                current_heartbeat_age: None,
+            }
+        );
+    }
+
+    #[test]
+    fn slice_parsing_agrees_with_the_orchestration_parser() {
+        let artifact = "# MAMBO-100: Parent ticket\n\npreamble\n\n\
+                        # MAMBO-100-A: First slice\nbody a\n\
+                        # MAMBO-100-B: Second slice\nbody b\n";
+        let ours: Vec<String> = parse_plan_slices(artifact.as_bytes())
+            .expect("local parser accepts the decomposition")
+            .into_iter()
+            .map(|slice| slice.id)
+            .collect();
+        let theirs: Vec<String> =
+            orchestration::execution::tickets::members("MAMBO-100", artifact.as_bytes())
+                .expect("orchestration parser accepts the decomposition")
+                .into_iter()
+                .map(|member| member.id)
+                .collect();
+        assert_eq!(
+            ours, theirs,
+            "the read-only slice grammar is the exported one"
+        );
+    }
+
+    // -- (b) mapping, ordering, rollup and spend ---------------------------
+
+    #[test]
+    fn maps_slices_by_ticket_name_then_dispatch_order() {
+        let specs = vec![
+            PlanSliceSpec {
+                id: "MAMBO-100-A".to_owned(),
+                title: "A".to_owned(),
+            },
+            PlanSliceSpec {
+                id: "MAMBO-100-B".to_owned(),
+                title: "B".to_owned(),
+            },
+            PlanSliceSpec {
+                id: "MAMBO-100-C".to_owned(),
+                title: "C".to_owned(),
+            },
+        ];
+        let children = vec![
+            PlanSliceChild {
+                request_id: "exec-b".to_owned(),
+                ticket_name: "MAMBO-100-B".to_owned(),
+            },
+            PlanSliceChild {
+                request_id: "exec-unknown".to_owned(),
+                ticket_name: "unknown".to_owned(),
+            },
+        ];
+        assert_eq!(
+            map_plan_slices(&specs, &children),
+            vec![Some(1), Some(0), None],
+            "B links by name, A takes the unnamed straggler, C stays pending"
+        );
+    }
+
+    #[test]
+    fn projects_ordered_slices_with_progress_and_spend() {
+        let specs = vec![
+            PlanSliceSpec {
+                id: "MAMBO-100-A".to_owned(),
+                title: "First".to_owned(),
+            },
+            PlanSliceSpec {
+                id: "MAMBO-100-B".to_owned(),
+                title: "Second".to_owned(),
+            },
+        ];
+        let live = stage("code", "active", "12m 04s", "18s ago");
+        let children = vec![
+            child_facts("exec-a", "MAMBO-100-A", None, 1.50),
+            child_facts("exec-b", "MAMBO-100-B", Some(&live), 0.40),
+        ];
+        let projection = project_plan_slices(&specs, &children);
+
+        assert_eq!(projection.slices.len(), 2);
+        assert_eq!(projection.slices[0].index, 1);
+        assert_eq!(projection.slices[0].slice_id, "MAMBO-100-A");
+        assert_eq!(projection.slices[0].title, "First");
+        assert_eq!(projection.slices[0].status, "completed");
+        assert_eq!(projection.slices[0].request_id.as_deref(), Some("exec-a"));
+        assert_eq!(projection.slices[0].spent_usd, 1.50);
+
+        assert_eq!(projection.slices[1].index, 2);
+        assert_eq!(projection.slices[1].slice_id, "MAMBO-100-B");
+        assert_eq!(projection.slices[1].status, "running");
+        assert_eq!(projection.slices[1].stage.as_deref(), Some("code"));
+        assert_eq!(
+            projection.slices[1].heartbeat_state.as_deref(),
+            Some("active")
+        );
+        assert_eq!(projection.slices[1].duration, "12m 04s");
+        assert_eq!(projection.slices[1].spent_usd, 0.40);
+
+        let total_spend: f64 = projection.slices.iter().map(|slice| slice.spent_usd).sum();
+        assert_eq!(total_spend, 1.90, "the slice spend sum is the rollup");
+
+        assert_eq!(
+            projection.progress,
+            SliceProgressDto {
+                completed: 1,
+                total: 2,
+                current_slice_id: Some("MAMBO-100-B".to_owned()),
+                current_stage: Some("code".to_owned()),
+                current_duration: Some("12m 04s".to_owned()),
+                current_heartbeat_age: Some("18s ago".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_slice_with_no_child_execution_reads_pending() {
+        let specs = vec![
+            PlanSliceSpec {
+                id: "MAMBO-100-A".to_owned(),
+                title: "First".to_owned(),
+            },
+            PlanSliceSpec {
+                id: "MAMBO-100-B".to_owned(),
+                title: "Second".to_owned(),
+            },
+        ];
+        let children = vec![child_facts("exec-a", "MAMBO-100-A", None, 0.75)];
+        let projection = project_plan_slices(&specs, &children);
+        assert_eq!(projection.slices[0].status, "completed");
+        let pending = &projection.slices[1];
+        assert_eq!(pending.status, "pending");
+        assert_eq!(pending.request_id, None);
+        assert_eq!(pending.short_id, None);
+        assert_eq!(pending.spent_usd, 0.0);
+        assert_eq!(pending.transcript_url, None);
+        assert_eq!(projection.progress.completed, 1);
+        assert_eq!(projection.progress.total, 2);
+    }
+
+    // -- (a) zombie-plan exclusion -----------------------------------------
+
+    #[test]
+    fn zombie_execution_dispatched_plan_is_never_active() {
+        let plan = summary(
+            "plan-zombie",
+            None,
+            "docs/tickets/phase-1/MAMBO-100.md",
+            Queue::InFlight,
+            SubStatus::ExecutionDispatched,
+        );
+
+        // In-flight narration, every child terminal and completed.
+        let liveness = classify_plan_liveness(
+            Queue::InFlight,
+            &SubStatus::ExecutionDispatched,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            liveness,
+            PlanLiveness::Historical {
+                all_slices_completed: true
+            }
+        );
+        let (status, label) = classify_standalone_liveness_status(&plan, liveness, 2, 2);
+        assert_eq!(status, "completed");
+        assert_eq!(label, "Completed · 2/2 slices");
+
+        // In-flight narration with an abandoned child: historical failure.
+        let liveness = classify_plan_liveness(
+            Queue::InFlight,
+            &SubStatus::ExecutionDispatched,
+            false,
+            false,
+            false,
+        );
+        let (status, label) = classify_standalone_liveness_status(&plan, liveness, 2, 1);
+        assert_eq!(status, "failed");
+        assert_eq!(label, "Historical · 1/2 slices");
+        assert_ne!(status, "active");
+
+        // Its own live stage, or a live child, keeps it active.
+        assert_eq!(
+            classify_plan_liveness(
+                Queue::InFlight,
+                &SubStatus::ExecutionDispatched,
+                true,
+                false,
+                false
+            ),
+            PlanLiveness::Active
+        );
+        assert_eq!(
+            classify_plan_liveness(
+                Queue::InFlight,
+                &SubStatus::ExecutionDispatched,
+                false,
+                true,
+                false
+            ),
+            PlanLiveness::Active
+        );
+        // Planning and ratification are genuinely queued, not historical.
+        assert_eq!(
+            classify_plan_liveness(Queue::InFlight, &SubStatus::Planning, false, false, false),
+            PlanLiveness::Active
+        );
+        assert_eq!(
+            classify_plan_liveness(Queue::InFlight, &SubStatus::Ratified, false, false, false),
+            PlanLiveness::Active
+        );
+        // A queue that is not in flight keeps its own classification.
+        assert_eq!(
+            classify_plan_liveness(
+                Queue::Terminal,
+                &SubStatus::ExecutionDispatched,
+                false,
+                false,
+                true
+            ),
+            PlanLiveness::NotInFlight
+        );
+        let terminal = summary(
+            "plan-terminal",
+            None,
+            "docs/tickets/phase-1/MAMBO-100.md",
+            Queue::Terminal,
+            SubStatus::Completed,
+        );
+        let (status, _) =
+            classify_standalone_liveness_status(&terminal, PlanLiveness::NotInFlight, 2, 2);
+        assert_eq!(
+            status, "completed",
+            "a terminal plan keeps its queue status"
+        );
+    }
+
+    #[test]
+    fn executing_now_requires_in_flight_and_a_live_stage() {
+        let live = stage("code", "active", "40m 00s", "12s ago");
+        assert!(is_executing_now(Queue::InFlight, Some(&live)));
+        assert!(
+            !is_executing_now(Queue::InFlight, None),
+            "a zombie plan narration carries no live stage"
+        );
+        assert!(
+            !is_executing_now(Queue::Terminal, Some(&live)),
+            "a finished run is never executing now"
+        );
+    }
+
+    // -- (a) running_now ordering and empty state ---------------------------
+
+    #[test]
+    fn running_now_is_ordered_newest_activity_first() {
+        let candidates = vec![
+            RunningNowCandidate {
+                last_activity: at(10),
+                item: running_item("0000000a", "Oldest"),
+            },
+            RunningNowCandidate {
+                last_activity: at(30),
+                item: running_item("0000000c", "Tie later id"),
+            },
+            RunningNowCandidate {
+                last_activity: at(30),
+                item: running_item("0000000b", "Tie earlier id"),
+            },
+        ];
+        let ordered = order_running_now(candidates);
+        let ids: Vec<&str> = ordered
+            .iter()
+            .map(|item| item.request_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["0000000b", "0000000c", "0000000a"]);
+        assert!(order_running_now(Vec::new()).is_empty());
+    }
+
+    // -- (c) paused-item separation -----------------------------------------
+
+    #[test]
+    fn paused_resolved_and_stale_actions_move_to_paused_items() {
+        assert_eq!(
+            classify_action_bucket(true, false, 0),
+            ActionBucket::Paused,
+            "a paused program is not live work"
+        );
+        assert_eq!(
+            classify_action_bucket(false, true, 0),
+            ActionBucket::Paused,
+            "a resolved-parked escalation is not live work"
+        );
+        assert_eq!(
+            classify_action_bucket(false, false, STALE_ACTION_SECONDS),
+            ActionBucket::Paused,
+            "an entry with a day of silence is stale"
+        );
+        assert_eq!(
+            classify_action_bucket(false, false, STALE_ACTION_SECONDS - 1),
+            ActionBucket::Live
+        );
+
+        let item = |title: &str| ActionItemDto {
+            kind: "member".to_owned(),
+            title: title.to_owned(),
+            subtitle: String::new(),
+            program_id: None,
+            request_id: format!("id-{title}"),
+            member_id: None,
+            command: String::new(),
+            age: "1m ago".to_owned(),
+        };
+        let (live, paused) = partition_action_items(vec![
+            ActionCandidate {
+                item: item("live-a"),
+                bucket: ActionBucket::Live,
+            },
+            ActionCandidate {
+                item: item("paused-b"),
+                bucket: ActionBucket::Paused,
+            },
+            ActionCandidate {
+                item: item("live-c"),
+                bucket: ActionBucket::Live,
+            },
+        ]);
+        let live_titles: Vec<&str> = live.iter().map(|entry| entry.title.as_str()).collect();
+        let paused_titles: Vec<&str> = paused.iter().map(|entry| entry.title.as_str()).collect();
+        assert_eq!(live_titles, vec!["live-a", "live-c"]);
+        assert_eq!(paused_titles, vec!["paused-b"]);
+    }
+
+    // -- security boundary: CAS digest validation ---------------------------
+
+    #[test]
+    fn only_exact_sha256_digests_are_read_from_the_cas() {
+        assert!(is_artifact_digest(&format!("sha256:{}", "ab".repeat(32))));
+        assert!(!is_artifact_digest("sha256:abc"));
+        assert!(!is_artifact_digest(&format!("sha256:{}", "AB".repeat(32))));
+        assert!(!is_artifact_digest("docs/tickets/phase-1/MAMBO-100.md"));
+        assert!(!is_artifact_digest(""));
     }
 }
