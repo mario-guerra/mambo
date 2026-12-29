@@ -487,7 +487,7 @@ async fn an_in_flight_member_suppresses_every_other_dispatch() {
         .expect("queue view");
     assert_eq!(
         view.in_flight,
-        Some(("FIX-337-A".to_owned(), planning_request_id))
+        vec![("FIX-337-A".to_owned(), planning_request_id)]
     );
     assert!(
         view.blocked.contains(&"FIX-337-B".to_owned())
@@ -706,8 +706,11 @@ async fn an_escalated_member_contains_its_dependents_while_d_proceeds() {
         view.blocked
     );
     assert_eq!(
-        view.in_flight.map(|(member, _)| member),
-        Some("FIX-337-D".to_owned()),
+        view.in_flight
+            .iter()
+            .map(|(member, _)| member.as_str())
+            .collect::<Vec<_>>(),
+        vec!["FIX-337-D"],
         "the independent subtree is what moved"
     );
     harness.teardown().await;

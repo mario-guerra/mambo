@@ -2934,4 +2934,101 @@ mod tests {
             "not_applicable"
         );
     }
+
+    fn concurrent_facts(lanes: usize) -> orchestration::program_dispatch::ProgramDispatchFacts {
+        use orchestration::program_authority::{
+            AuthorityMember, PROGRAM_AUTHORITY_SCHEMA_VERSION, ProgramAuthority,
+        };
+        use orchestration::program_dispatch::{
+            MemberLineage, MemberLineageState, ProgramDispatchFacts,
+        };
+        use std::collections::BTreeMap;
+
+        let program_id = Uuid::parse_str(PROGRAM_ID).expect("program fixture");
+        let members: Vec<AuthorityMember> = (0..lanes)
+            .map(|index| AuthorityMember {
+                id: format!("MEMBER-{index:02}"),
+                path: format!("docs/tickets/{PROGRAM_ID}/MEMBER-{index:02}.md"),
+                title: format!("Member {index}"),
+                risk_tier: contracts::RiskTier::T0,
+                budget_usd: 5.0,
+            })
+            .collect();
+        let lineages: Vec<MemberLineage> = (0..lanes)
+            .map(|index| MemberLineage {
+                member_id: format!("MEMBER-{index:02}"),
+                attempt: 0,
+                planning_request_id: Uuid::from_u128(0x1000 + index as u128),
+                state: MemberLineageState::Running,
+            })
+            .collect();
+        ProgramDispatchFacts {
+            program_id,
+            authority: ProgramAuthority {
+                schema_version: PROGRAM_AUTHORITY_SCHEMA_VERSION.to_owned(),
+                program_id,
+                gate: "dag".to_owned(),
+                approver: "operator/fixture".to_owned(),
+                approval_id: "approval-row".to_owned(),
+                approved_digest: digest(0xcc),
+                members,
+            },
+            edges: Vec::new(),
+            lineages,
+            envelope_budget_usd: 100.0,
+            spent_usd: 0.0,
+            paused: false,
+            retry_grants: BTreeMap::new(),
+            budget_grants: BTreeMap::new(),
+            feature_tickets: Vec::new(),
+            session_grants: BTreeMap::new(),
+            member_deliverables: BTreeMap::new(),
+        }
+    }
+
+    /// MAMBO-4754-01 AC4: under `N=2..4`, `mambo program show` derives
+    /// the queue with the configured concurrency and displays every
+    /// concurrent in-flight lane — never the serial-invariant refusal.
+    #[test]
+    fn program_show_displays_every_concurrent_in_flight_lane_for_n_2_to_4() {
+        use orchestration::program_dispatch::derive_queue_with_limit;
+        use orchestration::program_dispatch::driver::QueueView;
+
+        for lanes in 2..=4usize {
+            let facts = concurrent_facts(lanes);
+            // The serial limit still refuses N>1; the configured limit
+            // is what `mambo program show` passes.
+            assert!(derive_queue_with_limit(&facts, 1).is_err());
+            let queue = derive_queue_with_limit(&facts, lanes)
+                .expect("configured concurrency derives every concurrent lane");
+            let view = QueueView::from_derived(&facts, &queue, None);
+            assert_eq!(view.in_flight.len(), lanes);
+
+            let rendered = crate::program_queue::render_queue(&Ok(view.clone()));
+            assert!(
+                rendered.starts_with("\nDispatch queue (SALSA-3-37)\n"),
+                "the existing heading is preserved: {rendered}"
+            );
+            assert!(
+                !rendered.contains("unavailable: serial dispatch is violated"),
+                "N={lanes} must not report the serial refusal: {rendered}"
+            );
+            for index in 0..lanes {
+                let lane = format!(
+                    "  in flight: MEMBER-{index:02} (plan {})",
+                    Uuid::from_u128(0x1000 + index as u128)
+                );
+                assert!(
+                    rendered.contains(&lane),
+                    "missing lane {lane:?} in:\n{rendered}"
+                );
+            }
+            let json = crate::program_queue::queue_json(&Ok(view));
+            assert_eq!(
+                json["in_flight"].as_array().map(Vec::len),
+                Some(lanes),
+                "the JSON form carries every concurrent lane"
+            );
+        }
+    }
 }

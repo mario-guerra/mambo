@@ -926,6 +926,16 @@ impl Operator {
         .await;
         match resolved {
             Ok((artifact_digest, resolution_seq, resume)) => {
+                // MAMBO-4754-01 §2.2: the disposition is durable; now
+                // re-arm the program's dispatch row through the one
+                // mambo-cli delegation to the shared orchestration helper.
+                // Database failures are surfaced to the caller, never
+                // retried in a loop.
+                if let Err(error) =
+                    rearm_program_dispatch_after_resolution(&surface.writer, request_id).await
+                {
+                    return Err(governed.refuse(error).await);
+                }
                 let resume_json = match resume {
                     None => Value::Null,
                     Some(mambo_cli::ResumeKind::Test) => json!({ "kind": "test" }),
@@ -1150,9 +1160,39 @@ max_accepted_escalations_per_utc_day = 0
 allow_real_publish = false
 "#;
 
+/// Re-arms a ratified program's dispatch row after a resolved escalation,
+/// delegating through `mambo-cli` so this crate keeps no direct
+/// `orchestration` import and no Cargo dependency change.
+async fn rearm_program_dispatch_after_resolution(
+    pool: &PgPool,
+    request_id: &str,
+) -> Result<(), String> {
+    mambo_cli::rearm_program_dispatch_after_disposition(pool, request_id)
+        .await
+        .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::SubmissionKind;
+
+    /// The MCP resolution path reaches the shared helper through the
+    /// mambo-cli delegation: an invalid request id is rejected by the
+    /// shared helper's own parser, proving the delegation is live and the
+    /// error surfaces to the caller (no DB connection is needed).
+    #[tokio::test]
+    async fn resolution_rearm_delegates_through_mambo_cli_to_the_shared_helper() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://factory@127.0.0.1:1/factory")
+            .expect("lazy pool");
+        let error = super::rearm_program_dispatch_after_resolution(&pool, "not-a-uuid")
+            .await
+            .expect_err("the shared helper rejects a non-UUID request id");
+        assert!(
+            error.contains("is not a UUID"),
+            "expected the shared helper's validation error, got: {error}"
+        );
+    }
 
     #[test]
     fn submission_kind_routes_epics_without_reclassifying_tickets() {

@@ -425,6 +425,54 @@ impl RunStateStore {
         }
     }
 
+    /// Re-arms a TERMINAL or PARKED run back to in-flight in ONE
+    /// conditional update, resetting attempts and clearing the error. A
+    /// row already in-flight (or awaiting human) is never touched, so two
+    /// concurrent callers cannot double-enqueue the same workflow: exactly
+    /// one observes `true`, the rest observe `false`.
+    ///
+    /// # Errors
+    ///
+    /// The underlying update failing.
+    pub async fn rearm_terminal_or_parked(
+        &self,
+        run_key: &str,
+        step: &str,
+    ) -> Result<bool, RunStateError> {
+        match self {
+            Self::Memory(store) => {
+                let mut runs = store
+                    .runs
+                    .lock()
+                    .map_err(|_| RunStateError("memory store is poisoned".to_owned()))?;
+                let Some(run) = runs.get_mut(run_key) else {
+                    return Ok(false);
+                };
+                if !matches!(run.row.status, RunStatus::Terminal | RunStatus::Parked) {
+                    return Ok(false);
+                }
+                run.row.status = RunStatus::InFlight;
+                run.row.step = step.to_owned();
+                run.row.attempts = 0;
+                run.row.last_error = None;
+                run.updated_at = SystemTime::now();
+                Ok(true)
+            }
+            Self::Postgres(pool) => {
+                let result = sqlx::query(
+                    "UPDATE run_state SET status = 'in_flight', step = $2, attempts = 0, \
+                     last_error = NULL, updated_at = clock_timestamp() \
+                     WHERE run_key = $1 AND status IN ('terminal', 'parked')",
+                )
+                .bind(run_key)
+                .bind(step)
+                .execute(pool)
+                .await?;
+                Ok(result.rows_affected() == 1)
+            }
+        }
+    }
+
     /// Records progress on a still-in-flight run (the dispatch driver's
     /// non-terminal derivation steps), bumping `updated_at` so the stuck
     /// check sees a live run.
@@ -804,6 +852,69 @@ mod tests {
         assert_eq!(row.step, "dispatch-rearmed");
         assert_eq!(row.attempts, 0);
         assert!(row.last_error.is_none());
+    }
+
+    /// The dispatch re-arm moves exactly the terminal or parked row back
+    /// to in-flight; a live row, a missing row and a repeated call are
+    /// all clean no-ops.
+    #[tokio::test]
+    async fn rearm_terminal_or_parked_reopens_terminal_and_parked_rows_once() {
+        let store = memory();
+        store
+            .enqueue("r-1", WorkflowKind::ProgramDispatch, &json!({}))
+            .await
+            .unwrap();
+        assert!(
+            !store
+                .rearm_terminal_or_parked("r-1", "dispatch-rearmed")
+                .await
+                .unwrap(),
+            "an already in-flight row is not re-armed"
+        );
+
+        store
+            .complete("r-1", RunStatus::Terminal, "dispatch-parked")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .rearm_terminal_or_parked("r-1", "dispatch-rearmed")
+                .await
+                .unwrap()
+        );
+        let row = store.find("r-1").await.unwrap().expect("row");
+        assert_eq!(row.status, RunStatus::InFlight);
+        assert_eq!(row.step, "dispatch-rearmed");
+        assert_eq!(row.attempts, 0);
+        assert!(row.last_error.is_none());
+        assert!(
+            !store
+                .rearm_terminal_or_parked("r-1", "dispatch-rearmed")
+                .await
+                .unwrap(),
+            "a repeated call after the re-arm is a zero-row no-op"
+        );
+
+        store
+            .complete("r-1", RunStatus::Parked, "dispatch-parked")
+            .await
+            .unwrap();
+        assert!(
+            store
+                .rearm_terminal_or_parked("r-1", "dispatch-rearmed")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.find("r-1").await.unwrap().expect("row").status,
+            RunStatus::InFlight
+        );
+        assert!(
+            !store
+                .rearm_terminal_or_parked("missing-row", "dispatch-rearmed")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

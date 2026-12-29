@@ -267,9 +267,12 @@ pub(crate) fn render_queue(view: &Result<QueueView, String>) -> String {
         view.spent_usd,
         view.envelope_budget_usd,
     ));
-    match &view.in_flight {
-        Some((member, plan)) => out.push_str(&format!("  in flight: {member} (plan {plan})\n")),
-        None => out.push_str("  in flight: none\n"),
+    if view.in_flight.is_empty() {
+        out.push_str("  in flight: none\n");
+    } else {
+        for (member, plan) in &view.in_flight {
+            out.push_str(&format!("  in flight: {member} (plan {plan})\n"));
+        }
     }
     out.push_str(&format!(
         "  ready: {}\n",
@@ -310,10 +313,14 @@ pub(crate) fn queue_json(view: &Result<QueueView, String>) -> Value {
             "paused": view.paused,
             "spent_usd": view.spent_usd,
             "envelope_budget_usd": view.envelope_budget_usd,
-            "in_flight": view.in_flight.as_ref().map(|(member, plan)| json!({
-                "member_id": member,
-                "planning_request_id": plan,
-            })),
+            "in_flight": view
+                .in_flight
+                .iter()
+                .map(|(member, plan)| json!({
+                    "member_id": member,
+                    "planning_request_id": plan,
+                }))
+                .collect::<Vec<_>>(),
             "ready": view.ready,
             "blocked": view.blocked,
             "parked": view
@@ -341,10 +348,10 @@ mod tests {
             paused: false,
             spent_usd: 12.5,
             envelope_budget_usd: 100.0,
-            in_flight: Some((
+            in_flight: vec![(
                 "SALSA-9-01".to_owned(),
                 Uuid::parse_str("01900000-0000-7000-8000-000000000001").expect("fixture"),
-            )),
+            )],
             ready: vec![],
             blocked: vec!["SALSA-9-02".to_owned()],
             parked: vec![("SALSA-9-03".to_owned(), "escalated".to_owned())],

@@ -545,16 +545,21 @@ impl ProgramQueue {
             .map(|(_, status)| status)
     }
 
-    /// The single in-flight member, if any (the serial invariant permits
-    /// at most one).
+    /// Every in-flight member and its live planning request id, in
+    /// ratified build order. Bounded concurrency may keep several lanes
+    /// running at once; the serial limit of one is just the `limit = 1`
+    /// case of [`derive_queue_with_limit`].
     #[must_use]
-    pub fn in_flight(&self) -> Option<(&str, Uuid)> {
-        self.statuses.iter().find_map(|(id, status)| match status {
-            MemberStatus::Running {
-                planning_request_id,
-            } => Some((id.as_str(), *planning_request_id)),
-            _ => None,
-        })
+    pub fn in_flight_lanes(&self) -> Vec<(&str, Uuid)> {
+        self.statuses
+            .iter()
+            .filter_map(|(id, status)| match status {
+                MemberStatus::Running {
+                    planning_request_id,
+                } => Some((id.as_str(), *planning_request_id)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Parked members with their reason words, in build order.
