@@ -253,6 +253,10 @@ enum Command {
         /// Emit stable JSON publication facts.
         #[arg(long)]
         json: bool,
+        /// Write the rendered local evidence envelope markdown to PATH.
+        /// By default no file is written to disk.
+        #[arg(long, value_name = "PATH")]
+        write_envelope: Option<std::path::PathBuf>,
     },
     /// Decide and act on an accepted execution result's publication
     /// (SALSA-3-26, ADR-0011): evaluate the operator-authored evidence
@@ -1068,7 +1072,14 @@ pub fn cli_main() -> ExitCode {
             target,
             dry_run,
             json,
-        }) => publish_command(&request_id, target, dry_run, json),
+            write_envelope,
+        }) => publish_command(
+            &request_id,
+            target,
+            dry_run,
+            json,
+            write_envelope.as_deref(),
+        ),
         Some(Command::Merge {
             request_id,
             dry_run,
@@ -4416,6 +4427,7 @@ fn publish_command(
     target: PublishTargetArg,
     dry_run: bool,
     json_output: bool,
+    write_envelope: Option<&std::path::Path>,
 ) -> ExitCode {
     let local_repository_raw = std::env::var(LOCAL_PUBLISH_REPO_ENV).ok();
     let local_repository = match target {
@@ -4439,11 +4451,27 @@ fn publish_command(
             facts,
             envelope_path,
         }) => {
+            let written_path = match write_envelope {
+                Some(dest) => match write_local_envelope(&facts, Some(dest)) {
+                    Ok(path) => path,
+                    Err(message) => {
+                        emit_publication_facts(
+                            json_output,
+                            &facts,
+                            local_repository.as_deref(),
+                            None,
+                        );
+                        eprintln!("publish failed: {message}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => envelope_path,
+            };
             emit_publication_facts(
                 json_output,
                 &facts,
                 local_repository.as_deref(),
-                envelope_path.as_deref(),
+                written_path.as_deref(),
             );
             ExitCode::SUCCESS
         }
@@ -4670,15 +4698,10 @@ pub fn publish_run_blocking(
         Ok::<_, String>(result)
     });
     match outcome {
-        Ok(Ok(facts)) => {
-            // The publication itself is durable; the undelivered envelope
-            // is still a failed operator contract.
-            let envelope_path = write_local_envelope(&facts).map_err(failed)?;
-            Ok(PublishRunOutcome::Published {
-                facts,
-                envelope_path,
-            })
-        }
+        Ok(Ok(facts)) => Ok(PublishRunOutcome::Published {
+            facts,
+            envelope_path: None,
+        }),
         Ok(Err(error)) => {
             let message = error.to_string();
             let facts = match error {
@@ -4699,22 +4722,23 @@ pub fn publish_run_blocking(
 pub(crate) use delivery::validate_local_repository;
 
 /// Writes the rendered evidence envelope of a fresh local publication to
-/// `mambo-publication-<request-id>.md` in the operator's working
-/// directory. Returns the written path; `None` when the facts carry no
+/// the caller-specified path on demand (`--write-envelope <path>`).
+/// Returns `Ok(None)` when no path is requested or when the facts carry no
 /// envelope (GitHub target or durable replay).
-fn write_local_envelope(facts: &PublicationFacts) -> Result<Option<std::path::PathBuf>, String> {
-    let Some(body) = facts.envelope_markdown.as_deref() else {
+fn write_local_envelope(
+    facts: &PublicationFacts,
+    destination: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let (Some(body), Some(dest)) = (facts.envelope_markdown.as_deref(), destination) else {
         return Ok(None);
     };
-    let path =
-        std::path::PathBuf::from(format!("mambo-publication-{}.md", facts.record.request_id));
-    std::fs::write(&path, body).map_err(|error| {
+    std::fs::write(dest, body).map_err(|error| {
         format!(
             "evidence envelope could not be written to {}: {error}",
-            path.display()
+            dest.display()
         )
     })?;
-    Ok(Some(path))
+    Ok(Some(dest.to_path_buf()))
 }
 
 /// Prints the durable publication facts, stable-JSON or human-readable.
@@ -4949,11 +4973,10 @@ fn publication_intent_text(intent: &PublicationIntent) -> String {
                     out.push('\n');
                 }
                 PublicationTarget::Local => {
-                    out.push_str(&format!(
-                        "Evidence envelope (written to mambo-publication-{}.md on a real \
-                         publish):\n",
-                        fresh.request_id
-                    ));
+                    out.push_str(
+                        "Evidence envelope (pass --write-envelope <path> on a real \
+                         publish to save to disk):\n",
+                    );
                     out.push_str(&indented_block(&fresh.evidence_comment));
                     out.push('\n');
                     out.push_str("Review the publication after a real publish:\n");
@@ -6432,13 +6455,39 @@ mod tests {
         let text = super::publication_intent_text(&fresh_intent(PublicationTarget::Local));
         assert!(text.contains("Target: local (/srv/targets/widgets.git)"));
         assert!(text.contains(
-            "Evidence envelope (written to \
-             mambo-publication-00000000-0000-0000-0000-000000000007.md"
+            "Evidence envelope (pass --write-envelope <path> on a real publish to save to disk):"
         ));
         assert!(text.contains("git diff main...mambo/00000000-0000-0000-0000-000000000007"));
         assert!(text.contains("git fetch /srv/targets/widgets.git"));
         assert!(text.contains("mambo merge <request-id>"));
         assert!(!text.contains("Draft PR"));
+    }
+
+    #[test]
+    fn write_local_envelope_is_opt_in() {
+        let facts = super::PublicationFacts {
+            record: PublicationRecord {
+                request_id: uuid::Uuid::from_u128(7),
+                result_tree_digest: format!("sha256:{}", "a".repeat(64)),
+                branch: "mambo/00000000-0000-0000-0000-000000000007".to_owned(),
+                head_sha: "d".repeat(40),
+                target: PublicationTarget::Local,
+                pr_number: None,
+                pr_url: None,
+                comment_id: None,
+                created_at: Utc::now(),
+            },
+            reused: false,
+            envelope_markdown: Some("# Evidence\n".to_owned()),
+        };
+        assert_eq!(super::write_local_envelope(&facts, None).unwrap(), None);
+
+        let dest =
+            std::env::temp_dir().join(format!("mambo-envelope-opt-in-{}.md", uuid::Uuid::new_v4()));
+        let written = super::write_local_envelope(&facts, Some(&dest)).unwrap();
+        assert_eq!(written.as_deref(), Some(dest.as_path()));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "# Evidence\n");
+        let _ = std::fs::remove_file(&dest);
     }
 
     #[test]
