@@ -1,6 +1,6 @@
-base = "db7308852b7ccf218a2ac0e4ba6891a10fc5e85d"
+base = "418d1880c296be73a67bcc0377a473f2bf3f5e0d"
 
 [[declarations]]
-path = "crates/orchestration/tests/program_dispatch_workflow.rs"
+path = "crates/dashboard/tests/fidelity.rs"
 categories = ["test-path"]
-justification = "Updated two existing queue-view assertions from Option<(String, ...)> to Vec<(String, ...)> to match the ticket's required concurrent in-flight lane shape; tests were adapted, not weakened or removed."
+justification = "Extended the existing dashboard fidelity suite with the MAMBO-4755-01 live-status contract tests (template mounts, text-safe DOM rendering, GET-only fetches, mutation-method rejection); added coverage, no tests removed or weakened."

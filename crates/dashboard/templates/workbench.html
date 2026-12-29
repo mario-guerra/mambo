@@ -35,12 +35,35 @@
     </div>
   </header>
 
+  <!-- MAMBO-4755-01: stable live-status mounts. workbench.js fills these
+       containers through text-safe DOM APIs on every poll and never
+       replaces them with markup strings. -->
+  <section class="running-strip" id="running-now" aria-label="Running now">
+    <div class="running-strip-head">
+      <h2 class="running-strip-title">
+        <span class="pill-dot" aria-hidden="true"></span>
+        Running now
+      </h2>
+      <span class="running-strip-hint mono" id="running-now-count"></span>
+    </div>
+    <div class="running-empty" id="running-now-empty">No active executions right now</div>
+    <div class="running-list" id="running-now-list"></div>
+  </section>
+
   <main class="shell" id="app" aria-live="polite">
     <div class="loading-state">
       <div class="spinner" aria-hidden="true"></div>
       <p>Loading pipeline hierarchy…</p>
     </div>
   </main>
+
+  <!-- Paused escalations (paused programs, resolved-parked items, stale
+       entries) collapse here behind the Show paused / Hide paused toggle
+       so live escalations stay at the top of the needs-move strip. -->
+  <section class="paused-mount" id="paused-items" aria-label="Paused items" hidden>
+    <button type="button" class="ghost-btn paused-toggle" id="paused-toggle" aria-expanded="false" aria-controls="paused-list">Show paused (0)</button>
+    <div class="paused-list" id="paused-list" hidden></div>
+  </section>
 
   <!-- Native modal dialog for Level-3 Slide-Over Inspector (Modern Web Guidance) -->
   <dialog class="inspector-dialog" id="inspector-dialog" closedby="any" aria-labelledby="inspector-title">
@@ -59,9 +82,16 @@
         </div>
       </header>
       <div class="inspector-body" id="inspector-body">
-        <div class="loading-state">
-          <div class="spinner" aria-hidden="true"></div>
-          <p>Loading run details…</p>
+        <!-- Stable rollup and ordered-slice mounts (MAMBO-4755-01): the
+             script fills these with text-safe DOM APIs, and the remaining
+             inspector detail renders beside them. -->
+        <div class="inspector-rollup" id="inspector-rollup" hidden></div>
+        <div class="inspector-slices" id="inspector-slices" hidden></div>
+        <div id="inspector-detail">
+          <div class="loading-state">
+            <div class="spinner" aria-hidden="true"></div>
+            <p>Loading run details…</p>
+          </div>
         </div>
       </div>
     </div>
