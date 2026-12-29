@@ -30,7 +30,8 @@ use crate::{
 use artifact_store::ArtifactStore;
 use evidence::{EvidenceStore, telemetry::Telemetry};
 use run_state::{RunRow, RunStateStore, RunStatus, WorkflowKind};
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
+use uuid::Uuid;
 
 /// Default poll interval between scans (ADR-0014 §S2: ~5-15 s).
 pub const DEFAULT_POLL_SECONDS: u64 = 10;
@@ -64,6 +65,10 @@ pub enum DriveOutcome {
     /// every durable effect is idempotent, cheap because completions are
     /// reused.
     Retry { error: String },
+    /// The run reached a terminal merge failure that must not be retried:
+    /// the failure was recorded on the take's evidence chain and the row
+    /// parks for the operator.
+    Parked { step: String, reason: String },
 }
 
 impl DriveOutcome {
@@ -112,6 +117,288 @@ async fn append_evidence(bytes: &[u8], latest: bool) -> Result<(i64, String), St
         tokio::time::sleep(Duration::from_secs(8)).await;
     }
     Ok((seq, hash))
+}
+
+/// The one process-wide async gate serializing every operation that can
+/// update the local `refs/heads/main` branch. The execution-converged hook
+/// and the program-dispatch sweep both acquire this same gate; no second
+/// merge implementation or mutex is introduced.
+static ENGINE_MERGE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Acquires the engine-wide merge gate. Hold the guard for the full
+/// duration of one operation that may touch local `refs/heads/main`.
+pub async fn engine_merge_gate() -> tokio::sync::MutexGuard<'static, ()> {
+    ENGINE_MERGE_GATE.lock().await
+}
+
+/// What the engine's retry-wrapped auto-merge step did for one take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoMergeTakeOutcome {
+    Merged { merge_commit: String, sampled: bool },
+    HeldForHuman { verdict_digest: String },
+    Skipped(delivery::AutoMergeSkip),
+    Parked { detail: String },
+}
+
+impl AutoMergeTakeOutcome {
+    /// One operator-facing sentence for the step detail / log.
+    #[must_use]
+    pub fn detail(&self, request_id: Uuid) -> String {
+        match self {
+            Self::Merged {
+                merge_commit,
+                sampled,
+            } => {
+                if *sampled {
+                    format!(
+                        "auto-merged execution {request_id} as {merge_commit}; sampled for \
+                         post-hoc review"
+                    )
+                } else {
+                    format!("auto-merged execution {request_id} as {merge_commit}")
+                }
+            }
+            Self::HeldForHuman { verdict_digest } => format!(
+                "merge of execution {request_id} held for a human (verdict {verdict_digest})"
+            ),
+            Self::Skipped(reason) => format!(
+                "auto-merge of execution {request_id} skipped ({})",
+                reason.as_str()
+            ),
+            Self::Parked { detail } => {
+                format!("auto-merge of execution {request_id} parked: {detail}")
+            }
+        }
+    }
+}
+
+/// Runs the bounded transient-retry policy around one single-attempt
+/// auto-merge function.
+///
+/// - Deterministic failures are recorded exactly once and parked with zero
+///   retries.
+/// - Transient failures record nothing on each failed attempt, sleep the
+///   fixed backoff, and retry at most `max_retries` times (two retries =
+///   three attempts total); exhaustion records the failure exactly once
+///   and parks.
+/// - Holds are returned untouched and never converted into a merge.
+async fn run_auto_merge_with_retry<A, Fut, S, SFut, R, RFut>(
+    mut attempt: A,
+    mut sleep: S,
+    mut record_failure: R,
+    max_retries: u32,
+    backoff: Duration,
+) -> AutoMergeTakeOutcome
+where
+    A: FnMut() -> Fut,
+    Fut: Future<Output = delivery::AutoMergeOutcome>,
+    S: FnMut(Duration) -> SFut,
+    SFut: Future<Output = ()>,
+    R: FnMut(&str) -> RFut,
+    RFut: Future<Output = Result<(), String>>,
+{
+    let mut retries = 0_u32;
+    loop {
+        match attempt().await {
+            delivery::AutoMergeOutcome::Skipped(reason) => {
+                return AutoMergeTakeOutcome::Skipped(reason);
+            }
+            delivery::AutoMergeOutcome::Merged {
+                merge_commit,
+                sampled,
+            } => {
+                return AutoMergeTakeOutcome::Merged {
+                    merge_commit,
+                    sampled,
+                };
+            }
+            delivery::AutoMergeOutcome::HeldForHuman { verdict_digest } => {
+                return AutoMergeTakeOutcome::HeldForHuman { verdict_digest };
+            }
+            delivery::AutoMergeOutcome::DeterministicFailure { detail } => {
+                return AutoMergeTakeOutcome::Parked {
+                    detail: record_failure_once(&mut record_failure, detail).await,
+                };
+            }
+            delivery::AutoMergeOutcome::TransientFailure { detail } => {
+                if retries < max_retries {
+                    retries += 1;
+                    sleep(backoff).await;
+                    continue;
+                }
+                return AutoMergeTakeOutcome::Parked {
+                    detail: record_failure_once(&mut record_failure, detail).await,
+                };
+            }
+        }
+    }
+}
+
+async fn record_failure_once<R, RFut>(record_failure: &mut R, detail: String) -> String
+where
+    R: FnMut(&str) -> RFut,
+    RFut: Future<Output = Result<(), String>>,
+{
+    match record_failure(&detail).await {
+        Ok(()) => detail,
+        Err(error) => format!("{detail}; recording the failure also failed: {error}"),
+    }
+}
+
+/// Writes the one terminal parked record for a deterministic or exhausted
+/// auto-merge failure. Existing terminal merge evidence short-circuits and
+/// returns its sequence, so a repeated call never appends a second record.
+async fn record_merge_failure(
+    pool: &sqlx::PgPool,
+    repository_root: &Path,
+    request_id: Uuid,
+    detail: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<i64, String> {
+    let store = EvidenceStore::new(pool.clone());
+    let records = store
+        .get_by_request_id(&request_id.to_string())
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(seq) = records
+        .iter()
+        .rfind(|record| delivery::terminal_merge_evidence(std::slice::from_ref(record)).is_some())
+        .map(|record| record.seq)
+    {
+        return Ok(seq);
+    }
+    let terminal = delivery::record::terminal_execute_envelope(request_id, &records)
+        .ok_or_else(|| format!("request {request_id} has no terminal execute envelope"))?;
+    let bars = delivery::MergeBars::load_from_root(repository_root).ok();
+    let envelope = auto_merge_failure_envelope(&terminal, bars.as_ref(), detail, now);
+    let bytes = serde_json::to_vec(&envelope)
+        .map_err(|error| format!("merge failure envelope is not serializable: {error}"))?;
+    store
+        .append(&bytes)
+        .await
+        .map(|(seq, _)| seq)
+        .map_err(|error| error.to_string())
+}
+
+/// The terminal parked record written for a deterministic (or exhausted
+/// transient) auto-merge failure. It is a normal `merge.event=verdict`
+/// record with `merge.decision=hold-for-human` (so every sweep skips it
+/// without retry) plus a `merge.failure=auto-merge` marker and the failure
+/// reason, and it validates against the frozen v2 evidence contract.
+fn auto_merge_failure_envelope(
+    terminal: &contracts::EvidenceEnvelopeV2,
+    bars: Option<&delivery::MergeBars>,
+    detail: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> contracts::EvidenceEnvelopeV2 {
+    let tier = terminal.policy.risk_tier;
+    let mut verdict = delivery::MergeVerdict {
+        request_id: terminal.request_id,
+        workflow: delivery::WorkflowType::ExecutionLoop.as_str().to_owned(),
+        decision: delivery::MergeDecision::HoldForHuman,
+        declared_tier: tier,
+        actual_tier: tier,
+        effective_tier: tier,
+        declared_autonomy: delivery::Autonomy::Mandatory,
+        effective_autonomy: delivery::Autonomy::Mandatory,
+        satisfied: Vec::new(),
+        unmet: Vec::new(),
+        reasons: vec![format!("merge.auto-merge-failed:{detail}")],
+        sampled: false,
+        promotion_eligible: false,
+        bars_version: bars.map_or_else(
+            || "merge-bars.v1".to_owned(),
+            |bars| bars.version().to_owned(),
+        ),
+        bars_digest: bars.map_or_else(String::new, |bars| bars.digest().to_owned()),
+        verdict_digest: String::new(),
+    };
+    verdict.verdict_digest = verdict.recomputed_digest();
+    let mut envelope = delivery::record::verdict_envelope(terminal, &verdict, now);
+    if let Some(measures) = envelope.outcome.measures.as_mut() {
+        measures.push(delivery::record::measure("failure", "auto-merge"));
+    }
+    envelope
+}
+
+/// Runs the bounded retry policy for one accepted published take through
+/// the shared engine gate and the delivery layer's single-attempt helper.
+pub(crate) async fn auto_merge_take(
+    pool: &sqlx::PgPool,
+    repository_root: &Path,
+    publish_repository: &Path,
+    request_id: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AutoMergeTakeOutcome {
+    let attempt_pool = pool.clone();
+    let attempt_root = repository_root.to_path_buf();
+    let attempt_publish = publish_repository.to_path_buf();
+    let record_pool = pool.clone();
+    let record_root = repository_root.to_path_buf();
+    run_auto_merge_with_retry(
+        move || {
+            let pool = attempt_pool.clone();
+            let root = attempt_root.clone();
+            let publish = attempt_publish.clone();
+            async move {
+                let _gate = engine_merge_gate().await;
+                delivery::delivery_auto_merge_once(&pool, &root, &publish, request_id, now).await
+            }
+        },
+        |duration| tokio::time::sleep(duration),
+        move |detail| {
+            let pool = record_pool.clone();
+            let root = record_root.clone();
+            let detail = detail.to_owned();
+            async move {
+                record_merge_failure(&pool, &root, request_id, &detail, chrono::Utc::now())
+                    .await
+                    .map(|_| ())
+            }
+        },
+        delivery::TRANSIENT_MERGE_RETRY_LIMIT,
+        delivery::TRANSIENT_MERGE_BACKOFF,
+    )
+    .await
+}
+
+/// After an execution run converges, auto-merge it when the local
+/// publication target is configured. A deterministic failure (or exhausted
+/// transient retries) records once and parks the run row; a hold stays
+/// terminal and is never bypassed.
+async fn auto_merge_after_execution(
+    env: &EngineEnv,
+    request_id: Uuid,
+    base: DriveOutcome,
+) -> Result<DriveOutcome, String> {
+    let Some(publish_repository) = env.runtime.local_publish_repository.as_deref() else {
+        return Ok(base);
+    };
+    let url = std::env::var("FACTORY_WRITER_DATABASE_URL")
+        .map_err(|_| "FACTORY_WRITER_DATABASE_URL is not set".to_owned())?;
+    let pool = sqlx::PgPool::connect(&url)
+        .await
+        .map_err(|error| format!("evidence database connect failed: {error}"))?;
+    let outcome = auto_merge_take(
+        &pool,
+        &env.runtime.repository_root,
+        publish_repository,
+        request_id,
+        chrono::Utc::now(),
+    )
+    .await;
+    pool.close().await;
+    match outcome {
+        AutoMergeTakeOutcome::Parked { detail } => Ok(DriveOutcome::Parked {
+            step: "execution-merge-parked".to_owned(),
+            reason: detail,
+        }),
+        AutoMergeTakeOutcome::Skipped(_) => Ok(base),
+        other => {
+            eprintln!("engine: {}", other.detail(request_id));
+            Ok(base)
+        }
+    }
 }
 
 /// MAMBO-5-03 (gap #75): the plan-convergence autonomy hook, shared by the
@@ -268,9 +555,15 @@ async fn drive_execution_run(
 ) -> Result<DriveOutcome, String> {
     let request: execution::ExecutionRequest = serde_json::from_value(payload)
         .map_err(|error| format!("execution payload did not deserialize: {error}"))?;
+    let request_id = request.request_id;
     let response =
         execution::wiring::drive_execution(&request, env.telemetry.as_ref().as_ref()).await?;
-    Ok(execution_outcome(&response))
+    let outcome = execution_outcome(&response);
+    if response.status == "converged" {
+        auto_merge_after_execution(env, request_id, outcome).await
+    } else {
+        Ok(outcome)
+    }
 }
 
 /// Drives one execution-resume run — the `ExecutionResumeWorkflow` body,
@@ -281,6 +574,7 @@ async fn drive_execution_resume_run(
 ) -> Result<DriveOutcome, String> {
     let request: execution::resume::ExecutionResumeRequest = serde_json::from_value(payload)
         .map_err(|error| format!("execution-resume payload did not deserialize: {error}"))?;
+    let request_id = request.request_id;
     let telemetry = env.telemetry.as_ref().as_ref();
     let response = if request.granted_review_budget {
         execution::wiring::drive_review_budget_resume(&request, telemetry).await?
@@ -289,7 +583,12 @@ async fn drive_execution_resume_run(
     } else {
         execution::wiring::drive_test_resume(&request, telemetry).await?
     };
-    Ok(execution_outcome(&response))
+    let outcome = execution_outcome(&response);
+    if response.status == "converged" {
+        auto_merge_after_execution(env, request_id, outcome).await
+    } else {
+        Ok(outcome)
+    }
 }
 
 /// An escalated execution parks awaiting the human verdict whose accept
@@ -403,6 +702,14 @@ async fn apply_outcome(
             );
             run_state
                 .record_failure(&row.run_key, &error, park_after)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        DriveOutcome::Parked { step, reason } => {
+            eprintln!("engine: run {} parked at {step}: {reason}", row.run_key);
+            run_state
+                .park(&row.run_key, &step, &reason)
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string())
@@ -1049,5 +1356,486 @@ mod tests {
 
         assert_eq!(peak.load(Ordering::SeqCst), 2);
         assert!(run_state.in_flight(10).await.unwrap().is_empty());
+    }
+    /// Concurrent merge attempts that write local `refs/heads/main` are
+    /// serialized by the single engine-wide gate against a real local bare
+    /// repository: no two attempts overlap and every published file lands
+    /// on main.
+    #[tokio::test]
+    async fn concurrent_merge_attempts_serialize_through_the_engine_gate_against_a_bare_repo() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn run_git(dir: &Path, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+
+        fn run_bare_git(bare: &Path, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .arg("--git-dir")
+                .arg(bare)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .expect("spawn bare git");
+            assert!(
+                output.status.success(),
+                "git --git-dir {bare:?} {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bare = temp.path().join("target.git");
+        run_git(
+            temp.path(),
+            &["init", "-q", "--bare", bare.to_str().unwrap()],
+        );
+        let seed = temp.path().join("seed");
+        std::fs::create_dir_all(&seed).expect("seed dir");
+        run_git(&seed, &["init", "-q"]);
+        std::fs::write(seed.join("README.md"), "# seed\n").expect("write");
+        run_git(&seed, &["add", "-A"]);
+        run_git(&seed, &["commit", "-q", "-m", "seed"]);
+        run_git(
+            &seed,
+            &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        let base = run_git(&seed, &["rev-parse", "HEAD"]);
+        for index in 0..4 {
+            let branch = format!("pub-{index}");
+            run_git(&seed, &["checkout", "-q", "-b", &branch, &base]);
+            std::fs::write(seed.join(format!("file-{index}.txt")), format!("{index}\n"))
+                .expect("write file");
+            run_git(&seed, &["add", "-A"]);
+            run_git(&seed, &["commit", "-q", "-m", &format!("pub {index}")]);
+            run_git(
+                &seed,
+                &[
+                    "push",
+                    "-q",
+                    bare.to_str().unwrap(),
+                    &format!("HEAD:refs/heads/{branch}"),
+                ],
+            );
+        }
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for index in 0..4 {
+            let barrier = Arc::clone(&barrier);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let bare = bare.clone();
+            handles.push(tokio::spawn(async move {
+                let branch = format!("pub-{index}");
+                barrier.wait().await;
+                let _gate = engine_merge_gate().await;
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                let main = run_bare_git(&bare, &["rev-parse", "refs/heads/main"]);
+                let output = run_bare_git(
+                    &bare,
+                    &[
+                        "merge-tree",
+                        "--write-tree",
+                        &main,
+                        &format!("refs/heads/{branch}"),
+                    ],
+                );
+                let tree = output.lines().next().unwrap_or_default().to_owned();
+                let commit = run_bare_git(
+                    &bare,
+                    &[
+                        "commit-tree",
+                        &tree,
+                        "-p",
+                        &main,
+                        "-p",
+                        &format!("refs/heads/{branch}"),
+                        "-m",
+                        &format!("merge {branch}"),
+                    ],
+                );
+                run_bare_git(&bare, &["update-ref", "refs/heads/main", &commit]);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("merge attempt task");
+        }
+
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            1,
+            "the engine gate must serialize every main-touching merge attempt"
+        );
+        let files = run_bare_git(&bare, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        for index in 0..4 {
+            assert!(
+                files.contains(&format!("file-{index}.txt")),
+                "published file-{index}.txt must land on main: {files}"
+            );
+        }
+    }
+
+    /// Deterministic merge failures record their park once and retry zero
+    /// times.
+    #[tokio::test]
+    async fn deterministic_auto_merge_failure_parks_with_zero_retries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let attempts_c = Arc::clone(&attempts);
+        let sleeps_c = Arc::clone(&sleeps);
+        let recorded_c = Arc::clone(&recorded);
+        let outcome = run_auto_merge_with_retry(
+            move || {
+                let attempts = Arc::clone(&attempts_c);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    delivery::AutoMergeOutcome::DeterministicFailure {
+                        detail: "git conflict".to_owned(),
+                    }
+                }
+            },
+            move |duration| {
+                sleeps_c.lock().unwrap().push(duration);
+                async {}
+            },
+            move |detail| {
+                recorded_c.lock().unwrap().push(detail.to_owned());
+                async { Ok::<(), String>(()) }
+            },
+            2,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            AutoMergeTakeOutcome::Parked {
+                detail: "git conflict".to_owned()
+            }
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(sleeps.lock().unwrap().is_empty());
+        assert_eq!(recorded.lock().unwrap().as_slice(), ["git conflict"]);
+    }
+
+    /// Transient merge failures retry at most twice with the fixed
+    /// two-second backoff, recording nothing until exhaustion, then record
+    /// exactly once and park.
+    #[tokio::test]
+    async fn transient_auto_merge_failure_retries_twice_then_parks_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let attempts_c = Arc::clone(&attempts);
+        let sleeps_c = Arc::clone(&sleeps);
+        let recorded_c = Arc::clone(&recorded);
+        let outcome = run_auto_merge_with_retry(
+            move || {
+                let attempts = Arc::clone(&attempts_c);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    delivery::AutoMergeOutcome::TransientFailure {
+                        detail: "git push lock timed out".to_owned(),
+                    }
+                }
+            },
+            move |duration| {
+                sleeps_c.lock().unwrap().push(duration);
+                async {}
+            },
+            move |detail| {
+                recorded_c.lock().unwrap().push(detail.to_owned());
+                async { Ok::<(), String>(()) }
+            },
+            2,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            AutoMergeTakeOutcome::Parked {
+                detail: "git push lock timed out".to_owned()
+            }
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3, "initial + two retries");
+        assert_eq!(
+            sleeps.lock().unwrap().as_slice(),
+            [Duration::from_secs(2), Duration::from_secs(2)]
+        );
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            ["git push lock timed out"],
+            "the terminal record is written exactly once, after exhaustion"
+        );
+    }
+
+    /// A transient failure that clears on retry succeeds without ever
+    /// recording a terminal failure.
+    #[tokio::test]
+    async fn transient_auto_merge_retry_recovers_without_terminal_recording() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let attempts_c = Arc::clone(&attempts);
+        let sleeps_c = Arc::clone(&sleeps);
+        let recorded_c = Arc::clone(&recorded);
+        let outcome = run_auto_merge_with_retry(
+            move || {
+                let attempts = Arc::clone(&attempts_c);
+                async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    if attempt < 2 {
+                        delivery::AutoMergeOutcome::TransientFailure {
+                            detail: "connection reset".to_owned(),
+                        }
+                    } else {
+                        delivery::AutoMergeOutcome::Merged {
+                            merge_commit: "cafebabe".to_owned(),
+                            sampled: true,
+                        }
+                    }
+                }
+            },
+            move |duration| {
+                sleeps_c.lock().unwrap().push(duration);
+                async {}
+            },
+            move |detail| {
+                recorded_c.lock().unwrap().push(detail.to_owned());
+                async { Ok::<(), String>(()) }
+            },
+            2,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            AutoMergeTakeOutcome::Merged {
+                merge_commit: "cafebabe".to_owned(),
+                sampled: true
+            }
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            sleeps.lock().unwrap().as_slice(),
+            [Duration::from_secs(2), Duration::from_secs(2)]
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+    }
+
+    /// A hold-for-human outcome is returned untouched: no retry, no sleep,
+    /// and no failure record, so it can never be converted into an
+    /// automatic merge.
+    #[tokio::test]
+    async fn hold_for_human_verdict_is_never_bypassed_or_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sleeps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let recorded = Arc::new(Mutex::new(Vec::<String>::new()));
+        let attempts_c = Arc::clone(&attempts);
+        let sleeps_c = Arc::clone(&sleeps);
+        let recorded_c = Arc::clone(&recorded);
+        let outcome = run_auto_merge_with_retry(
+            move || {
+                let attempts = Arc::clone(&attempts_c);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    delivery::AutoMergeOutcome::HeldForHuman {
+                        verdict_digest: "sha256:held".to_owned(),
+                    }
+                }
+            },
+            move |duration| {
+                sleeps_c.lock().unwrap().push(duration);
+                async {}
+            },
+            move |detail| {
+                recorded_c.lock().unwrap().push(detail.to_owned());
+                async { Ok::<(), String>(()) }
+            },
+            2,
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            AutoMergeTakeOutcome::HeldForHuman {
+                verdict_digest: "sha256:held".to_owned()
+            }
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(sleeps.lock().unwrap().is_empty());
+        assert!(recorded.lock().unwrap().is_empty());
+    }
+
+    /// A MergeReport holding for a human maps to HeldForHuman, never to a
+    /// merge, even when the report carries no execution refusal.
+    #[test]
+    fn hold_for_human_merge_report_maps_to_held_not_merged() {
+        let request_id = Uuid::now_v7();
+        let mut verdict = delivery::MergeVerdict {
+            request_id,
+            workflow: delivery::WorkflowType::ExecutionLoop.as_str().to_owned(),
+            decision: delivery::MergeDecision::HoldForHuman,
+            declared_tier: contracts::RiskTier::T0,
+            actual_tier: contracts::RiskTier::T0,
+            effective_tier: contracts::RiskTier::T0,
+            declared_autonomy: delivery::Autonomy::Mandatory,
+            effective_autonomy: delivery::Autonomy::Mandatory,
+            satisfied: Vec::new(),
+            unmet: Vec::new(),
+            reasons: vec!["bars hold".to_owned()],
+            sampled: false,
+            promotion_eligible: false,
+            bars_version: "merge-bars.v1".to_owned(),
+            bars_digest: format!("sha256:{}", "a".repeat(64)),
+            verdict_digest: String::new(),
+        };
+        verdict.verdict_digest = verdict.recomputed_digest();
+        let digest = verdict.verdict_digest.clone();
+        let report = delivery::MergeReport {
+            verdict,
+            verdict_seq: 1,
+            merged: None,
+            merge_seq: None,
+            track_record: delivery::TrackRecord::empty(),
+            execution_refusal: None,
+        };
+        assert_eq!(
+            delivery::auto_merge_outcome_from_report(report),
+            delivery::AutoMergeOutcome::HeldForHuman {
+                verdict_digest: digest
+            }
+        );
+    }
+
+    /// With `MAMBO_LOCAL_PUBLISH_REPO` unconfigured, the execution-converged
+    /// hook performs no merge attempt and preserves the terminal outcome.
+    #[tokio::test]
+    async fn execution_auto_merge_skips_without_a_configured_local_publish_repo() {
+        let pool =
+            sqlx::PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").expect("lazy pool");
+        let env = EngineEnv {
+            runtime: TrustedRuntimeConfig {
+                checkout_root: std::path::PathBuf::from("."),
+                repository_root: std::path::PathBuf::from("."),
+                contract_root: std::path::PathBuf::from("."),
+                artifact_database_url: "postgres://unused".to_owned(),
+                local_publish_repository: None,
+            },
+            store: ArtifactStore::new(pool),
+            telemetry: Arc::new(None),
+        };
+        let base = DriveOutcome::terminal("execution-converged");
+        let outcome = auto_merge_after_execution(&env, Uuid::now_v7(), base.clone())
+            .await
+            .expect("unconfigured delivery is a clean no-op");
+        assert_eq!(outcome, base);
+    }
+
+    /// The parked-failure record is a schema-valid v2 evidence record that
+    /// reads back as terminal hold-for-human evidence (so repeated sweeps
+    /// skip it) and names the auto-merge failure explicitly.
+    #[test]
+    fn auto_merge_failure_record_is_valid_terminal_evidence() {
+        let request_id = Uuid::now_v7();
+        let terminal = contracts::EvidenceEnvelopeV2 {
+            schema_version: contracts::EVIDENCE_SCHEMA_VERSION_V2.to_owned(),
+            request_id,
+            request_type: contracts::EvidenceRequestTypeV1::Execute,
+            provenance: contracts::Provenance {
+                workflow_version: "test".to_owned(),
+                policy_version: "test".to_owned(),
+                skill_versions: None,
+                context_sources: None,
+                target_refs: None,
+            },
+            stages: Vec::new(),
+            compensations: None,
+            checks: None,
+            policy: contracts::PolicyRecord {
+                risk_tier: contracts::RiskTier::T0,
+                tier_raised: None,
+                decisions: Vec::new(),
+                exceptions: None,
+            },
+            economics: contracts::Economics {
+                model_cost_usd: 0.0,
+                imputed_cost_usd: None,
+                execution_seconds: None,
+                human_review_seconds: None,
+                budget_utilization: 0.0,
+            },
+            decisions: None,
+            approvals: None,
+            consumptions: None,
+            pull_request: None,
+            release: None,
+            outcome: contracts::EvidenceOutcomeV2 {
+                status: contracts::OutcomeStatus::Accepted,
+                acceptance_basis: Some(vec![contracts::AcceptanceBasis::MergedUnmodified]),
+                measures: None,
+                escalation: None,
+                disposition: None,
+            },
+        };
+        let envelope =
+            auto_merge_failure_envelope(&terminal, None, "git merge conflict", chrono::Utc::now());
+        let measures = envelope.outcome.measures.clone().unwrap_or_default();
+        assert!(
+            measures.contains(&"merge.failure=auto-merge".to_owned()),
+            "failure marker missing from measures: {measures:?}"
+        );
+        let bytes = serde_json::to_vec(&envelope).expect("serialize failure envelope");
+        evidence::validate_declared(&bytes).expect("failure record validates as v2 evidence");
+        let record = evidence::EvidenceRecord {
+            seq: 2,
+            request_id: request_id.to_string(),
+            prev_record_hash: "0".repeat(64),
+            record_hash: "1".repeat(64),
+            envelope: bytes,
+        };
+        assert_eq!(
+            delivery::terminal_merge_evidence(&[record]),
+            Some(delivery::TerminalMergeEvidence::HeldForHuman)
+        );
     }
 }

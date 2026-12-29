@@ -13,6 +13,7 @@
 //! re-submits under the identical workflow key, which Restate attaches to
 //! rather than double-running.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use artifact_store::ArtifactStore;
@@ -23,7 +24,7 @@ use contracts::{
     REQUEST_SCHEMA_VERSION, RequestBudgets, RequestEnvelope, RequestRisk, RequestType, Requester,
     RiskTier,
 };
-use evidence::EvidenceStore;
+use evidence::{EvidenceRecord, EvidenceStore};
 use intake::{IntakeRecord, IntakeStore};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -313,6 +314,30 @@ async fn await_step(
         record_member_intake(pool, &request).await?;
         Some(DurablePlanRequest { request, revision })
     };
+    // The merge-recovery sweep runs first for every running member take
+    // that is accepted, published, and missing terminal merge evidence.
+    // It uses the same engine gate and retry/terminal policy as the
+    // execution-converged hook, and is idempotent on repeated polls.
+    let mut merge_recovery = Vec::new();
+    if let (Some(root), Some(publish_repository)) = (repository_root, local_publish_repository) {
+        match program_dispatch_merge_recovery(pool, context, root, publish_repository).await {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    if !matches!(
+                        outcome.action,
+                        crate::engine::AutoMergeTakeOutcome::Skipped(_)
+                    ) {
+                        merge_recovery.push(format!(
+                            "{}: {}",
+                            outcome.member_id,
+                            outcome.action.detail(outcome.execution_request_id)
+                        ));
+                    }
+                }
+            }
+            Err(error) => merge_recovery.push(format!("merge recovery held: {error}")),
+        }
+    }
     // The intra-member progression probe runs only for submitted members
     // and only when the caller supplied a repository root (no root, no
     // identity policy, no autonomy — the pre-probe behavior). When bounded
@@ -364,6 +389,10 @@ async fn await_step(
              evidence; re-submitting under the same derived key"
         )
     };
+    for note in merge_recovery {
+        detail.push_str("; ");
+        detail.push_str(&note);
+    }
     if let Some(progression) = progression {
         detail.push_str("; ");
         detail.push_str(&progression);
@@ -605,7 +634,10 @@ async fn deliver_publication(
 /// Drives the owed merge step through the shared delivery pipeline and
 /// narrates the outcome. The bars stay authoritative: a GO merges, a
 /// sampled GO merges and queues its post-hoc review, and every hold
-/// parks with the digest-bound approve verb — never bypassed.
+/// parks with the digest-bound approve verb — never bypassed. Every
+/// operation that can update local `refs/heads/main` goes through the
+/// engine-wide gate and the clean-checkout preflight inside the shared
+/// auto-merge helper.
 async fn deliver_merge(
     pool: &sqlx::PgPool,
     repository_root: &Path,
@@ -622,55 +654,189 @@ async fn deliver_merge(
              {verdict_digest}`"
         ),
         MergeStep::Decide(request_id) => {
-            match delivery::decide_merge(
+            let outcome = crate::engine::auto_merge_take(
                 pool,
                 repository_root,
                 publish_repository,
                 request_id,
                 Utc::now(),
             )
-            .await
-            {
-                Ok(report) => narrate_merge_report(request_id, &report),
-                Err(error) => format!(
-                    "autonomous merge held: {error}; `mambo merge {request_id}` remains available"
-                ),
-            }
+            .await;
+            outcome.detail(request_id)
         }
     }
 }
 
-/// One sentence per merge outcome, in the probe's hold-narration voice.
-fn narrate_merge_report(request_id: Uuid, report: &delivery::MergeReport) -> String {
-    if let Some(facts) = &report.merged {
-        let mut sentence = format!(
-            "merged execution {request_id} as {} into {}",
-            facts.merge_commit, facts.target_branch
-        );
-        if report.verdict.sampled {
-            sentence.push_str(&format!(
-                "; sampled for post-hoc review (`mambo merge review {request_id} --reviewer \
-                 <id> --accept|--reject`)"
-            ));
+/// One execution take of a running program member, derived from the
+/// program-dispatch context (the member's current running status plus the
+/// execution request ids recorded for that take).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningMemberTake {
+    pub member_id: String,
+    pub planning_request_id: Uuid,
+    pub execution_request_id: Uuid,
+}
+
+/// The result of one merge-recovery attempt for a running member take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeRecoveryOutcome {
+    pub execution_request_id: Uuid,
+    pub member_id: String,
+    pub action: crate::engine::AutoMergeTakeOutcome,
+}
+
+/// Pure candidate selection for the program-dispatch merge sweep: an
+/// execution take of a running member is recoverable only when it is
+/// published, its terminal execute record is accepted, and its chain
+/// carries neither `merge.event=performed` nor
+/// `merge.decision=hold-for-human` (or another terminal merge record).
+#[must_use]
+pub fn merge_recovery_candidates(
+    takes: &[RunningMemberTake],
+    records_by_request: &BTreeMap<Uuid, Vec<EvidenceRecord>>,
+    published: &BTreeSet<Uuid>,
+) -> Vec<RunningMemberTake> {
+    takes
+        .iter()
+        .filter(|take| {
+            published.contains(&take.execution_request_id)
+                && records_by_request
+                    .get(&take.execution_request_id)
+                    .is_some_and(|records| {
+                        delivery::terminal_merge_evidence(records).is_none()
+                            && delivery::terminal_execution_accepted(
+                                take.execution_request_id,
+                                records,
+                            )
+                    })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Runs `attempt` for every recoverable running-member take and returns
+/// one outcome per attempted take. The caller supplies the real attempt
+/// (or a deterministic fake in tests); selection re-reads the durable
+/// facts every call, so repeated polls are idempotent: once the attempt
+/// records `merge.event=performed` or a hold, the take drops out of the
+/// candidate set.
+pub async fn recover_merge_candidates_with<F, Fut>(
+    takes: &[RunningMemberTake],
+    records_by_request: &BTreeMap<Uuid, Vec<EvidenceRecord>>,
+    published: &BTreeSet<Uuid>,
+    mut attempt: F,
+) -> Vec<MergeRecoveryOutcome>
+where
+    F: FnMut(Uuid) -> Fut,
+    Fut: Future<Output = crate::engine::AutoMergeTakeOutcome>,
+{
+    let candidates = merge_recovery_candidates(takes, records_by_request, published);
+    let mut outcomes = Vec::with_capacity(candidates.len());
+    for take in candidates {
+        let action = attempt(take.execution_request_id).await;
+        outcomes.push(MergeRecoveryOutcome {
+            execution_request_id: take.execution_request_id,
+            member_id: take.member_id,
+            action,
+        });
+    }
+    outcomes
+}
+
+fn running_member_takes(
+    context: &ProgramDispatchContext,
+    queue: &super::ProgramQueue,
+) -> Vec<RunningMemberTake> {
+    let mut takes: Vec<RunningMemberTake> = Vec::new();
+    for (member_id, status) in &queue.statuses {
+        let super::MemberStatus::Running {
+            planning_request_id,
+        } = status
+        else {
+            continue;
+        };
+        let Some(take_facts) = context.takes.get(planning_request_id) else {
+            continue;
+        };
+        for execution_request_id in &take_facts.execution_request_ids {
+            if takes
+                .iter()
+                .any(|take| take.execution_request_id == *execution_request_id)
+            {
+                continue;
+            }
+            takes.push(RunningMemberTake {
+                member_id: member_id.clone(),
+                planning_request_id: *planning_request_id,
+                execution_request_id: *execution_request_id,
+            });
         }
-        return sentence;
     }
-    if let Some(refusal) = &report.execution_refusal {
-        return format!(
-            "merge of execution {request_id} parked after its verdict: {refusal}; `mambo merge \
-             {request_id}` remains available once resolved"
-        );
+    takes
+}
+
+/// Program-dispatch sweep recovery for accepted, published running-member
+/// takes missing terminal merge evidence. Idempotent across repeated
+/// polls: once a take has `merge.event=performed` or
+/// `merge.decision=hold-for-human` it is selected no more. Existing
+/// dispatch transitions are untouched — the sweep only runs the shared
+/// merge path for takes already in the running state.
+pub async fn program_dispatch_merge_recovery(
+    pool: &sqlx::PgPool,
+    context: &ProgramDispatchContext,
+    repository_root: &Path,
+    publish_repository: &Path,
+) -> Result<Vec<MergeRecoveryOutcome>, String> {
+    let queue = super::derive_queue_with_limit(&context.facts, program_max_concurrency())
+        .map_err(|refusal| refusal.to_string())?;
+    let running = running_member_takes(context, &queue);
+    if running.is_empty() {
+        return Ok(Vec::new());
     }
-    format!(
-        "merge of execution {request_id} held for a human ({}); release with `mambo merge \
-         approve {request_id} --approver <id> --digest {}`",
-        if report.verdict.reasons.is_empty() {
-            "bars hold".to_owned()
-        } else {
-            report.verdict.reasons.join(", ")
+    let evidence = EvidenceStore::new(pool.clone());
+    let mut records_by_request: BTreeMap<Uuid, Vec<EvidenceRecord>> = BTreeMap::new();
+    let mut published: BTreeSet<Uuid> = BTreeSet::new();
+    for take in &running {
+        if records_by_request.contains_key(&take.execution_request_id) {
+            continue;
+        }
+        let records = evidence
+            .get_by_request_id(&take.execution_request_id.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        records_by_request.insert(take.execution_request_id, records);
+        let published_row: Option<(String,)> = sqlx::query_as(
+            "SELECT result_tree_digest FROM publication_records WHERE request_id = $1::uuid",
+        )
+        .bind(take.execution_request_id.to_string())
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| format!("publication ledger read failed: {error}"))?;
+        if published_row.is_some() {
+            published.insert(take.execution_request_id);
+        }
+    }
+    Ok(recover_merge_candidates_with(
+        &running,
+        &records_by_request,
+        &published,
+        |execution_request_id| {
+            let pool = pool.clone();
+            let root = repository_root.to_path_buf();
+            let publish = publish_repository.to_path_buf();
+            async move {
+                crate::engine::auto_merge_take(
+                    &pool,
+                    &root,
+                    &publish,
+                    execution_request_id,
+                    Utc::now(),
+                )
+                .await
+            }
         },
-        report.verdict.verdict_digest
     )
+    .await)
 }
 
 /// One fail-open intra-member progression probe for the in-flight member:
@@ -2231,6 +2397,189 @@ mod tests {
         assert!(
             reserialized.get("execution_submission").is_none(),
             "an absent submission writes no key"
+        );
+    }
+    fn accepted_execution_record(request_id: Uuid, seq: i64) -> EvidenceRecord {
+        let envelope = serde_json::json!({
+            "schema_version": "evidence-envelope.v2",
+            "request_id": request_id,
+            "request_type": "execute",
+            "provenance": {"workflow_version": "test", "policy_version": "test"},
+            "stages": [],
+            "policy": {"risk_tier": "T0", "decisions": []},
+            "economics": {"model_cost_usd": 0.0, "budget_utilization": 0.0},
+            "outcome": {
+                "status": "accepted",
+                "acceptance_basis": ["merged-unmodified"]
+            }
+        });
+        EvidenceRecord {
+            seq,
+            request_id: request_id.to_string(),
+            prev_record_hash: "0".repeat(64),
+            record_hash: format!("{seq:064x}"),
+            envelope: serde_json::to_vec(&envelope).unwrap(),
+        }
+    }
+
+    fn merge_evidence_record(request_id: Uuid, seq: i64, measures: &[&str]) -> EvidenceRecord {
+        let envelope = serde_json::json!({
+            "schema_version": "evidence-envelope.v2",
+            "request_id": request_id,
+            "request_type": "execute",
+            "provenance": {"workflow_version": "test", "policy_version": "test"},
+            "stages": [],
+            "policy": {"risk_tier": "T0", "decisions": []},
+            "economics": {"model_cost_usd": 0.0, "budget_utilization": 0.0},
+            "outcome": {"status": "pending", "measures": measures}
+        });
+        EvidenceRecord {
+            seq,
+            request_id: request_id.to_string(),
+            prev_record_hash: "0".repeat(64),
+            record_hash: format!("{seq:064x}"),
+            envelope: serde_json::to_vec(&envelope).unwrap(),
+        }
+    }
+
+    /// The merge sweep selects only accepted, published running-member
+    /// takes whose chains carry no terminal merge evidence: a performed
+    /// merge, a hold-for-human verdict, an unpublished take, and a
+    /// non-accepted take are all excluded.
+    #[test]
+    fn merge_recovery_candidates_skip_terminal_hold_and_unaccepted_takes() {
+        let make_take = |n: u8| RunningMemberTake {
+            member_id: format!("MAMBO-1-0{n}"),
+            planning_request_id: Uuid::now_v7(),
+            execution_request_id: Uuid::now_v7(),
+        };
+        let clean = make_take(1);
+        let held = make_take(2);
+        let performed = make_take(3);
+        let unpublished = make_take(4);
+        let not_accepted = make_take(5);
+        let takes = vec![
+            clean.clone(),
+            held.clone(),
+            performed.clone(),
+            unpublished.clone(),
+            not_accepted.clone(),
+        ];
+
+        let mut records: BTreeMap<Uuid, Vec<EvidenceRecord>> = BTreeMap::new();
+        records.insert(
+            clean.execution_request_id,
+            vec![accepted_execution_record(clean.execution_request_id, 1)],
+        );
+        records.insert(
+            held.execution_request_id,
+            vec![
+                accepted_execution_record(held.execution_request_id, 1),
+                merge_evidence_record(
+                    held.execution_request_id,
+                    2,
+                    &["merge.event=verdict", "merge.decision=hold-for-human"],
+                ),
+            ],
+        );
+        records.insert(
+            performed.execution_request_id,
+            vec![
+                accepted_execution_record(performed.execution_request_id, 1),
+                merge_evidence_record(
+                    performed.execution_request_id,
+                    2,
+                    &["merge.event=performed", "merge.commit=abc"],
+                ),
+            ],
+        );
+        records.insert(
+            unpublished.execution_request_id,
+            vec![accepted_execution_record(
+                unpublished.execution_request_id,
+                1,
+            )],
+        );
+        records.insert(
+            not_accepted.execution_request_id,
+            vec![merge_evidence_record(
+                not_accepted.execution_request_id,
+                1,
+                &[],
+            )],
+        );
+
+        let published = BTreeSet::from([
+            clean.execution_request_id,
+            held.execution_request_id,
+            performed.execution_request_id,
+            not_accepted.execution_request_id,
+        ]);
+        assert_eq!(
+            merge_recovery_candidates(&takes, &records, &published),
+            vec![clean]
+        );
+    }
+
+    /// Repeated sweeps are idempotent: the first poll attempts the take
+    /// and records performed-merge evidence; later polls see that terminal
+    /// evidence and do not attempt the take again.
+    #[tokio::test]
+    async fn program_dispatch_merge_recovery_is_idempotent_across_repeated_polls() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let execution = Uuid::now_v7();
+        let takes = vec![RunningMemberTake {
+            member_id: "MAMBO-1-01".to_owned(),
+            planning_request_id: Uuid::now_v7(),
+            execution_request_id: execution,
+        }];
+        let published = BTreeSet::from([execution]);
+        let records = Arc::new(Mutex::new(BTreeMap::from([(
+            execution,
+            vec![accepted_execution_record(execution, 1)],
+        )])));
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let snapshot = records.lock().unwrap().clone();
+        let attempts_c = Arc::clone(&attempts);
+        let records_c = Arc::clone(&records);
+        let first =
+            recover_merge_candidates_with(&takes, &snapshot, &published, |request_id| {
+                let attempts = Arc::clone(&attempts_c);
+                let records = Arc::clone(&records_c);
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    records.lock().unwrap().get_mut(&request_id).unwrap().push(
+                        merge_evidence_record(
+                            request_id,
+                            2,
+                            &["merge.event=performed", "merge.commit=abc"],
+                        ),
+                    );
+                    crate::engine::AutoMergeTakeOutcome::Merged {
+                        merge_commit: "abc".to_owned(),
+                        sampled: false,
+                    }
+                }
+            })
+            .await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let snapshot = records.lock().unwrap().clone();
+        let second = recover_merge_candidates_with(&takes, &snapshot, &published, |_| async {
+            panic!("terminal merge evidence must prevent a second attempt")
+        })
+        .await;
+        assert!(second.is_empty());
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "a repeated poll never re-attempts a recovered take"
         );
     }
 }
