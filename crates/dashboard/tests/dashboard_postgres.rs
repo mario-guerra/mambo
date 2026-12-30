@@ -2200,3 +2200,345 @@ async fn ticket_shape_surface_degrades_cleanly_without_the_table() {
     })
     .await;
 }
+
+// ---------------------------------------------------------------------
+// MAMBO-8163-02-OVERVIEW: overview truth — liveness/orphan
+// classification, terminal-only supersession, dedup, and 1:1 counters.
+// ---------------------------------------------------------------------
+
+/// Seconds-ago instant as a `to_timestamp` bind (whole seconds suffice).
+fn now_ago(seconds: i64) -> f64 {
+    (chrono::Utc::now() - chrono::Duration::seconds(seconds)).timestamp() as f64
+}
+
+/// Applies the `declared_ticket_path` migration so plan runs carry an
+/// exact `ticket_path` (the overview groups attempts by it).
+async fn apply_declared_ticket_path_migration(db: &ScratchDb) {
+    sqlx::raw_sql(include_str!(
+        "../../intake/migrations/0002_declared_ticket_path.sql"
+    ))
+    .execute(&db.migrate)
+    .await
+    .expect("apply declared_ticket_path migration");
+}
+
+/// Admits one plan run at an explicit instant with the declared ticket
+/// path and a policy rule that classifies it as a `plan` run.
+async fn seed_plan_intake_at(
+    db: &ScratchDb,
+    request_id: &str,
+    risk_tier: &str,
+    declared_ticket_path: &str,
+    timestamp: f64,
+) {
+    sqlx::query(
+        "INSERT INTO intake_records (request_id, ticket_digest, requester_principal, submitted_at, \
+         risk_tier, target_refs, policy_rule, policy_decision, disposition, admitted_at, \
+         declared_ticket_path) \
+         VALUES ($1::uuid, $2, 'operator/mario', to_timestamp($3), $4, '[]'::jsonb, \
+         'intake.plan.v1', 'auto-proceed', 'admitted', to_timestamp($3), $5)",
+    )
+    .bind(request_id)
+    .bind(format!("sha256:{}", "d".repeat(64)))
+    .bind(timestamp)
+    .bind(risk_tier)
+    .bind(declared_ticket_path)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: insert plan intake record");
+}
+
+/// Appends an envelope and pins `inserted_at` to an explicit instant.
+async fn seed_evidence_at(db: &ScratchDb, envelope: &[u8], timestamp: f64) {
+    let (seq, _hash) = EvidenceStore::new(db.writer.clone())
+        .append(envelope)
+        .await
+        .expect("seed: append evidence envelope");
+    sqlx::query("UPDATE evidence_records SET inserted_at = to_timestamp($1) WHERE seq = $2")
+        .bind(timestamp)
+        .bind(seq)
+        .execute(&db.migrate)
+        .await
+        .expect("seed: pin inserted_at");
+}
+
+/// One execution dispatch row with an explicit instant and ticket path.
+async fn seed_dispatch_at(
+    db: &ScratchDb,
+    request_id: &str,
+    planning_id: &str,
+    ticket_path: &str,
+    timestamp: f64,
+) {
+    sqlx::query(
+        "INSERT INTO execution_dispatches \
+         (request_id, planning_request_id, ticket_path, risk_tier, dispatched_at) \
+         VALUES ($1::uuid, $2::uuid, $3, 'T2', to_timestamp($4))",
+    )
+    .bind(request_id)
+    .bind(planning_id)
+    .bind(ticket_path)
+    .bind(timestamp)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: dispatch row");
+}
+
+/// One open execution operation dispatched at an explicit instant.
+async fn seed_open_operation_at(
+    db: &ScratchDb,
+    request_id: &str,
+    stage_name: &str,
+    stage_id: &str,
+    timestamp: f64,
+) {
+    sqlx::query(
+        "INSERT INTO execution_operations \
+         (request_id, stage_name, attempt, stage_id, state, input_digest_set, created_at) \
+         VALUES ($1::uuid, $2, 1, $3::uuid, 'dispatched', '[]'::jsonb, to_timestamp($4))",
+    )
+    .bind(request_id)
+    .bind(stage_name)
+    .bind(stage_id)
+    .bind(timestamp)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: open operation row");
+}
+
+/// A v2 plan envelope narrating an execution dispatch (pending outcome
+/// plus one non-empty `consumptions` array).
+fn v2_plan_dispatched_envelope(request_id: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema_version": "evidence-envelope.v2",
+        "request_id": request_id,
+        "request_type": "plan",
+        "provenance": { "workflow_version": "test", "policy_version": "test" },
+        "stages": [],
+        "policy": { "risk_tier": "T2", "decisions": [] },
+        "economics": { "model_cost_usd": 0.0, "budget_utilization": 0.0 },
+        "consumptions": [{
+            "approval_id": "01900000-0000-7000-8000-00000000000a",
+            "gate": "plan-approval",
+            "approved_digest": format!("sha256:{}", "a".repeat(64)),
+            "consumer_key": "builder",
+            "consumed_at": "2026-12-30T00:00:00Z",
+        }],
+        "outcome": { "status": "pending" },
+    }))
+    .expect("serializable fixture")
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_liveness_keeps_starting_and_75m_live_and_orphans_older_stages() {
+    const STARTING: &str = "b1000000-0000-7000-8000-000000000001";
+    const SEVENTY_FIVE: &str = "b2000000-0000-7000-8000-000000000002";
+    const ORPHAN: &str = "b3000000-0000-7000-8000-000000000003";
+    const STAGE_ONE: &str = "019b0000-0000-7000-8000-000000000101";
+    const STAGE_TWO: &str = "019b0000-0000-7000-8000-000000000102";
+    const STAGE_THREE: &str = "019b0000-0000-7000-8000-000000000103";
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            seed_plan_intake_at(
+                &db,
+                STARTING,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9001.md",
+                now_ago(3600),
+            )
+            .await;
+            seed_plan_intake_at(
+                &db,
+                SEVENTY_FIVE,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9002.md",
+                now_ago(3600),
+            )
+            .await;
+            seed_plan_intake_at(
+                &db,
+                ORPHAN,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9003.md",
+                now_ago(3600),
+            )
+            .await;
+
+            // Zero-call Starting stage, a valid 75m stage, and a stage
+            // one second past the 5400s orphan threshold.
+            seed_open_operation_at(&db, STARTING, "code", STAGE_ONE, now_ago(10)).await;
+            seed_open_operation_at(&db, SEVENTY_FIVE, "code", STAGE_TWO, now_ago(75 * 60)).await;
+            seed_open_operation_at(&db, ORPHAN, "code", STAGE_THREE, now_ago(5401)).await;
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let running = json["running_now"].as_array().expect("running_now array");
+            let running_ids: Vec<&str> = running
+                .iter()
+                .map(|item| item["request_id"].as_str().expect("running request id"))
+                .collect();
+            assert!(running_ids.contains(&STARTING), "{body}");
+            assert!(running_ids.contains(&SEVENTY_FIVE), "{body}");
+            assert!(!running_ids.contains(&ORPHAN), "{body}");
+            let starting = running
+                .iter()
+                .find(|item| item["request_id"] == STARTING)
+                .expect("starting stage is live");
+            assert_eq!(starting["heartbeat_state"], "starting");
+
+            let standalone = json["standalone"].as_array().expect("standalone array");
+            let orphan_entry = standalone
+                .iter()
+                .find(|entry| entry["request_id"] == ORPHAN)
+                .expect("orphan remains visible as history");
+            assert_eq!(orphan_entry["status"], "failed");
+            assert!(
+                orphan_entry["status_label"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Orphaned"),
+                "{orphan_entry}"
+            );
+            assert!(orphan_entry["live"].is_null());
+
+            let counts = &json["counts"];
+            assert_eq!(counts["running_now"], running.len());
+            assert_eq!(counts["active_lanes"], 2);
+            assert_eq!(counts["active"], 2);
+            assert_eq!(counts["failed"], 1);
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_supersession_dedup_and_counts_match_the_serialized_arrays() {
+    const OLD_ABANDONED: &str = "b4000000-0000-7000-8000-000000000004";
+    const OLD_ESCALATED: &str = "b5000000-0000-7000-8000-000000000005";
+    const COMPLETED: &str = "b6000000-0000-7000-8000-000000000006";
+    const CHILD: &str = "b7000000-0000-7000-8000-000000000007";
+    const TICKET_PATH: &str = "docs/tickets/phase-5/MAMBO-9004.md";
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            for id in [OLD_ABANDONED, OLD_ESCALATED, COMPLETED] {
+                seed_plan_intake_at(&db, id, "T2", TICKET_PATH, now_ago(2400)).await;
+            }
+            seed_evidence_at(
+                &db,
+                &v1_envelope(OLD_ABANDONED, "plan", "abandoned", json!([])),
+                now_ago(1900),
+            )
+            .await;
+            seed_evidence_at(
+                &db,
+                &with_escalation(
+                    v1_envelope(OLD_ESCALATED, "plan", "escalated", json!([])),
+                    "review",
+                ),
+                now_ago(1500),
+            )
+            .await;
+
+            // Latest attempt: dispatched plan whose child execution is
+            // terminal-success (an accepted execute record).
+            seed_evidence_at(&db, &v2_plan_dispatched_envelope(COMPLETED), now_ago(1200)).await;
+            seed_dispatch_at(&db, CHILD, COMPLETED, TICKET_PATH, now_ago(1100)).await;
+            seed_evidence_at(
+                &db,
+                &v1_envelope(CHILD, "execute", "accepted", json!([])),
+                now_ago(600),
+            )
+            .await;
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let standalone = json["standalone"].as_array().expect("standalone array");
+            assert_eq!(standalone.len(), 1, "{body}");
+            let kept = &standalone[0];
+            assert_eq!(kept["request_id"], COMPLETED);
+            assert_eq!(kept["status"], "completed");
+            assert_eq!(kept["prior_attempts"], 2);
+            assert_eq!(kept["superseded"], false);
+
+            let needs_move = json["needs_move"].as_array().expect("needs_move array");
+            let paused_items = json["paused_items"].as_array().expect("paused array");
+            assert!(
+                needs_move
+                    .iter()
+                    .all(|item| item["request_id"] != OLD_ESCALATED),
+                "superseded escalated run is excluded from needs_move: {body}"
+            );
+            assert!(paused_items.is_empty(), "{body}");
+
+            let counts = &json["counts"];
+            assert_eq!(counts["running_now"], 0);
+            assert_eq!(counts["needs_move"], needs_move.len());
+            assert_eq!(counts["paused"], paused_items.len());
+            assert_eq!(counts["total_entry_points"], 1);
+            assert_eq!(counts["completed"], 1);
+            assert_eq!(counts["failed"], 0);
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_never_supersedes_while_a_retry_is_in_flight() {
+    const OLD_ESCALATED: &str = "b8000000-0000-7000-8000-000000000008";
+    const RETRY_IN_FLIGHT: &str = "b9000000-0000-7000-8000-000000000009";
+    const TICKET_PATH: &str = "docs/tickets/phase-5/MAMBO-9005.md";
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            seed_plan_intake_at(&db, OLD_ESCALATED, "T2", TICKET_PATH, now_ago(2000)).await;
+            seed_evidence_at(
+                &db,
+                &with_escalation(
+                    v1_envelope(OLD_ESCALATED, "plan", "escalated", json!([])),
+                    "review",
+                ),
+                now_ago(1000),
+            )
+            .await;
+            // Newer retry is in flight (admitted plan, no evidence yet).
+            seed_plan_intake_at(&db, RETRY_IN_FLIGHT, "T2", TICKET_PATH, now_ago(500)).await;
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let standalone = json["standalone"].as_array().expect("standalone array");
+            assert_eq!(standalone.len(), 1, "{body}");
+            assert_eq!(standalone[0]["request_id"], RETRY_IN_FLIGHT);
+            assert_eq!(standalone[0]["prior_attempts"], 1);
+            assert_eq!(standalone[0]["superseded"], false);
+
+            let needs_move = json["needs_move"].as_array().expect("needs_move array");
+            assert!(
+                needs_move
+                    .iter()
+                    .any(|item| item["request_id"] == OLD_ESCALATED),
+                "an in-flight retry never supersedes the prior escalation: {body}"
+            );
+            assert_eq!(json["counts"]["needs_move"], needs_move.len());
+            assert_eq!(json["counts"]["paused"], 0);
+            assert_eq!(json["counts"]["running_now"], 0);
+        })
+    })
+    .await;
+}

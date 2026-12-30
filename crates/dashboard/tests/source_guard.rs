@@ -64,3 +64,78 @@ fn production_sources_issue_no_direct_sqlx_queries() {
         assert_eq!(occurrences, 0, "{file} must not build sqlx queries");
     }
 }
+
+/// INV-01 (MAMBO-8163-02): the read-only session option is the
+/// enforcement mechanism — it must stay present exactly as written. Remove
+/// it and every dashboard query silently regains write capability.
+#[test]
+fn production_pool_preserves_default_transaction_read_only() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lib = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read src/lib.rs");
+    assert!(
+        lib.contains("default_transaction_read_only"),
+        "src/lib.rs must configure default_transaction_read_only"
+    );
+    assert!(
+        lib.contains("(\"default_transaction_read_only\", \"on\")"),
+        "the session-read-only option must remain `default_transaction_read_only = on`"
+    );
+}
+
+/// INV-01 (MAMBO-8163-02): the dashboard route table is GET-only; a write
+/// handler registration would introduce a mutation surface next to the
+/// read-only data contract.
+#[test]
+fn production_sources_register_no_write_handlers() {
+    const WRITE_ROUTES: [&str; 11] = [
+        ".post(",
+        ".put(",
+        ".patch(",
+        ".delete(",
+        "routing::post",
+        "routing::put",
+        "routing::patch",
+        "routing::delete",
+        "Method::POST",
+        "Method::PUT",
+        "Method::DELETE",
+    ];
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut offences = Vec::new();
+    let mut visit = |path: &Path| {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).expect("read production source directory") {
+                visit_path(
+                    &entry.expect("directory entry").path(),
+                    &mut offences,
+                    &WRITE_ROUTES,
+                );
+            }
+        } else {
+            visit_path(path, &mut offences, &WRITE_ROUTES);
+        }
+    };
+    visit(&manifest_dir.join("src"));
+    visit(&manifest_dir.join("templates"));
+    assert!(
+        offences.is_empty(),
+        "write-method handler registrations in production sources:\n{}",
+        offences.join("\n")
+    );
+}
+
+fn visit_path(path: &Path, offences: &mut Vec<String>, patterns: &[&str]) {
+    if path.is_dir() {
+        for entry in fs::read_dir(path).expect("read production source directory") {
+            visit_path(&entry.expect("directory entry").path(), offences, patterns);
+        }
+        return;
+    }
+    let contents =
+        fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    for pattern in patterns {
+        if contents.contains(pattern) {
+            offences.push(format!("{}: contains {pattern:?}", path.display()));
+        }
+    }
+}
