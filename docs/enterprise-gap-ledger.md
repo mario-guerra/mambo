@@ -891,6 +891,11 @@ path-disjoint batch formation, barrier hold, partial-failure re-pin;
 record consumed by the merge bar. Not scheduled; revisit when a
 program's DAG offers wider parallel windows than this chain's.
 
+**Status update (2026-12-28):** *Resolved* — parallel DAG lane dispatch
+with contract-first foundation fan-out (`MAMBO_PROGRAM_MAX_CONCURRENCY=3`)
+and disjoint 3-way merge recovery shipped and was proven end-to-end on
+Rehearsal v5 (`MAMBO-E-04`).
+
 ## Gap #106 — Member plans declare ticket-document paths, not deliverable paths, so `path-agreement` is structurally unmet (2026-12-14)
 
 **Observed:** every product-member merge in the rehearsal-v3 chain held
@@ -1184,6 +1189,10 @@ owner for performing the action; an accepted decision with no executor is
 a stall indistinguishable from a failure. And publication targets shared
 with humans inherit human mess — isolate them.
 
+**Status update (2026-12-29):** *Resolved* — `MAMBO-4754-01` (`db73088`,
+`7e70910`) moved the serialized auto-merge mutex, sweep recovery, and
+escalation auto-re-arm natively into `mambo-engine`.
+
 ## Gap #114 — Operational commits to trunk mid-take cause base drift that parks the member's merge (2026-12-15)
 
 **Observed:** while take `90c5aa4e` (MAMBO-69249-03 sub-ticket 2) was
@@ -1235,3 +1244,246 @@ dispositions deserve the same chain-aware treatment.
 **Enterprise lesson:** read models that classify an aggregate by its most
 recent event confuse "what happened last" with "what this is"; identity
 facts must come from identity records.
+
+## Gap #116 — Proprietary interactive coding CLIs (`claude` / `codex`) baked into headless Plane A sandboxes (2026-12-30)
+
+**Status:** Open (tracked as `docs/epics/MAMBO-E-06-mambo-agent-harness.md` and Field Guide #24).
+
+**Observed:** Plane A sandboxes bake SHA-256-pinned `claude` and `codex`
+interactive CLIs (`infra/plane-a/Dockerfile.sandbox`) while MAMBO already
+enforces real isolation externally (Linux container, egress proxy allowlist,
+single-stage gateway lease tokens, deterministic verify/test guards). We
+strip off permissions, persistence, telemetry, and model routing yet inherit
+every upstream wire and telemetry quirk: pinned `codex` failed on
+OpenRouter's `/v1/responses` (`additional_tools` HTTP 400), `claude` flooded
+`stage_transcripts` to the 8 MiB cap with spinner-only `thinking_tokens`
+ticks and logged `[claude-code:unrecognized_model]` warnings, and closed-source
+third-party binaries cannot be legally redistributed in an external product
+container.
+
+**Fix direction:** Build a lightweight open-source Rust headless agent binary
+(`crates/mambo-agent`) speaking plain OpenAI `/v1/chat/completions` and
+emitting clean typed JSONL events, explicitly preserving byte-stable prompt
+caching (>=90% hit rate), automatic mid-run context compaction, and bounded
+tool output truncation. Wire as `Harness::MamboAgent` behind
+`config/harness.mambo-agent.toml` and A/B benchmark against `claude` before
+retiring external binaries.
+
+**Enterprise lesson:** interactive coding assistants are a fast bootstrap,
+not a redistributable factory runtime; once the factory owns the sandbox and
+gateway, own the agent loop too.
+
+## Gap #117 — Transient upstream provider 5xx/404 outages inside a stage classify as `Substantive` instead of `Tooling` (2026-12-30)
+
+**Status:** Open.
+
+**Observed:** On `MAMBO-8163-02` Slice 2 (`9ece3f2d`), `review`
+(`z-ai/glm-5.3-flashx`) failed on call 0 (`0` input tokens, `duration_api_ms:
+0`) with `API Error: 502 provider client error: HTTP 404` across 10 retries.
+`stage-runner` classified the non-zero exit as `FailureTaxonomy::Substantive`,
+which blocked `retry_execution` (`rearm_eligibility: none`) and parked the
+program until an operator manually intervened.
+
+**Fix direction:** Inspect zero-token / upstream HTTP 5xx/429/404 terminal
+results in `stage-runner` and classify pure provider transport outages as
+`FailureTaxonomy::Tooling` (eligible for bounded automatic re-arm) rather
+than `Substantive` code defects.
+
+**Enterprise lesson:** an upstream API blip that never generated a single
+token is infrastructure noise, not a defective patch; misclassifying it as
+substantive turns brief vendor hiccups into manual escalations.
+
+## Gap #118 — Unbounded Postgres growth in `stage_transcripts` (no automated TTL retention pruner) (2026-12-30)
+
+**Status:** Open (deferred maintenance ticket).
+
+**Observed:** `0003_stage_transcripts.sql` designates `stage_transcripts` as
+prunable observability data (not part of the hash-linked evidence chain) and
+caps each stage at 8 MiB, but zero `DELETE FROM stage_transcripts` exists
+anywhere in `crates/` (`factory_writer` intentionally has no `DELETE` grant).
+Heavy factory runs steadily grow the `postgres-data` volume without bound.
+
+**Fix direction:** Add a scheduled retention pass under a dedicated
+maintenance/backup DB role: keep merged-run transcripts for 7 days and
+failed/escalated transcripts for 30 days, while preserving permanent
+stage summaries and evidence records forever.
+
+**Enterprise lesson:** per-stage caps bound a single run, not fleet history;
+every observability table needs a working TTL reaper before production volume
+arrives.
+
+## Gap #119 — Silent local disk cruft across Rust debug targets, Docker build cache, and stale execution workspaces (2026-12-30)
+
+**Status:** Open (partial Docker prune only).
+
+**Observed:** A single workspace audit reclaimed 25.6 GB of project cruft
+(22.0 GB in `crates/target/debug`, 2.86 GB Docker build cache, 755 MB stale
+checkouts under `~/.mambo/checkouts/.execution-workspaces`). Unreaped local
+cruft creates severe developer friction and risks disk-exhaustion failures.
+
+**Fix direction:** Reap terminal execution worktrees automatically after
+publication/terminal settlement, add a `mambo gc` command, and report disk
+headroom + stale workspace count in `alerter` / `control-plane-up.sh`.
+
+**Enterprise lesson:** a factory that runs continuously on a developer laptop
+must clean up after itself on the happy path; manual disk archaeology will
+sink adoption on release.
+
+## Gap #120 — Program DAG `envelope_budget_usd` silently defaults to `$2.00` instead of honoring or warning against the epic's stated budget (2026-12-30)
+
+**Status:** Open.
+
+**Observed:** `MAMBO-E-05-dashboard-v2.md` stated an `$8.00` epic budget,
+but `submit_work` without an explicit `budget_usd` override admitted the
+program at the routing table's `$2.00` planning default. That injected
+`Budget envelope: $2.00 USD` at the top of the PRD and forced the decomposer
+to squeeze 3 member tickets into `$0.70 + $0.70 + $0.60`.
+
+**Fix direction:** Warn (or fail closed at intake) when an epic document
+declares a budget that disagrees with the admitted `envelope_budget_usd`,
+and cleanly separate program planning budget from member execution envelope.
+
+**Enterprise lesson:** silent defaults that override explicit document bounds
+produce contradictory artifacts downstream; surface mismatches at intake.
+
+## Gap #121 — No browser-side operator action plane (read-only dashboard requires CLI copy-paste for writes) (2026-12-30)
+
+**Status:** Open (scoped as Dashboard v2 follow-up `MAMBO-4756-02`).
+
+**Observed:** `crates/dashboard` runs in a minimal read-only Alpine container
+(`default_transaction_read_only = on`, no `git`, no repo checkout, no
+`OPERATOR_TOKEN`). Operators can self-serve live status on `:8088` but must
+still copy CLI commands into a host shell to resolve escalations or approve
+holds.
+
+**Fix direction:** Keep `crates/dashboard` strictly read-only and add an
+opt-in host-side loopback HTTP bridge (`127.0.0.1:8089`, backed by
+`mcp-operator` governance and `operator_action_records`), enforcing an exact
+`Origin` allowlist (`http://127.0.0.1:8088` / `http://localhost:8088`),
+`X-Mambo-Action: 1`, and explicit CORS preflight `OPTIONS`.
+
+**Enterprise lesson:** preserve the read-only observability security boundary
+by placing browser mutations on the host write plane rather than punching
+holes in the dashboard container.
+
+## Gap #122 — Rebuilt `mambo-engine` binaries do not warn or reload while a stale PID stays live (2026-12-30)
+
+**Status:** Open.
+
+**Observed:** After running `cargo build --release` for `mambo-engine`,
+yesterday's PID (`58837`, started `Dec 29`) stayed running and silently
+admitted new runs on the old binary without warning until checked via `ps`
+versus binary `mtime`. No `launchd` supervision plist is installed by default.
+
+**Fix direction:** Have `mambo status` and `submit_work` compare the active
+engine's `MAMBO_BUILD_GIT_SHA` against `HEAD` (or binary `mtime` vs process
+start time) and emit a loud stale-engine warning; add a one-command
+`--restart-engine` mode to `scripts/control-plane-up.sh`.
+
+**Enterprise lesson:** if a rebuild on disk looks identical to a live restart,
+operators will inevitably run tests against yesterday's binary.
+
+## Gap #123 — In-process E2E mocks and unwired entry points pass 100% of unit and Playwright tests while the live app fails on first click (2026-12-28)
+
+**Status:** Closed (`9193cf1`, Field Guide #23).
+
+**Observed:** In Rehearsal v5 (`MAMBO-57569-05`), 805/805 Vitest tests and
+Playwright E2E passed while opening `http://localhost:3000` failed on first
+click (`RehearsalApp.tsx` omitted `onEnableSource`, `startSession` stopped at
+`created`, raw TLS replaced WebSocket, no `instrumentation.ts`). The E2E spec
+masked all four bugs by importing server route handlers and a test harness
+in-process and asserting button presence instead of clicking through.
+
+**Fix (landed):** Baked black-box browser-only E2E rules, click-through state
+transition ACs, real server bootstrap + wire-protocol loopback testing, and
+`test:e2e` registration into `crates/orchestration/src/decomposition.rs` and
+`crates/stage-runner/src/adapters.rs` (`CONFORMANCE_RUBRIC` #4).
+
+**Enterprise lesson:** an E2E test that imports server handlers in-process or
+never clicks real controls proves nothing about the running product.
+
+## Gap #124 — Anti-fragmentation `1-2 slices` bias and greenfield-only `ticket_shape` let oversized cross-crate tickets choke `code` containers, while `thinking_tokens` spam filled the 8 MiB transcript cap (2026-12-30)
+
+**Status:** Closed (`663cef6`).
+
+**Observed:** Standalone ticket `MAMBO-4756-01` (`7aa7f0e6`, 12 ACs, 12
+deliverable paths across 2 crates) passed `ticket_shape` as `single-pipeline`,
+and `workflow.rs`'s `1-2 slices` prompt packed 9 large files (including
+127 KB `api.rs` and 353 KB `lib.rs`) into Slice 1. It burned 244 model calls
+over 47 minutes before exiting `1`, while Claude Code's `thinking_tokens`
+ticks filled all 8 MiB (945 chunks) of `stage_transcripts` and stderr's
+`[claude-code:unrecognized_model]` startup warning hid the stdout exit cause.
+
+**Fix (landed):** Added per-slice (`workflow.rs`) and per-ticket
+(`decomposition.rs`) blast-radius ceilings (`<= 1` crate and `<= 5`
+substantial files), added `ShapeSignal::CrossCrateSpan` to
+`crates/contracts/src/ticket_shape.rs`, dropped `thinking_tokens` ticks in
+`crates/stage-runner/src/transcript.rs`, and appended stdout terminal
+diagnostics in `crates/stage-runner/src/execution.rs`. Immediately validated
+on `MAMBO-E-05`, which split cleanly into 3 tickets (`01` merged for `$0.21`).
+
+**Enterprise lesson:** anti-fragmentation heuristics need an explicit upper
+bound, and observability tails must filter high-frequency spinner ticks
+before they evict real tool calls and errors.
+
+## Gap #125 — Dashboard v1 data-trust drift: 27-day orphans in `running_now`, `0s` `workflow::record` stage timings, superseded bounces, missing daily spend, and no live cursor transcript tail (2026-12-30)
+
+**Status:** In flight (`MAMBO-E-05`, `MAMBO-8163-01` and `MAMBO-8163-02-OVERVIEW` merged; sibling `$PWD` `mambo-publication-*.md` pollution closed in `30d0937`).
+
+**Observed:** After `MAMBO-4755-01` (`86c02ba`), `build_live_stage` showed a
+27-day-old dead `unknown` stage as executing, `workflow::record` stamped
+`started_at == ended_at` (`0s`), counters contradicted each other (`15` vs
+`2` vs `35`), superseded retries polluted `Needs your move`, daily spend vs
+ceiling was absent, and transcripts had no incremental `?after_seq=N` tail.
+
+**Fix direction:** `MAMBO-E-05` fixes upstream `workflow::record` timestamps
+and `**Summary:**` generation, enforces a 90m (`5400s`) orphan threshold,
+terminal-only supersession, 1:1 counters, UTC-safe daily spend + `[daily_ceiling]`,
+CAS-only `ticket_summary`, `?after_seq=N` live container tailing, and the
+calm Blue Note Cleanroom UI.
+
+**Enterprise lesson:** an observability surface that contradicts itself or
+displays month-old ghosts loses operator trust faster than having no UI at all.
+
+## Gap #126 — SALSA-3-39 resumed-test path fails pre-check on stale `.mambo/deletion-declarations.toml` without a `fix` stage, and `mambo watch` misses transitions occurring seconds before attach (2026-12-30)
+
+**Status:** Open.
+
+**Observed:** After `MAMBO-8163-02` Slice 1 (`ac126b00`) merged a
+`.mambo/deletion-declarations.toml` pinned to `c16f71d`, Slice 2 (`9ece3f2d`)
+was accepted under SALSA-3-39 (after a transient OpenRouter 502 in `review`)
+to advance to `test`. `test` failed pre-check before running any test because
+`.mambo/deletion-declarations.toml` still had Slice 1's `base` SHA, and
+SALSA-3-39's resumed-test path escalates immediately instead of entering
+`fix`. Separately, `mambo watch --all` attached 5 seconds after `test` exited,
+treated `queue=escalated` as its baseline, and sat silent.
+
+**Fix direction:** (a) clear or ignore prior-commit `.mambo/deletion-declarations.toml`
+entries unless the candidate commit itself deleted/weakened a policed path,
+or allow a single declaration-repair `fix` pass on resumed-test pre-check;
+(b) add a `--fail-if-escalated` / initial-snapshot check option to `mambo watch`
+so attaching right after an escalation surfaces it immediately instead of
+blocking forever.
+
+**Enterprise lesson:** per-commit declaration files left on trunk become
+landmines for the next slice unless scoped strictly to the candidate diff;
+and edge-triggered watchers miss events that land during attach gaps.
+
+## Gap #127 — Single-provider OpenRouter routes create hard pipeline outages when one upstream vendor 404s (2026-12-30)
+
+**Status:** Mitigated in `config/routing.openrouter.toml` (switched evaluator routes to 49-provider `z-ai/glm-5.3-flash`); structural fallback route support still open.
+
+**Observed:** `config/routing.openrouter.toml` pinned `critique`,
+`happy-gate`, and `review` to `z-ai/glm-5.3-flashx`, which had only a single
+OpenRouter upstream provider (`Z.AI`). When that endpoint began returning
+HTTP 404, both `9ece3f2d`'s `review` and `18df18ec`'s `critique` failed hard
+and exhausted `MAMBO-8163-02`'s retry budget.
+
+**Fix direction:** (a) immediately prefer multi-provider OpenRouter models
+(`z-ai/glm-5.3-flash`, 49 providers) in `config/routing.openrouter.toml`;
+(b) support an optional ordered `fallback_models` list per stage route in
+`model-gateway` (preserving vendor disjointness) so a single upstream model
+outage fails over automatically without abandoning runs.
+
+**Enterprise lesson:** an aggregator like OpenRouter only gives you high
+availability if the pinned model ID actually has multiple upstream providers.
