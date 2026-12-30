@@ -242,7 +242,9 @@ pub fn decomposition_instruction(
          of the exact form `# <id> — <title>`; a metadata block carrying \
          **Sprint:**, **Priority:**, **Effort:**, and **Status:** PROPOSED; \
          exactly one **Depends on:** line naming its dependency ticket ids or \
-         `none`; exactly one **Spec basis:** line; the numbered sections \
+         `none`; exactly one **Spec basis:** line, immediately followed by a \
+         `**Summary:** <one concise plain-English sentence, at most 120 \
+         characters>` line; the numbered sections \
          `## 1. Why`, `## 2. Required change`, `## 3. Acceptance criteria`, \
          `## 4. Out of scope`, `## 5. Permitted new dependencies`, \
          `## 6. Live seams` in that order; at least one `- [ ]` checkbox in the \
@@ -3183,6 +3185,30 @@ None. The widget fixture stubs no external boundary.
         assert!(instruction.contains("- P0: must exist."));
         assert!(instruction.contains("MAMBO-785-01"));
         assert!(!instruction.contains("OPERATOR REJECTION NOTE"));
+    }
+
+    /// MAMBO-8163-01-F2: every generated ticket must carry a one-line
+    /// operator-facing summary immediately after `**Spec basis:**`; the
+    /// deterministic instruction must state that literal requirement.
+    #[test]
+    fn instruction_requires_summary_line_after_spec_basis() {
+        let instruction = decomposition_instruction(
+            "MAMBO-785",
+            40.0,
+            &["- P0: must exist.".to_owned()],
+            &[],
+            None,
+            None,
+        );
+        let summary = "**Summary:** <one concise plain-English sentence, at most 120 characters>";
+        let spec_basis = "exactly one **Spec basis:** line, immediately followed by";
+        let spec_basis_at = instruction
+            .find(spec_basis)
+            .expect("contract requires exactly one **Spec basis:** line");
+        let summary_at = instruction
+            .find(summary)
+            .expect("contract requires the literal **Summary:** line");
+        assert!(summary_at > spec_basis_at);
     }
 
     /// MAMBO-3-47 AC3 seam: the Gate D rejection note appears verbatim in
