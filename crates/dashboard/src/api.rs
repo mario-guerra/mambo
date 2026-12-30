@@ -42,6 +42,14 @@ use crate::transcript;
 /// Staleness threshold matching `board::STUCK_AFTER_SECONDS`.
 const STUCK_AFTER_SECONDS: i64 = 1800;
 
+/// Default orphan threshold (MAMBO-8163-02): 90 minutes, strictly above
+/// the 4500-second stage wall-time ceiling. An unclosed stage older than
+/// this has no live signal and is classified `orphaned`.
+const DEFAULT_ORPHAN_THRESHOLD_SECS: i64 = 5400;
+
+/// Environment override for the orphan threshold, in seconds.
+const ORPHAN_THRESHOLD_ENV: &str = "MAMBO_DASHBOARD_ORPHAN_SECONDS";
+
 /// Batched newest evidence instant per chain.
 const EVIDENCE_NEWEST_SQL: &str = "SELECT request_id::text AS request_id, \
      (extract(epoch FROM max(inserted_at)) * 1000000)::bigint AS newest_us \
@@ -79,7 +87,9 @@ pub(crate) struct OverviewResponse {
 struct OverviewCounts {
     total_entry_points: usize,
     active: usize,
+    running_now: usize,
     needs_move: usize,
+    paused: usize,
     completed: usize,
     failed: usize,
     active_lanes: usize,
@@ -134,6 +144,9 @@ pub(crate) struct RunningNowDto {
 struct ProgramEntryDto {
     program_id: String,
     ticket_name: String,
+    ticket_path: String,
+    superseded: bool,
+    prior_attempts: usize,
     purpose: String,
     status: String,
     status_label: String,
@@ -159,6 +172,8 @@ struct StandaloneEntryDto {
     short_id: String,
     ticket_name: String,
     ticket_path: String,
+    superseded: bool,
+    prior_attempts: usize,
     risk_tier: String,
     queue: String,
     sub_status: String,
@@ -671,17 +686,99 @@ fn waiting_details(
     }
 }
 
+/// Reads the orphan threshold from the environment, falling back to
+/// [`DEFAULT_ORPHAN_THRESHOLD_SECS`] for unset, blank, invalid, or
+/// non-positive values.
+fn orphan_threshold_secs() -> i64 {
+    let raw = std::env::var(ORPHAN_THRESHOLD_ENV).ok();
+    parse_orphan_threshold_secs(raw.as_deref())
+}
+
+/// Pure parser for the `MAMBO_DASHBOARD_ORPHAN_SECONDS` override.
+fn parse_orphan_threshold_secs(raw: Option<&str>) -> i64 {
+    raw.and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_ORPHAN_THRESHOLD_SECS)
+}
+
+/// Liveness classification of an unclosed stage operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageLiveness {
+    /// The newest signal is within the configured orphan threshold.
+    Live,
+    /// The unclosed stage has been silent past the configured threshold.
+    Orphaned,
+    /// No unclosed stage operation exists for the run.
+    Inactive,
+}
+
+/// The newest heartbeat row for a run, by `last_recorded_at`.
+fn newest_heartbeat(beats: Option<&Vec<StageHeartbeat>>) -> Option<&StageHeartbeat> {
+    beats.and_then(|list| list.iter().max_by_key(|beat| beat.last_recorded_at))
+}
+
+/// The newest still-open stage operation for a run.
+fn unclosed_operation(ops: Option<&Vec<StageOperation>>) -> Option<&StageOperation> {
+    ops.and_then(|list| list.iter().rev().find(|op| !op.completed))
+}
+
+/// `last_signal = max(op.dispatched_at, newest_beat.last_recorded_at)`.
+/// Zero-call `Starting` stages stay live through `dispatched_at`.
+fn last_signal_for_open_stage(
+    op: &StageOperation,
+    newest_beat: Option<&StageHeartbeat>,
+) -> DateTime<Utc> {
+    newest_beat.map_or(op.dispatched_at, |beat| {
+        op.dispatched_at.max(beat.last_recorded_at)
+    })
+}
+
+/// Classifies one unclosed stage: live while `(now - last_signal)` is
+/// within the threshold, orphaned once it strictly exceeds it.
+fn classify_open_stage(
+    op: &StageOperation,
+    newest_beat: Option<&StageHeartbeat>,
+    now: DateTime<Utc>,
+    orphan_threshold_secs: i64,
+) -> StageLiveness {
+    let last_signal = last_signal_for_open_stage(op, newest_beat);
+    if (now - last_signal).num_seconds() <= orphan_threshold_secs {
+        StageLiveness::Live
+    } else {
+        StageLiveness::Orphaned
+    }
+}
+
+/// Liveness classification for a run's unclosed stage (if any).
+fn open_stage_liveness(
+    ops: Option<&Vec<StageOperation>>,
+    beats: Option<&Vec<StageHeartbeat>>,
+    now: DateTime<Utc>,
+    orphan_threshold_secs: i64,
+) -> StageLiveness {
+    match unclosed_operation(ops) {
+        Some(op) => classify_open_stage(op, newest_heartbeat(beats), now, orphan_threshold_secs),
+        None => StageLiveness::Inactive,
+    }
+}
+
 fn build_live_stage(
     ops: Option<&Vec<StageOperation>>,
     beats: Option<&Vec<StageHeartbeat>>,
     now: DateTime<Utc>,
+    orphan_threshold_secs: i64,
 ) -> Option<LiveStageDto> {
     // Prefer an open stage operation; otherwise fall back to the newest heartbeat
     // if it occurred recently (within 15 minutes).
-    let open_op = ops.and_then(|list| list.iter().rev().find(|op| !op.completed));
-    let newest_beat = beats.and_then(|list| list.last());
+    let open_op = unclosed_operation(ops);
+    let newest_beat = newest_heartbeat(beats);
 
     if let Some(op) = open_op {
+        if classify_open_stage(op, newest_beat, now, orphan_threshold_secs)
+            == StageLiveness::Orphaned
+        {
+            return None;
+        }
         let elapsed_s = (now - op.dispatched_at).num_seconds().max(0);
         let beat = newest_beat;
         let state = match heartbeat::classify(now, beat.map(|b| b.last_recorded_at)) {
@@ -727,6 +824,120 @@ fn build_live_stage(
     }
 
     None
+}
+
+/// The live run-status vocabulary the overview reasons over (MAMBO-8163-02
+/// seams: bound to the source literals, never free-string comparisons).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunStatus {
+    Merged,
+    Completed,
+    Escalated,
+    Abandoned,
+    InFlight,
+}
+
+impl RunStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Completed => "completed",
+            Self::Escalated => "escalated",
+            Self::Abandoned => "abandoned",
+            Self::InFlight => "in_flight",
+        }
+    }
+
+    const fn is_terminal_success(self) -> bool {
+        matches!(self, Self::Merged | Self::Completed)
+    }
+
+    const fn is_prior_failure(self) -> bool {
+        matches!(self, Self::Escalated | Self::Abandoned)
+    }
+}
+
+/// Maps one overview entry's classified status and run summary onto the
+/// live run-status vocabulary. `None` means the run is neither a prior
+/// failure nor a terminal success nor in flight (e.g. awaiting ratification).
+fn classify_run_status(
+    summary: &RunSummary,
+    overview_status: &str,
+    all_members_merged: bool,
+) -> Option<RunStatus> {
+    if all_members_merged || overview_status == RunStatus::Merged.as_str() {
+        return Some(RunStatus::Merged);
+    }
+    if overview_status == RunStatus::Completed.as_str() {
+        return Some(RunStatus::Completed);
+    }
+    match summary.queue {
+        Queue::Escalated => Some(RunStatus::Escalated),
+        Queue::Terminal if summary.sub_status == SubStatus::Abandoned => Some(RunStatus::Abandoned),
+        Queue::InFlight => Some(RunStatus::InFlight),
+        _ => None,
+    }
+}
+
+/// One entry-point attempt in the overview post-processing set.
+#[derive(Debug, Clone)]
+struct AttemptMeta {
+    request_id: String,
+    ticket_path: String,
+    first_activity_at: DateTime<Utc>,
+    run_status: Option<RunStatus>,
+}
+
+/// What post-processing decides for one attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttemptResolution {
+    /// The latest attempt per ticket/epic is the one kept in the default lists.
+    kept: bool,
+    /// An older escalated/abandoned attempt superseded by a newer terminal
+    /// success; excluded from `needs_move` and `paused_items`.
+    superseded: bool,
+    /// Count of earlier attempts for the same ticket/epic.
+    prior_attempts: usize,
+}
+
+/// Resolves supersession and deduplication per exact `ticket_path`.
+/// Attempts are ordered oldest-first by `(first_activity_at, request_id)`;
+/// only a newer `merged`/`completed` attempt supersedes an older
+/// `escalated`/`abandoned` one. An in-flight retry never supersedes.
+fn resolve_attempts(attempts: &[AttemptMeta]) -> HashMap<String, AttemptResolution> {
+    let mut groups: HashMap<String, Vec<&AttemptMeta>> = HashMap::new();
+    for attempt in attempts {
+        let key = if attempt.ticket_path.is_empty() || attempt.ticket_path == runs::UNKNOWN {
+            format!("unknown:{}", attempt.request_id)
+        } else {
+            attempt.ticket_path.clone()
+        };
+        groups.entry(key).or_default().push(attempt);
+    }
+    let mut resolutions = HashMap::new();
+    for mut group in groups.into_values() {
+        group.sort_by(|left, right| {
+            (left.first_activity_at, &left.request_id)
+                .cmp(&(right.first_activity_at, &right.request_id))
+        });
+        let len = group.len();
+        for (index, attempt) in group.iter().enumerate() {
+            let newer_success = group[index + 1..]
+                .iter()
+                .any(|other| other.run_status.is_some_and(RunStatus::is_terminal_success));
+            let superseded =
+                attempt.run_status.is_some_and(RunStatus::is_prior_failure) && newer_success;
+            resolutions.insert(
+                attempt.request_id.clone(),
+                AttemptResolution {
+                    kept: index + 1 == len,
+                    superseded,
+                    prior_attempts: if index + 1 == len { len - 1 } else { 0 },
+                },
+            );
+        }
+    }
+    resolutions
 }
 
 fn build_stage_pills(
@@ -792,9 +1003,25 @@ fn build_stage_pills(
     pills
 }
 
+fn board_row_target_id(row: &BoardRow) -> Option<String> {
+    row.execution_request_id
+        .or(row.planning_request_id)
+        .map(|id| id.to_string())
+}
+
 fn classify_program_status(
     summary: &RunSummary,
     board: Option<&ProgramBoard>,
+) -> (String, String, usize, usize, usize, usize, usize) {
+    classify_program_status_excluding(summary, board, &HashSet::new())
+}
+
+/// [`classify_program_status`] with the runs whose only unclosed stage is
+/// past the orphan threshold excluded from the active-lane tally.
+fn classify_program_status_excluding(
+    summary: &RunSummary,
+    board: Option<&ProgramBoard>,
+    orphaned_ids: &HashSet<String>,
 ) -> (String, String, usize, usize, usize, usize, usize) {
     if let Some(b) = board {
         let total = b.rows.len();
@@ -803,10 +1030,21 @@ fn classify_program_status(
             .iter()
             .filter(|r| matches!(r.position, BoardPosition::Merged { .. }))
             .count();
+        let orphaned = b
+            .rows
+            .iter()
+            .filter(|r| {
+                r.position.is_machine_running()
+                    && board_row_target_id(r).is_some_and(|id| orphaned_ids.contains(&id))
+            })
+            .count();
         let active = b
             .rows
             .iter()
-            .filter(|r| r.position.is_machine_running())
+            .filter(|r| {
+                r.position.is_machine_running()
+                    && !board_row_target_id(r).is_some_and(|id| orphaned_ids.contains(&id))
+            })
             .count();
         let escalated = b
             .rows
@@ -882,6 +1120,17 @@ fn classify_program_status(
                 queued,
             );
         }
+        if orphaned > 0 {
+            return (
+                "failed".to_owned(),
+                format!("{orphaned} orphaned · {merged}/{total} merged"),
+                total,
+                merged,
+                active,
+                escalated,
+                queued,
+            );
+        }
         return (
             "active".to_owned(),
             format!("Queued · {merged}/{total} merged"),
@@ -916,6 +1165,9 @@ fn classify_program_status(
             0,
             0,
         ),
+        Queue::InFlight if orphaned_ids.contains(&summary.request_id) => {
+            ("failed".to_owned(), "Orphaned".to_owned(), 0, 0, 0, 0, 0)
+        }
         Queue::InFlight => (
             "planning".to_owned(),
             "Planning / Decomposing".to_owned(),
@@ -1315,6 +1567,8 @@ enum PlanLiveness {
     /// In flight only by a historical narration (`execution-dispatched`)
     /// whose child executions are all terminal. Never active.
     Historical { all_slices_completed: bool },
+    /// Its only unclosed stage is past the orphan threshold. Never active.
+    Orphaned,
 }
 
 /// Classifies a plan's liveness (MAMBO-4755-01 bar 1). A plan is active
@@ -1329,6 +1583,7 @@ fn classify_plan_liveness(
     queue: Queue,
     sub_status: &SubStatus,
     own_live: bool,
+    own_orphaned: bool,
     any_child_live: bool,
     all_slices_completed: bool,
 ) -> PlanLiveness {
@@ -1341,6 +1596,15 @@ fn classify_plan_liveness(
     if matches!(sub_status, SubStatus::ExecutionDispatched) {
         return PlanLiveness::Historical {
             all_slices_completed,
+        };
+    }
+    if own_orphaned {
+        return if all_slices_completed {
+            PlanLiveness::Historical {
+                all_slices_completed: true,
+            }
+        } else {
+            PlanLiveness::Orphaned
         };
     }
     PlanLiveness::Active
@@ -1377,6 +1641,13 @@ fn classify_standalone_liveness_status(
             match slices_total {
                 0 => "Historical".to_owned(),
                 total => format!("Historical · {slices_completed}/{total} slices"),
+            },
+        ),
+        PlanLiveness::Orphaned => (
+            "failed".to_owned(),
+            match slices_total {
+                0 => "Orphaned".to_owned(),
+                total => format!("Orphaned · {slices_completed}/{total} slices"),
             },
         ),
     }
@@ -1431,8 +1702,11 @@ fn classify_action_bucket(paused: bool, resolved_parked: bool, age_seconds: i64)
     }
 }
 
-/// A `needs_move` candidate before bucketing.
+/// A `needs_move` candidate before bucketing. `source_entry_id` is the
+/// overview entry (program or standalone run) the item came from, so
+/// superseded entries can be excluded from the action lists.
 struct ActionCandidate {
+    source_entry_id: String,
     item: ActionItemDto,
     bucket: ActionBucket,
 }
@@ -1451,6 +1725,119 @@ fn partition_action_items(
         }
     }
     (needs_move, paused_items)
+}
+
+/// The `/api/overview` post-processing read model (MAMBO-8163-02):
+/// supersession, deduplication, and 1:1 counters all derive from this one
+/// in-memory result set — the same arrays the response serializes, never
+/// an independent counter query.
+pub(crate) struct OverviewReadModel {
+    running_now: Vec<RunningNowDto>,
+    needs_move: Vec<ActionItemDto>,
+    paused_items: Vec<ActionItemDto>,
+    programs: Vec<ProgramEntryDto>,
+    standalone: Vec<StandaloneEntryDto>,
+    counts: OverviewCounts,
+}
+
+impl OverviewReadModel {
+    fn assemble(
+        running_now: Vec<RunningNowDto>,
+        programs: Vec<(ProgramEntryDto, AttemptMeta)>,
+        standalone: Vec<(StandaloneEntryDto, AttemptMeta)>,
+        action_candidates: Vec<ActionCandidate>,
+    ) -> Self {
+        let program_metas: Vec<AttemptMeta> =
+            programs.iter().map(|(_, meta)| meta.clone()).collect();
+        let standalone_metas: Vec<AttemptMeta> =
+            standalone.iter().map(|(_, meta)| meta.clone()).collect();
+        let program_resolutions = resolve_attempts(&program_metas);
+        let standalone_resolutions = resolve_attempts(&standalone_metas);
+
+        let mut resolved_programs = Vec::with_capacity(programs.len());
+        for (mut dto, meta) in programs {
+            let Some(resolution) = program_resolutions.get(&meta.request_id) else {
+                continue;
+            };
+            if !resolution.kept {
+                continue;
+            }
+            dto.superseded = resolution.superseded;
+            dto.prior_attempts = resolution.prior_attempts;
+            resolved_programs.push(dto);
+        }
+
+        let mut resolved_standalone = Vec::with_capacity(standalone.len());
+        for (mut dto, meta) in standalone {
+            let Some(resolution) = standalone_resolutions.get(&meta.request_id) else {
+                continue;
+            };
+            if !resolution.kept {
+                continue;
+            }
+            dto.superseded = resolution.superseded;
+            dto.prior_attempts = resolution.prior_attempts;
+            resolved_standalone.push(dto);
+        }
+
+        let is_superseded = |request_id: &str| {
+            program_resolutions
+                .get(request_id)
+                .is_some_and(|resolution| resolution.superseded)
+                || standalone_resolutions
+                    .get(request_id)
+                    .is_some_and(|resolution| resolution.superseded)
+        };
+        let live_candidates: Vec<ActionCandidate> = action_candidates
+            .into_iter()
+            .filter(|candidate| !is_superseded(&candidate.source_entry_id))
+            .collect();
+        let (needs_move, paused_items) = partition_action_items(live_candidates);
+
+        let mut active = 0usize;
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut active_lanes = 0usize;
+        for program in &resolved_programs {
+            match program.status.as_str() {
+                "active" | "planning" => active += 1,
+                "completed" => completed += 1,
+                "needs-move" | "paused" => {}
+                _ => failed += 1,
+            }
+            active_lanes += program.member_active;
+        }
+        for entry in &resolved_standalone {
+            match entry.status.as_str() {
+                "active" => {
+                    active += 1;
+                    active_lanes += 1;
+                }
+                "completed" => completed += 1,
+                "needs-move" => {}
+                _ => failed += 1,
+            }
+        }
+
+        let counts = OverviewCounts {
+            total_entry_points: resolved_programs.len() + resolved_standalone.len(),
+            active,
+            running_now: running_now.len(),
+            needs_move: needs_move.len(),
+            paused: paused_items.len(),
+            completed,
+            failed,
+            active_lanes,
+        };
+        Self {
+            running_now,
+            needs_move,
+            paused_items,
+            programs: resolved_programs,
+            standalone: resolved_standalone,
+            counts,
+        }
+    }
 }
 
 /// The newest transcript link served for one run, as the stage transcript
@@ -1551,6 +1938,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         }
     };
     let now = Utc::now();
+    let orphan_threshold = orphan_threshold_secs();
     let artifacts = ArtifactStore::new(state.pool.clone());
 
     let mut summary_by_id: HashMap<String, &RunSummary> = HashMap::new();
@@ -1666,6 +2054,14 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         .stage_operations(&live_ids)
         .await
         .unwrap_or_default();
+    let mut orphaned_ids: HashSet<String> = HashSet::new();
+    for (id, ops) in &stage_ops {
+        if open_stage_liveness(Some(ops), heartbeats.get(id), now, orphan_threshold)
+            == StageLiveness::Orphaned
+        {
+            orphaned_ids.insert(id.clone());
+        }
+    }
     let spend_map = fetch_spend(&state.pool, &spend_query_ids)
         .await
         .unwrap_or_default();
@@ -1702,6 +2098,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             stage_ops.get(&s.request_id),
             heartbeats.get(&s.request_id),
             now,
+            orphan_threshold,
         );
         if !is_executing_now(s.queue, live.as_ref()) {
             continue;
@@ -1781,14 +2178,13 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
     let running_now = order_running_now(running_candidates);
 
     let mut action_candidates: Vec<ActionCandidate> = Vec::new();
-    let mut programs = Vec::with_capacity(program_summaries.len());
-    let mut active_lanes_total = 0usize;
+    let mut program_attempts: Vec<(ProgramEntryDto, AttemptMeta)> =
+        Vec::with_capacity(program_summaries.len());
 
     for prog in &program_summaries {
         let board = boards.get(&prog.request_id);
         let (status, status_label, total, merged, active, escalated, queued) =
-            classify_program_status(prog, board);
-        active_lanes_total += active;
+            classify_program_status_excluding(prog, board, &orphaned_ids);
 
         let mut active_members = Vec::new();
         let mut program_current: Option<(String, String, String, String)> = None;
@@ -1805,21 +2201,30 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
 
             for row in &b.rows {
                 let live = if row.position.is_machine_running() {
-                    let target_id = row
-                        .execution_request_id
-                        .or(row.planning_request_id)
-                        .map(|u| u.to_string());
-                    let live = target_id.as_deref().and_then(|id| {
-                        build_live_stage(stage_ops.get(id), heartbeats.get(id), now)
-                    });
-                    active_members.push(ActiveMemberPillDto {
-                        member_id: row.member_id.clone(),
-                        position: row.position.as_str().to_owned(),
-                        live_stage: live.as_ref().map(|l| l.stage_name.clone()),
-                        calls: live.as_ref().map_or(0, |l| l.calls),
-                        model: live.as_ref().and_then(|l| l.model.clone()),
-                    });
-                    live
+                    let target_id = board_row_target_id(row);
+                    let orphaned = target_id
+                        .as_deref()
+                        .is_some_and(|id| orphaned_ids.contains(id));
+                    if orphaned {
+                        None
+                    } else {
+                        let live = target_id.as_deref().and_then(|id| {
+                            build_live_stage(
+                                stage_ops.get(id),
+                                heartbeats.get(id),
+                                now,
+                                orphan_threshold,
+                            )
+                        });
+                        active_members.push(ActiveMemberPillDto {
+                            member_id: row.member_id.clone(),
+                            position: row.position.as_str().to_owned(),
+                            live_stage: live.as_ref().map(|l| l.stage_name.clone()),
+                            calls: live.as_ref().map_or(0, |l| l.calls),
+                            model: live.as_ref().and_then(|l| l.model.clone()),
+                        });
+                        live
+                    }
                 } else {
                     None
                 };
@@ -1855,6 +2260,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                     );
                     let age_seconds = (now - prog.last_activity_at).num_seconds();
                     action_candidates.push(ActionCandidate {
+                        source_entry_id: prog.request_id.clone(),
                         bucket: classify_action_bucket(row_paused, resolved_parked, age_seconds),
                         item: ActionItemDto {
                             kind: "member".to_owned(),
@@ -1886,6 +2292,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             };
             let age_seconds = (now - prog.last_activity_at).num_seconds();
             action_candidates.push(ActionCandidate {
+                source_entry_id: prog.request_id.clone(),
                 bucket: classify_action_bucket(false, false, age_seconds),
                 item: ActionItemDto {
                     kind: "program".to_owned(),
@@ -1916,32 +2323,51 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             },
         };
 
-        programs.push(ProgramEntryDto {
-            program_id: prog.request_id.clone(),
-            ticket_name: ticket_display_name(&prog.ticket_path),
-            purpose,
-            status,
-            status_label,
-            member_total: total,
-            member_merged: merged,
-            member_active: active,
-            member_escalated: escalated,
-            member_queued: queued,
-            paused,
-            spent_usd: prog_spent,
-            total_spend_usd: prog_spent,
-            slice_progress,
-            envelope_budget_usd: envelope_budget,
-            age: relative_age(now, prog.last_activity_at),
-            last_activity_at: prog
-                .last_activity_at
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-            active_members,
-            board_error: board_errors.remove(&prog.request_id),
+        let all_members_merged = board.is_some_and(|b| {
+            !b.rows.is_empty()
+                && b.rows
+                    .iter()
+                    .all(|row| matches!(row.position, BoardPosition::Merged { .. }))
         });
+        let run_status = classify_run_status(prog, &status, all_members_merged);
+        program_attempts.push((
+            ProgramEntryDto {
+                program_id: prog.request_id.clone(),
+                ticket_name: ticket_display_name(&prog.ticket_path),
+                ticket_path: prog.ticket_path.clone(),
+                superseded: false,
+                prior_attempts: 0,
+                purpose,
+                status,
+                status_label,
+                member_total: total,
+                member_merged: merged,
+                member_active: active,
+                member_escalated: escalated,
+                member_queued: queued,
+                paused,
+                spent_usd: prog_spent,
+                total_spend_usd: prog_spent,
+                slice_progress,
+                envelope_budget_usd: envelope_budget,
+                age: relative_age(now, prog.last_activity_at),
+                last_activity_at: prog
+                    .last_activity_at
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+                active_members,
+                board_error: board_errors.remove(&prog.request_id),
+            },
+            AttemptMeta {
+                request_id: prog.request_id.clone(),
+                ticket_path: prog.ticket_path.clone(),
+                first_activity_at: prog.first_activity_at,
+                run_status,
+            },
+        ));
     }
 
-    let mut standalone = Vec::with_capacity(standalone_summaries.len());
+    let mut standalone_attempts: Vec<(StandaloneEntryDto, AttemptMeta)> =
+        Vec::with_capacity(standalone_summaries.len());
     for s in standalone_summaries {
         let children = standalone_children
             .get(&s.request_id)
@@ -1961,7 +2387,14 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             stage_ops.get(&s.request_id),
             heartbeats.get(&s.request_id),
             now,
+            orphan_threshold,
         );
+        let plan_orphaned = open_stage_liveness(
+            stage_ops.get(&s.request_id),
+            heartbeats.get(&s.request_id),
+            now,
+            orphan_threshold,
+        ) == StageLiveness::Orphaned;
         let mut live_stage = plan_live_stage.clone();
         let mut any_child_live = false;
         let child_facts: Vec<SliceChildFacts> = children
@@ -1971,8 +2404,17 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                     stage_ops.get(&child.request_id),
                     heartbeats.get(&child.request_id),
                     now,
+                    orphan_threshold,
                 );
-                any_child_live = any_child_live || child.queue == Queue::InFlight || live.is_some();
+                let child_orphaned = open_stage_liveness(
+                    stage_ops.get(&child.request_id),
+                    heartbeats.get(&child.request_id),
+                    now,
+                    orphan_threshold,
+                ) == StageLiveness::Orphaned;
+                any_child_live = any_child_live
+                    || (child.queue == Queue::InFlight && !child_orphaned)
+                    || live.is_some();
                 if live_stage.is_none() {
                     live_stage = live.clone();
                 }
@@ -1995,6 +2437,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             s.queue,
             &s.sub_status,
             plan_live_stage.is_some(),
+            plan_orphaned,
             any_child_live,
             all_slices_completed,
         );
@@ -2003,9 +2446,6 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         let projection = project_plan_slices(specs, &child_facts);
 
         let spent = plan_spend + children_spend;
-        if status == "active" {
-            active_lanes_total += 1;
-        }
         if status == "needs-move" {
             let cmd = if s.queue == Queue::AwaitingRatification {
                 format!(
@@ -2023,6 +2463,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             // nor a resolved-parked ruling; age alone decides whether it
             // still reads as live work.
             action_candidates.push(ActionCandidate {
+                source_entry_id: s.request_id.clone(),
                 bucket: classify_action_bucket(
                     s.sub_status == SubStatus::Paused,
                     false,
@@ -2041,72 +2482,58 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             });
         }
 
-        standalone.push(StandaloneEntryDto {
-            short_id: short_request_id(&s.request_id),
-            request_id: s.request_id.clone(),
-            ticket_name: ticket_display_name(&s.ticket_path),
-            ticket_path: s.ticket_path.clone(),
-            risk_tier: s.risk_tier.clone(),
-            queue: s.queue.to_string(),
-            sub_status: s.sub_status.label().to_owned(),
-            status: status.clone(),
-            status_label,
-            live_stage: live_stage.as_ref().map(|l| l.stage_name.clone()),
-            live_calls: live_stage.as_ref().map_or(0, |l| l.calls),
-            live: live_stage,
-            child_count: children.len(),
-            spent_usd: spent,
-            total_spend_usd: spent,
-            slices: projection.slices,
-            slice_progress: projection.progress,
-            age: relative_age(now, s.last_activity_at),
-            last_activity_at: s
-                .last_activity_at
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
-        });
+        let run_status = classify_run_status(s, &status, false);
+        standalone_attempts.push((
+            StandaloneEntryDto {
+                short_id: short_request_id(&s.request_id),
+                request_id: s.request_id.clone(),
+                ticket_name: ticket_display_name(&s.ticket_path),
+                ticket_path: s.ticket_path.clone(),
+                superseded: false,
+                prior_attempts: 0,
+                risk_tier: s.risk_tier.clone(),
+                queue: s.queue.to_string(),
+                sub_status: s.sub_status.label().to_owned(),
+                status: status.clone(),
+                status_label,
+                live_stage: live_stage.as_ref().map(|l| l.stage_name.clone()),
+                live_calls: live_stage.as_ref().map_or(0, |l| l.calls),
+                live: live_stage,
+                child_count: children.len(),
+                spent_usd: spent,
+                total_spend_usd: spent,
+                slices: projection.slices,
+                slice_progress: projection.progress,
+                age: relative_age(now, s.last_activity_at),
+                last_activity_at: s
+                    .last_activity_at
+                    .to_rfc3339_opts(SecondsFormat::Secs, true),
+            },
+            AttemptMeta {
+                request_id: s.request_id.clone(),
+                ticket_path: s.ticket_path.clone(),
+                first_activity_at: s.first_activity_at,
+                run_status,
+            },
+        ));
     }
 
-    let mut active_count = 0usize;
-    let mut needs_move_count = 0usize;
-    let mut completed_count = 0usize;
-    let mut failed_count = 0usize;
-    for p in &programs {
-        match p.status.as_str() {
-            "active" | "planning" => active_count += 1,
-            "needs-move" | "paused" => needs_move_count += 1,
-            "completed" => completed_count += 1,
-            _ => failed_count += 1,
-        }
-    }
-    for s in &standalone {
-        match s.status.as_str() {
-            "active" => active_count += 1,
-            "needs-move" => needs_move_count += 1,
-            "completed" => completed_count += 1,
-            _ => failed_count += 1,
-        }
-    }
-
-    let counts = OverviewCounts {
-        total_entry_points: programs.len() + standalone.len(),
-        active: active_count,
-        needs_move: needs_move_count,
-        completed: completed_count,
-        failed: failed_count,
-        active_lanes: active_lanes_total,
-    };
-
-    let (needs_move, paused_items) = partition_action_items(action_candidates);
+    let model = OverviewReadModel::assemble(
+        running_now,
+        program_attempts,
+        standalone_attempts,
+        action_candidates,
+    );
 
     Json(OverviewResponse {
         generated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
-        counts,
+        counts: model.counts,
         total_spend_usd,
-        running_now,
-        needs_move,
-        paused_items,
-        programs,
-        standalone,
+        running_now: model.running_now,
+        needs_move: model.needs_move,
+        paused_items: model.paused_items,
+        programs: model.programs,
+        standalone: model.standalone,
     })
     .into_response()
 }
@@ -2136,6 +2563,7 @@ pub(crate) async fn program_detail_json(
     };
 
     let now = Utc::now();
+    let orphan_threshold = orphan_threshold_secs();
     let artifacts = ArtifactStore::new(state.pool.clone());
     let planning_generations = fetch_planning_generations(&state.pool, &program_id, now)
         .await
@@ -2295,8 +2723,9 @@ pub(crate) async fn program_detail_json(
             && last_activity.is_some_and(|at| (now - at).num_seconds() >= STUCK_AFTER_SECONDS);
 
         let live_target = exec_id_str.as_deref().or(plan_id_str.as_deref());
-        let member_live_stage =
-            live_target.and_then(|id| build_live_stage(stage_ops.get(id), heartbeats.get(id), now));
+        let member_live_stage = live_target.and_then(|id| {
+            build_live_stage(stage_ops.get(id), heartbeats.get(id), now, orphan_threshold)
+        });
 
         let mut slices = Vec::with_capacity(slice_ids.len());
         for (idx, sid) in slice_ids.iter().enumerate() {
@@ -2305,7 +2734,7 @@ pub(crate) async fn program_detail_json(
             let ops = stage_ops.get(sid);
             let beats = heartbeats.get(sid);
             let stages = build_stage_pills(env.map(|e| &e.stages), ops, now);
-            let live_stage = build_live_stage(ops, beats, now);
+            let live_stage = build_live_stage(ops, beats, now, orphan_threshold);
             let outcome_status = env
                 .map(|e| e.outcome.status.clone())
                 .filter(|s| !s.is_empty())
@@ -2433,6 +2862,7 @@ pub(crate) async fn run_inspector_json(
     };
 
     let now = Utc::now();
+    let orphan_threshold = orphan_threshold_secs();
     let single_id = vec![request_id.clone()];
     let stage_ops_map = state
         .store
@@ -2795,7 +3225,7 @@ pub(crate) async fn run_inspector_json(
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "running".to_owned()),
                 stages: build_stage_pills(env.map(|e| &e.stages), ops_c, now),
-                live_stage: build_live_stage(ops_c, beats_c, now),
+                live_stage: build_live_stage(ops_c, beats_c, now, orphan_threshold),
                 spent_usd: child_spend.get(cid).copied().unwrap_or(0.0),
                 age: child_newest
                     .get(cid)
@@ -2840,6 +3270,7 @@ pub(crate) async fn run_inspector_json(
                         child_ops.get(&child.request_id),
                         child_beats.get(&child.request_id),
                         now,
+                        orphan_threshold,
                     );
                     slice_child_facts(
                         child,
@@ -3318,6 +3749,7 @@ mod tests {
             &SubStatus::ExecutionDispatched,
             false,
             false,
+            false,
             true,
         );
         assert_eq!(
@@ -3337,6 +3769,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         let (status, label) = classify_standalone_liveness_status(&plan, liveness, 2, 1);
         assert_eq!(status, "failed");
@@ -3350,6 +3783,7 @@ mod tests {
                 &SubStatus::ExecutionDispatched,
                 true,
                 false,
+                false,
                 false
             ),
             PlanLiveness::Active
@@ -3359,6 +3793,7 @@ mod tests {
                 Queue::InFlight,
                 &SubStatus::ExecutionDispatched,
                 false,
+                false,
                 true,
                 false
             ),
@@ -3366,11 +3801,25 @@ mod tests {
         );
         // Planning and ratification are genuinely queued, not historical.
         assert_eq!(
-            classify_plan_liveness(Queue::InFlight, &SubStatus::Planning, false, false, false),
+            classify_plan_liveness(
+                Queue::InFlight,
+                &SubStatus::Planning,
+                false,
+                false,
+                false,
+                false
+            ),
             PlanLiveness::Active
         );
         assert_eq!(
-            classify_plan_liveness(Queue::InFlight, &SubStatus::Ratified, false, false, false),
+            classify_plan_liveness(
+                Queue::InFlight,
+                &SubStatus::Ratified,
+                false,
+                false,
+                false,
+                false
+            ),
             PlanLiveness::Active
         );
         // A queue that is not in flight keeps its own classification.
@@ -3378,6 +3827,7 @@ mod tests {
             classify_plan_liveness(
                 Queue::Terminal,
                 &SubStatus::ExecutionDispatched,
+                false,
                 false,
                 false,
                 true
@@ -3476,14 +3926,17 @@ mod tests {
         };
         let (live, paused) = partition_action_items(vec![
             ActionCandidate {
+                source_entry_id: "entry-a".to_owned(),
                 item: item("live-a"),
                 bucket: ActionBucket::Live,
             },
             ActionCandidate {
+                source_entry_id: "entry-b".to_owned(),
                 item: item("paused-b"),
                 bucket: ActionBucket::Paused,
             },
             ActionCandidate {
+                source_entry_id: "entry-c".to_owned(),
                 item: item("live-c"),
                 bucket: ActionBucket::Live,
             },
@@ -3503,5 +3956,440 @@ mod tests {
         assert!(!is_artifact_digest(&format!("sha256:{}", "AB".repeat(32))));
         assert!(!is_artifact_digest("docs/tickets/phase-1/MAMBO-100.md"));
         assert!(!is_artifact_digest(""));
+    }
+
+    // -- MAMBO-8163-02: liveness, orphan threshold, supersession, 1:1 --------
+
+    fn operation(
+        stage_name: &str,
+        dispatched_at: DateTime<Utc>,
+        completed: bool,
+    ) -> StageOperation {
+        StageOperation {
+            stage_name: stage_name.to_owned(),
+            attempt: 1,
+            completed,
+            stage_verdict: None,
+            dispatched_at,
+            completed_at: None,
+        }
+    }
+
+    fn beat(stage_id: &str, calls: i64, last_recorded_at: DateTime<Utc>) -> StageHeartbeat {
+        StageHeartbeat {
+            stage_id: stage_id.to_owned(),
+            model: "test-model".to_owned(),
+            calls,
+            cost_usd: 0.10,
+            input_tokens: 10,
+            output_tokens: 2,
+            last_recorded_at,
+        }
+    }
+
+    fn attempt(
+        request_id: &str,
+        ticket_path: &str,
+        first_activity: i64,
+        run_status: Option<RunStatus>,
+    ) -> AttemptMeta {
+        AttemptMeta {
+            request_id: request_id.to_owned(),
+            ticket_path: ticket_path.to_owned(),
+            first_activity_at: at(first_activity),
+            run_status,
+        }
+    }
+
+    fn action_item(request_id: &str) -> ActionItemDto {
+        ActionItemDto {
+            kind: "standalone".to_owned(),
+            title: request_id.to_owned(),
+            subtitle: String::new(),
+            program_id: None,
+            request_id: request_id.to_owned(),
+            member_id: None,
+            command: String::new(),
+            age: "1m ago".to_owned(),
+        }
+    }
+
+    fn standalone_entry(request_id: &str, ticket_path: &str, status: &str) -> StandaloneEntryDto {
+        StandaloneEntryDto {
+            request_id: request_id.to_owned(),
+            short_id: request_id.to_owned(),
+            ticket_name: ticket_path.to_owned(),
+            ticket_path: ticket_path.to_owned(),
+            superseded: false,
+            prior_attempts: 0,
+            risk_tier: "T2".to_owned(),
+            queue: "in-flight".to_owned(),
+            sub_status: "planning".to_owned(),
+            status: status.to_owned(),
+            status_label: status.to_owned(),
+            live_stage: None,
+            live_calls: 0,
+            live: None,
+            child_count: 0,
+            spent_usd: 0.0,
+            total_spend_usd: 0.0,
+            slices: Vec::new(),
+            slice_progress: SliceProgressDto::empty(),
+            age: "1m ago".to_owned(),
+            last_activity_at: String::new(),
+        }
+    }
+
+    fn program_entry(
+        program_id: &str,
+        ticket_path: &str,
+        status: &str,
+        member_active: usize,
+    ) -> ProgramEntryDto {
+        ProgramEntryDto {
+            program_id: program_id.to_owned(),
+            ticket_name: ticket_path.to_owned(),
+            ticket_path: ticket_path.to_owned(),
+            superseded: false,
+            prior_attempts: 0,
+            purpose: String::new(),
+            status: status.to_owned(),
+            status_label: status.to_owned(),
+            member_total: member_active,
+            member_merged: 0,
+            member_active,
+            member_escalated: 0,
+            member_queued: 0,
+            paused: false,
+            spent_usd: 0.0,
+            total_spend_usd: 0.0,
+            slice_progress: SliceProgressDto::empty(),
+            envelope_budget_usd: 0.0,
+            age: "1m ago".to_owned(),
+            last_activity_at: String::new(),
+            active_members: Vec::new(),
+            board_error: None,
+        }
+    }
+
+    #[test]
+    fn orphan_threshold_parsing_defaults_and_overrides() {
+        assert_eq!(parse_orphan_threshold_secs(None), 5400);
+        assert_eq!(parse_orphan_threshold_secs(Some("")), 5400);
+        assert_eq!(parse_orphan_threshold_secs(Some("   ")), 5400);
+        assert_eq!(parse_orphan_threshold_secs(Some("not-a-number")), 5400);
+        assert_eq!(parse_orphan_threshold_secs(Some("0")), 5400);
+        assert_eq!(parse_orphan_threshold_secs(Some("-30")), 5400);
+        assert_eq!(parse_orphan_threshold_secs(Some(" 600 ")), 600);
+    }
+
+    #[test]
+    fn liveness_uses_last_signal_and_orphan_threshold() {
+        let now = at(1_000_000);
+        let threshold = DEFAULT_ORPHAN_THRESHOLD_SECS;
+
+        // Zero-call Starting stage: dispatched 10s ago, no heartbeat yet.
+        let starting = vec![operation(
+            "code",
+            now - chrono::Duration::seconds(10),
+            false,
+        )];
+        assert_eq!(
+            open_stage_liveness(Some(&starting), None, now, threshold),
+            StageLiveness::Live
+        );
+        let live = build_live_stage(Some(&starting), None, now, threshold)
+            .expect("zero-call starting stage remains live");
+        assert_eq!(live.state, "starting");
+
+        // A valid 75m (4500s) stage stays live; exactly 5400s stays live.
+        let seventy_five = vec![operation(
+            "code",
+            now - chrono::Duration::seconds(75 * 60),
+            false,
+        )];
+        assert!(build_live_stage(Some(&seventy_five), None, now, threshold).is_some());
+        let boundary = vec![operation(
+            "code",
+            now - chrono::Duration::seconds(threshold),
+            false,
+        )];
+        assert_eq!(
+            open_stage_liveness(Some(&boundary), None, now, threshold),
+            StageLiveness::Live
+        );
+
+        // One second past the threshold is orphaned and returns None.
+        let stale = vec![operation(
+            "code",
+            now - chrono::Duration::seconds(threshold + 1),
+            false,
+        )];
+        assert_eq!(
+            open_stage_liveness(Some(&stale), None, now, threshold),
+            StageLiveness::Orphaned
+        );
+        assert!(build_live_stage(Some(&stale), None, now, threshold).is_none());
+
+        // last_signal = max(dispatched_at, newest_beat.last_recorded_at).
+        let old_dispatch = vec![operation(
+            "code",
+            now - chrono::Duration::seconds(27 * 86_400),
+            false,
+        )];
+        let fresh_beats = vec![beat("stage-1", 3, now - chrono::Duration::seconds(10))];
+        assert!(
+            build_live_stage(Some(&old_dispatch), Some(&fresh_beats), now, threshold).is_some(),
+            "a fresh heartbeat keeps an old unclosed stage live"
+        );
+        let recent_dispatch = vec![operation(
+            "code",
+            now - chrono::Duration::seconds(10),
+            false,
+        )];
+        let old_beats = vec![beat("stage-1", 3, now - chrono::Duration::seconds(3600))];
+        assert!(
+            build_live_stage(Some(&recent_dispatch), Some(&old_beats), now, threshold).is_some(),
+            "dispatched_at wins when it is newer than the beat"
+        );
+
+        // Override: a 600s threshold orphans a 601s stage.
+        let custom = vec![operation(
+            "code",
+            now - chrono::Duration::seconds(601),
+            false,
+        )];
+        assert_eq!(
+            open_stage_liveness(Some(&custom), None, now, 600),
+            StageLiveness::Orphaned
+        );
+    }
+
+    #[test]
+    fn orphaned_plan_stage_is_classified_orphaned_not_active() {
+        let plan = summary(
+            "plan-orphan",
+            None,
+            "docs/tickets/phase-1/MAMBO-100.md",
+            Queue::InFlight,
+            SubStatus::Planning,
+        );
+        let liveness = classify_plan_liveness(
+            Queue::InFlight,
+            &SubStatus::Planning,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(liveness, PlanLiveness::Orphaned);
+        let (status, label) = classify_standalone_liveness_status(&plan, liveness, 0, 0);
+        assert_eq!(status, "failed");
+        assert_eq!(label, "Orphaned");
+    }
+
+    #[test]
+    fn supersession_is_terminal_only_and_dedup_tracks_prior_attempts() {
+        // A newer in-flight retry never supersedes an earlier failure.
+        let attempts = vec![
+            attempt("old-escalated", "T", 10, Some(RunStatus::Escalated)),
+            attempt("retry-in-flight", "T", 20, Some(RunStatus::InFlight)),
+        ];
+        let resolved = resolve_attempts(&attempts);
+        assert!(!resolved["old-escalated"].superseded);
+        assert!(!resolved["old-escalated"].kept);
+        assert!(resolved["retry-in-flight"].kept);
+        assert_eq!(resolved["retry-in-flight"].prior_attempts, 1);
+        assert!(!resolved["retry-in-flight"].superseded);
+
+        // A newer terminal success supersedes every older failure.
+        let attempts = vec![
+            attempt("old-abandoned", "T", 10, Some(RunStatus::Abandoned)),
+            attempt("old-escalated", "T", 20, Some(RunStatus::Escalated)),
+            attempt("new-completed", "T", 30, Some(RunStatus::Completed)),
+        ];
+        let resolved = resolve_attempts(&attempts);
+        assert!(resolved["old-abandoned"].superseded);
+        assert!(resolved["old-escalated"].superseded);
+        assert!(resolved["new-completed"].kept);
+        assert_eq!(resolved["new-completed"].prior_attempts, 2);
+        assert!(!resolved["new-completed"].superseded);
+
+        // Merged is terminal success too.
+        let attempts = vec![
+            attempt("old-escalated", "T2", 10, Some(RunStatus::Escalated)),
+            attempt("new-merged", "T2", 20, Some(RunStatus::Merged)),
+        ];
+        let resolved = resolve_attempts(&attempts);
+        assert!(resolved["old-escalated"].superseded);
+
+        // Different ticket paths never interact; unknown paths never merge.
+        let attempts = vec![
+            attempt("a-escalated", "A", 10, Some(RunStatus::Escalated)),
+            attempt("b-completed", "B", 20, Some(RunStatus::Completed)),
+            attempt("unknown-one", runs::UNKNOWN, 1, Some(RunStatus::Escalated)),
+            attempt("unknown-two", runs::UNKNOWN, 2, Some(RunStatus::Completed)),
+        ];
+        let resolved = resolve_attempts(&attempts);
+        assert!(!resolved["a-escalated"].superseded);
+        assert!(resolved["a-escalated"].kept);
+        assert_eq!(resolved["a-escalated"].prior_attempts, 0);
+        assert!(resolved["unknown-one"].kept);
+        assert_eq!(resolved["unknown-one"].prior_attempts, 0);
+    }
+
+    #[test]
+    fn run_status_mapping_binds_the_live_vocabulary() {
+        let in_flight = summary("r", None, "T", Queue::InFlight, SubStatus::Planning);
+        assert_eq!(
+            classify_run_status(&in_flight, "active", false),
+            Some(RunStatus::InFlight)
+        );
+        let escalated = summary(
+            "r",
+            None,
+            "T",
+            Queue::Escalated,
+            SubStatus::EscalationGate("review".to_owned()),
+        );
+        assert_eq!(
+            classify_run_status(&escalated, "needs-move", false),
+            Some(RunStatus::Escalated)
+        );
+        let abandoned = summary("r", None, "T", Queue::Terminal, SubStatus::Abandoned);
+        assert_eq!(
+            classify_run_status(&abandoned, "failed", false),
+            Some(RunStatus::Abandoned)
+        );
+        let completed = summary("r", None, "T", Queue::Terminal, SubStatus::Completed);
+        assert_eq!(
+            classify_run_status(&completed, "completed", false),
+            Some(RunStatus::Completed)
+        );
+        assert_eq!(
+            classify_run_status(&completed, "completed", true),
+            Some(RunStatus::Merged),
+            "all program members merged is the merged terminal success"
+        );
+        assert_eq!(
+            classify_run_status(&completed, "merged", false),
+            Some(RunStatus::Merged)
+        );
+        let awaiting = summary(
+            "r",
+            None,
+            "T",
+            Queue::AwaitingRatification,
+            SubStatus::Converged,
+        );
+        assert_eq!(classify_run_status(&awaiting, "needs-move", false), None);
+        assert_eq!(RunStatus::Merged.as_str(), "merged");
+        assert_eq!(RunStatus::Completed.as_str(), "completed");
+        assert_eq!(RunStatus::Escalated.as_str(), "escalated");
+        assert_eq!(RunStatus::Abandoned.as_str(), "abandoned");
+        assert_eq!(RunStatus::InFlight.as_str(), "in_flight");
+    }
+
+    #[test]
+    fn overview_model_counts_the_serialized_arrays_one_to_one() {
+        let programs = vec![
+            (
+                program_entry("prog-old", "docs/epics/E.md", "paused", 0),
+                attempt("prog-old", "docs/epics/E.md", 5, Some(RunStatus::InFlight)),
+            ),
+            (
+                program_entry("prog-1", "docs/epics/E.md", "active", 2),
+                attempt("prog-1", "docs/epics/E.md", 10, Some(RunStatus::InFlight)),
+            ),
+        ];
+        let standalone = vec![
+            (
+                standalone_entry("old", "T", "failed"),
+                attempt("old", "T", 10, Some(RunStatus::Escalated)),
+            ),
+            (
+                standalone_entry("new", "T", "completed"),
+                attempt("new", "T", 20, Some(RunStatus::Completed)),
+            ),
+            (
+                standalone_entry("other", "U", "failed"),
+                attempt("other", "U", 5, Some(RunStatus::Abandoned)),
+            ),
+        ];
+        let action_candidates = vec![
+            ActionCandidate {
+                source_entry_id: "old".to_owned(),
+                bucket: ActionBucket::Live,
+                item: action_item("old"),
+            },
+            ActionCandidate {
+                source_entry_id: "new".to_owned(),
+                bucket: ActionBucket::Live,
+                item: action_item("new"),
+            },
+            ActionCandidate {
+                source_entry_id: "other".to_owned(),
+                bucket: ActionBucket::Paused,
+                item: action_item("other"),
+            },
+            ActionCandidate {
+                source_entry_id: "prog-1".to_owned(),
+                bucket: ActionBucket::Paused,
+                item: action_item("prog-1"),
+            },
+        ];
+        let model = OverviewReadModel::assemble(
+            vec![running_item("running-1", "R")],
+            programs,
+            standalone,
+            action_candidates,
+        );
+
+        assert_eq!(
+            model.programs.len(),
+            1,
+            "older program attempt deduplicated"
+        );
+        assert_eq!(model.programs[0].program_id, "prog-1");
+        assert_eq!(model.programs[0].prior_attempts, 1);
+        assert_eq!(model.standalone.len(), 2, "older attempt deduplicated");
+        let kept_new = model
+            .standalone
+            .iter()
+            .find(|entry| entry.request_id == "new")
+            .expect("latest attempt kept");
+        assert_eq!(kept_new.prior_attempts, 1);
+        assert!(!kept_new.superseded);
+        assert!(
+            model
+                .standalone
+                .iter()
+                .all(|entry| entry.request_id != "old"),
+            "superseded attempt is not in the default list"
+        );
+        assert_eq!(
+            model
+                .needs_move
+                .iter()
+                .map(|item| item.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new"],
+            "superseded attempt is excluded from needs_move"
+        );
+        assert_eq!(model.paused_items.len(), 2);
+
+        assert_eq!(model.counts.running_now, model.running_now.len());
+        assert_eq!(model.counts.running_now, 1);
+        assert_eq!(model.counts.needs_move, model.needs_move.len());
+        assert_eq!(model.counts.needs_move, 1);
+        assert_eq!(model.counts.paused, model.paused_items.len());
+        assert_eq!(model.counts.paused, 2);
+        assert_eq!(
+            model.counts.active_lanes, 2,
+            "program lanes only stay active"
+        );
+        assert_eq!(model.counts.active, 1);
+        assert_eq!(model.counts.completed, 1);
+        assert_eq!(model.counts.failed, 1);
     }
 }

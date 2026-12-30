@@ -1,6 +1,11 @@
-base = "418d1880c296be73a67bcc0377a473f2bf3f5e0d"
+base = "c16f71df1eead5db1c1c09b4056e90cff8effcc7"
 
 [[declarations]]
-path = "crates/dashboard/tests/fidelity.rs"
+path = "crates/dashboard/tests/dashboard_postgres.rs"
 categories = ["test-path"]
-justification = "Extended the existing dashboard fidelity suite with the MAMBO-4755-01 live-status contract tests (template mounts, text-safe DOM rendering, GET-only fetches, mutation-method rejection); added coverage, no tests removed or weakened."
+justification = "Extended the dashboard Postgres suite with the MAMBO-8163-02 overview truth tests (liveness/orphan classification, terminal-only supersession, dedup with prior_attempts, 1:1 counters); added coverage only, no tests removed or weakened."
+
+[[declarations]]
+path = "crates/dashboard/tests/source_guard.rs"
+categories = ["test-path"]
+justification = "Extended the dashboard read-only source guard for MAMBO-8163-02 (default_transaction_read_only = on preserved; zero mutation SQL and zero write-handler registrations); added coverage only, no tests removed or weakened."
