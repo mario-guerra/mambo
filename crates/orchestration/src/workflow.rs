@@ -1066,6 +1066,7 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
     request_ref: &RequestReference,
     store: &ArtifactStore,
 ) -> Result<StageExecutionResult, PlanningError> {
+    let started_at = Utc::now();
     let mut contract = load_contract(&request.invocation.contract_root, request.name)?;
     contract.request_id = request.invocation.request.request.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
@@ -1274,7 +1275,6 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
             )
         }
     };
-    let now = Utc::now();
     let _span = telemetry.zip(workflow_span).and_then(|(t, parent)| {
         StageId::from_bytes(*contract.stage_id.as_bytes())
             .map(|id| t.stage_span(parent, request_ref, &StageReference::new(id, contract.name)))
@@ -1291,11 +1291,14 @@ pub async fn execute_stage<G: AccountedGatewayInvoker>(
     let record = record(
         &contract,
         report,
-        stage_artifacts,
-        defects,
-        invocations,
-        now,
-        None,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: stage_artifacts,
+            defects,
+            invocations,
+            pre_failure: None,
+        },
     );
     Ok(StageExecutionResult {
         record,
@@ -1319,7 +1322,7 @@ pub fn fallback_failed_stage(request: &StageExecutionRequest, detail: String) ->
         StageName::Product | StageName::Critique | StageName::HappyGate => VerdictKind::GoHold,
         _ => VerdictKind::ReportOnly,
     };
-    let now = Utc::now();
+    let started_at = Utc::now();
     FailedStage {
         record: StageRecord {
             stage_id: Uuid::now_v7(),
@@ -1332,8 +1335,8 @@ pub fn fallback_failed_stage(request: &StageExecutionRequest, detail: String) ->
             verdict_kind,
             verdict: failing_verdict(verdict_kind),
             defects: Some(vec![detail.clone()]),
-            started_at: now,
-            ended_at: now,
+            started_at,
+            ended_at: Utc::now(),
             attempts: 1,
             format_repairs: (!deterministic).then_some(0),
             execution_plane: None,
@@ -1355,7 +1358,7 @@ pub fn failed_stage(
     contract.request_id = request.invocation.request.request.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
     let verdict = failing_verdict(contract.verdict_spec.kind);
-    let now = Utc::now();
+    let started_at = Utc::now();
     // SALSA-3-04: a daily-ceiling refusal is a typed budget admission
     // refusal on the evidence chain (the frozen `pre_invocation_failure`
     // enum is closed; `budget-admission-refused` is its admission class),
@@ -1380,23 +1383,50 @@ pub fn failed_stage(
     let record = record(
         &contract,
         report,
-        Vec::new(),
-        vec![detail.clone()],
-        accounting.model_invocations,
-        now,
-        pre_failure,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: Vec::new(),
+            defects: vec![detail.clone()],
+            invocations: accounting.model_invocations,
+            pre_failure,
+        },
     );
     Ok(FailedStage { record, detail })
 }
 
+/// The stage content a `record` call writes onto its [`StageRecord`]
+/// besides the contract and run report: emitted artifacts, named defects,
+/// model invocations, and any failure the caller determined before
+/// invocation. Bundled so `record` keeps a readable, clippy-clean argument
+/// list while carrying the two producer timestamps separately.
+pub(crate) struct StageRecordContent {
+    pub artifacts: Vec<String>,
+    pub defects: Vec<String>,
+    pub invocations: Vec<contracts::ModelInvocation>,
+    pub pre_failure: Option<contracts::PreInvocationFailure>,
+}
+
+/// Builds a `StageRecord` with the stage's producer-measured timing.
+///
+/// `started_at` is captured before the stage runs and `ended_at` after it,
+/// so `ended_at - started_at` is the truthful stage elapsed time.
+///
+/// GATE-1 (MAMBO-8163-01-F1) enumeration result: `workflow::record` is
+/// `pub(crate)` and every caller lives in the three owned files
+/// (`workflow.rs`, `decomposition.rs`, `program.rs`). `StageRecord` already
+/// declares distinct required `started_at` / `ended_at: DateTime<Utc>`
+/// fields (in `crates/contracts`, frozen since the v0 evidence schema), so
+/// this change does not alter the serialized envelope shape: historical
+/// pre-change records always serialized both fields and continue to
+/// deserialize without a serde alias/default shim. No out-of-scope source
+/// reference blocks the change.
 pub(crate) fn record(
     contract: &StageContract,
     report: RunReport,
-    artifacts: Vec<String>,
-    defects: Vec<String>,
-    invocations: Vec<contracts::ModelInvocation>,
-    now: chrono::DateTime<Utc>,
-    pre_failure: Option<contracts::PreInvocationFailure>,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    content: StageRecordContent,
 ) -> StageRecord {
     StageRecord {
         stage_id: contract.stage_id,
@@ -1404,20 +1434,20 @@ pub(crate) fn record(
         kind: contract.kind,
         verdict_kind: contract.verdict_spec.kind,
         verdict: report.verdict,
-        defects: (!defects.is_empty()).then_some(defects),
-        started_at: now,
-        ended_at: now,
+        defects: (!content.defects.is_empty()).then_some(content.defects),
+        started_at,
+        ended_at,
         attempts: report.attempts,
         format_repairs: (contract.kind == StageKind::Probabilistic)
             .then_some(report.format_repairs),
         execution_plane: contract.execution_plane.map(|p| p.as_str().to_owned()),
-        artifacts: Some(artifacts),
-        pre_invocation_failure: pre_failure.or_else(|| {
+        artifacts: Some(content.artifacts),
+        pre_invocation_failure: content.pre_failure.or_else(|| {
             report
                 .pre_invocation_budget_refusal
                 .then_some(contracts::PreInvocationFailure::BudgetAdmissionRefused)
         }),
-        model_invocations: (!invocations.is_empty()).then_some(invocations),
+        model_invocations: (!content.invocations.is_empty()).then_some(content.invocations),
     }
 }
 pub(crate) fn deterministic_report(verdict: StageVerdict) -> RunReport {
@@ -1748,6 +1778,40 @@ mod tests {
     /// A fixed assembly timestamp so fixture bytes are deterministic.
     fn assembled_at() -> DateTime<Utc> {
         "2026-11-20T12:00:00Z".parse().expect("fixed timestamp")
+    }
+
+    /// MAMBO-8163-01-F1: `workflow::record` persists the caller-supplied
+    /// start and end timestamps distinctly, so the recorded elapsed time
+    /// (`ended_at - started_at`) is strictly positive — proven with a
+    /// deterministic inter-timestamp delta and no `sleep`.
+    #[test]
+    fn record_persists_distinct_timestamps_with_positive_elapsed() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("repo root");
+        let contract =
+            super::load_contract(&repo_root.join("contracts/stages"), StageName::Tickets)
+                .expect("tickets contract");
+        let started_at: DateTime<Utc> = "2026-11-20T12:00:00Z".parse().expect("fixed timestamp");
+        let ended_at = started_at + chrono::Duration::milliseconds(250);
+
+        let record = super::record(
+            &contract,
+            super::deterministic_report(StageVerdict::Pass),
+            started_at,
+            ended_at,
+            super::StageRecordContent {
+                artifacts: Vec::new(),
+                defects: Vec::new(),
+                invocations: Vec::new(),
+                pre_failure: None,
+            },
+        );
+
+        assert_eq!(record.started_at, started_at);
+        assert_eq!(record.ended_at, ended_at);
+        assert!(record.ended_at - record.started_at > chrono::Duration::zero());
     }
 
     /// A minimal terminal envelope assembled exactly the way `finish` does:

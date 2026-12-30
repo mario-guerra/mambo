@@ -18,9 +18,10 @@
 
 use crate::workflow::{
     self, CaptureEmitter, MEDIA_TYPE_JSON, MEDIA_TYPE_MARKDOWN, MEDIA_TYPE_PLAIN, PlanningError,
-    PlanningRequest, ResolvedPlanningInvocation, StageExecutionRequest, TrustedRuntimeConfig,
-    compute_probabilistic_stage, deterministic_report, escalated, execution_stage_id,
-    failing_verdict, load_contract, pending, put_bytes, put_json, record, substitute_inputs,
+    PlanningRequest, ResolvedPlanningInvocation, StageExecutionRequest, StageRecordContent,
+    TrustedRuntimeConfig, compute_probabilistic_stage, deterministic_report, escalated,
+    execution_stage_id, failing_verdict, load_contract, pending, put_bytes, put_json, record,
+    substitute_inputs,
 };
 use artifact_store::ArtifactStore;
 use chrono::Utc;
@@ -1057,6 +1058,7 @@ async fn execute_decomposition_seed(
     request_ref: &RequestReference,
     store: &ArtifactStore,
 ) -> Result<DecompositionStageExecutionResult, PlanningError> {
+    let started_at = Utc::now();
     let mut contract = load_contract(&request.invocation.contract_root, StageName::IntakeClassify)?;
     contract.request_id = request.program.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
@@ -1110,16 +1112,18 @@ async fn execute_decomposition_seed(
         rule: format!("{}@{}", classification.rule, POLICY_VERSION),
         at: Utc::now(),
     };
-    let now = Utc::now();
     let _span = stage_span(telemetry, workflow_span, request_ref, &contract);
     let planning_record = record(
         &contract,
         deterministic_report(StageVerdict::Pass),
-        vec![program_ref, risk_ref],
-        Vec::new(),
-        Vec::new(),
-        now,
-        None,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: vec![program_ref, risk_ref],
+            defects: Vec::new(),
+            invocations: Vec::new(),
+            pre_failure: None,
+        },
     );
     Ok(DecompositionStageExecutionResult {
         record: planning_record,
@@ -1140,6 +1144,7 @@ async fn execute_architecture_stage<G: AccountedGatewayInvoker>(
     request_ref: &RequestReference,
     store: &ArtifactStore,
 ) -> Result<DecompositionStageExecutionResult, PlanningError> {
+    let started_at = Utc::now();
     let mut contract = load_contract(&request.invocation.contract_root, StageName::Architect)?;
     contract.request_id = request.program.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
@@ -1189,17 +1194,19 @@ async fn execute_architecture_stage<G: AccountedGatewayInvoker>(
         artifacts.insert(logical.clone(), output_ref.clone());
     }
     artifacts.insert(ARCHITECTURE_SPEC_ARTIFACT.to_owned(), output_ref.clone());
-    let now = Utc::now();
     let _span = stage_span(telemetry, workflow_span, request_ref, &contract);
     let defects = workflow::named_defects(&output);
     let planning_record = record(
         &contract,
         accounted.report,
-        vec![output_ref],
-        defects,
-        accounted.model_invocations,
-        now,
-        None,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: vec![output_ref],
+            defects,
+            invocations: accounted.model_invocations,
+            pre_failure: None,
+        },
     );
     Ok(DecompositionStageExecutionResult {
         record: planning_record,
@@ -1224,6 +1231,7 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
     request_ref: &RequestReference,
     store: &ArtifactStore,
 ) -> Result<DecompositionStageExecutionResult, PlanningError> {
+    let started_at = Utc::now();
     let mut contract = load_contract(&request.invocation.contract_root, StageName::Tickets)?;
     contract.request_id = request.program.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
@@ -1352,11 +1360,14 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
                 let planning_record = record(
                     &contract,
                     report,
-                    recorded,
-                    Vec::new(),
-                    all_invocations,
+                    started_at,
                     Utc::now(),
-                    None,
+                    StageRecordContent {
+                        artifacts: recorded,
+                        defects: Vec::new(),
+                        invocations: all_invocations,
+                        pre_failure: None,
+                    },
                 );
                 return Ok(DecompositionStageExecutionResult {
                     record: planning_record,
@@ -1379,11 +1390,14 @@ async fn execute_tickets_stage<G: AccountedGatewayInvoker>(
                     let planning_record = record(
                         &contract,
                         report,
-                        Vec::new(),
-                        violations.clone(),
-                        all_invocations,
+                        started_at,
                         Utc::now(),
-                        None,
+                        StageRecordContent {
+                            artifacts: Vec::new(),
+                            defects: violations.clone(),
+                            invocations: all_invocations,
+                            pre_failure: None,
+                        },
                     );
                     return Ok(DecompositionStageExecutionResult {
                         record: planning_record,
@@ -1439,7 +1453,7 @@ pub fn decomposition_failed_stage(
     contract.request_id = request.program.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
     let verdict = failing_verdict(contract.verdict_spec.kind);
-    let now = Utc::now();
+    let started_at = Utc::now();
     let pre_failure = (contract.kind == StageKind::Probabilistic
         && accounting.model_invocations.is_empty())
     .then(|| {
@@ -1460,11 +1474,14 @@ pub fn decomposition_failed_stage(
     let planning_record = record(
         &contract,
         report,
-        Vec::new(),
-        vec![detail.clone()],
-        accounting.model_invocations,
-        now,
-        pre_failure,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: Vec::new(),
+            defects: vec![detail.clone()],
+            invocations: accounting.model_invocations,
+            pre_failure,
+        },
     );
     Ok(DecompositionFailedStage {
         record: planning_record,
@@ -1485,7 +1502,7 @@ pub fn decomposition_fallback_failed_stage(
         StageName::Critique => VerdictKind::GoHold,
         _ => VerdictKind::ReportOnly,
     };
-    let now = Utc::now();
+    let started_at = Utc::now();
     DecompositionFailedStage {
         record: StageRecord {
             stage_id: Uuid::now_v7(),
@@ -1498,8 +1515,8 @@ pub fn decomposition_fallback_failed_stage(
             verdict_kind,
             verdict: failing_verdict(verdict_kind),
             defects: Some(vec![detail.clone()]),
-            started_at: now,
-            ended_at: now,
+            started_at,
+            ended_at: Utc::now(),
             attempts: 1,
             format_repairs: (!deterministic).then_some(0),
             execution_plane: None,

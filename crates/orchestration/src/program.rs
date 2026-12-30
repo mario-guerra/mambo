@@ -7,7 +7,7 @@
 
 use crate::workflow::{
     self, CaptureEmitter, MEDIA_TYPE_MARKDOWN, MEDIA_TYPE_PLAIN, PlanningError, PlanningRequest,
-    ResolvedPlanningInvocation, StageExecutionRequest, TrustedRuntimeConfig,
+    ResolvedPlanningInvocation, StageExecutionRequest, StageRecordContent, TrustedRuntimeConfig,
     compute_probabilistic_stage, deterministic_report, escalated, execution_stage_id,
     failing_verdict, load_contract, named_defects, pending, put_bytes, put_json, record,
     substitute_inputs,
@@ -444,6 +444,7 @@ async fn execute_program_intake(
     request_ref: &RequestReference,
     store: &ArtifactStore,
 ) -> Result<ProgramStageExecutionResult, PlanningError> {
+    let started_at = Utc::now();
     let mut contract = load_contract(&request.invocation.contract_root, StageName::IntakeClassify)?;
     contract.request_id = request.program.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
@@ -498,16 +499,18 @@ async fn execute_program_intake(
         rule: format!("{}@{}", classification.rule, POLICY_VERSION),
         at: Utc::now(),
     };
-    let now = Utc::now();
     let _span = stage_span(telemetry, workflow_span, request_ref, &contract);
     let planning_record = record(
         &contract,
         deterministic_report(StageVerdict::Pass),
-        vec![program_ref, risk_ref],
-        Vec::new(),
-        Vec::new(),
-        now,
-        None,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: vec![program_ref, risk_ref],
+            defects: Vec::new(),
+            invocations: Vec::new(),
+            pre_failure: None,
+        },
     );
     Ok(ProgramStageExecutionResult {
         record: ProgramStageRecord::from_planning(
@@ -533,6 +536,7 @@ async fn execute_pm_stage<G: AccountedGatewayInvoker>(
     request_ref: &RequestReference,
     store: &ArtifactStore,
 ) -> Result<ProgramStageExecutionResult, PlanningError> {
+    let started_at = Utc::now();
     let mut contract = load_pm_contract(&request.invocation.contract_root)?;
     contract.request_id = request.program.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
@@ -581,17 +585,19 @@ async fn execute_pm_stage<G: AccountedGatewayInvoker>(
     for logical in &contract.expected_outputs {
         artifacts.insert(logical.clone(), output_ref.clone());
     }
-    let now = Utc::now();
     let _span = stage_span(telemetry, workflow_span, request_ref, &contract);
     let defects = named_defects(&output);
     let planning_record = record(
         &contract,
         accounted.report,
-        vec![output_ref],
-        defects,
-        accounted.model_invocations,
-        now,
-        None,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: vec![output_ref],
+            defects,
+            invocations: accounted.model_invocations,
+            pre_failure: None,
+        },
     );
     Ok(ProgramStageExecutionResult {
         record: ProgramStageRecord::from_planning(planning_record, ProgramStageName::Pm),
@@ -610,6 +616,7 @@ async fn execute_prd_lint(
     request_ref: &RequestReference,
     store: &ArtifactStore,
 ) -> Result<ProgramStageExecutionResult, PlanningError> {
+    let started_at = Utc::now();
     let mut contract = load_prd_lint_contract(&request.invocation.contract_root)?;
     contract.request_id = request.program.id;
     contract.stage_id = execution_stage_id(contract.stage_id, request.sequence);
@@ -669,16 +676,18 @@ async fn execute_prd_lint(
             put_bytes(store, note.as_bytes(), MEDIA_TYPE_PLAIN).await?,
         );
     }
-    let now = Utc::now();
     let _span = stage_span(telemetry, workflow_span, request_ref, &contract);
     let planning_record = record(
         &contract,
         deterministic_report(verdict),
-        vec![report_ref],
-        defects,
-        Vec::new(),
-        now,
-        None,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: vec![report_ref],
+            defects,
+            invocations: Vec::new(),
+            pre_failure: None,
+        },
     );
     Ok(ProgramStageExecutionResult {
         record: ProgramStageRecord::from_planning(planning_record, ProgramStageName::PrdLint),
@@ -731,7 +740,7 @@ pub fn program_failed_stage(
         }
     };
     let verdict = failing_verdict(contract.verdict_spec.kind);
-    let now = Utc::now();
+    let started_at = Utc::now();
     let pre_failure = (contract.kind == StageKind::Probabilistic
         && accounting.model_invocations.is_empty())
     .then(|| {
@@ -752,11 +761,14 @@ pub fn program_failed_stage(
     let planning_record = record(
         &contract,
         report,
-        Vec::new(),
-        vec![detail.clone()],
-        accounting.model_invocations,
-        now,
-        pre_failure,
+        started_at,
+        Utc::now(),
+        StageRecordContent {
+            artifacts: Vec::new(),
+            defects: vec![detail.clone()],
+            invocations: accounting.model_invocations,
+            pre_failure,
+        },
     );
     Ok(ProgramFailedStage {
         record: ProgramStageRecord::from_planning(planning_record, request.name),
@@ -781,7 +793,7 @@ pub fn program_fallback_failed_stage(
         ProgramStageName::Critique => VerdictKind::GoHold,
         ProgramStageName::Pm | ProgramStageName::Revise => VerdictKind::ReportOnly,
     };
-    let now = Utc::now();
+    let started_at = Utc::now();
     ProgramFailedStage {
         record: ProgramStageRecord {
             stage_id: Uuid::now_v7(),
@@ -794,8 +806,8 @@ pub fn program_fallback_failed_stage(
             verdict_kind,
             verdict: failing_verdict(verdict_kind),
             defects: Some(vec![detail.clone()]),
-            started_at: now,
-            ended_at: now,
+            started_at,
+            ended_at: Utc::now(),
             attempts: 1,
             format_repairs: (!deterministic).then_some(0),
             execution_plane: None,
