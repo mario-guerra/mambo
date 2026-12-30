@@ -12,7 +12,9 @@ version = "routing.openrouter.v1"
 #   - Author / builder stages (product, architect, revise, tickets, pm,
 #     code, fix): deepseek/deepseek-v4.1-flash-1214
 #   - Independent evaluator stages (critique, happy-gate, review):
-#     z-ai/glm-5.3-flashx
+#     z-ai/glm-5.3-flash (49 redundant OpenRouter providers; replaced
+#     single-provider z-ai/glm-5.3-flashx after repeated HTTP 404 outages
+#     on 2026-12-30; see Gap #127)
 #
 # Price cards are set conservatively (~3x-4x OpenRouter catalog list rates as
 # of 2026-12-23) for pre-call budget admission and output clamping across
@@ -30,21 +32,21 @@ usd = 15.0
 
 [routes.critique]
 provider = "openrouter"
-model = "z-ai/glm-5.3-flashx"
+model = "z-ai/glm-5.3-flash"
 min_useful_output_tokens = 64
-input_usd_per_token = 0.0000012
-cached_input_usd_per_token = 0.0000003
-output_usd_per_token = 0.000004
-expected_case_usd = 0.03
+input_usd_per_token = 0.0000003
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.000001
+expected_case_usd = 0.015
 
 [routes.happy-gate]
 provider = "openrouter"
-model = "z-ai/glm-5.3-flashx"
+model = "z-ai/glm-5.3-flash"
 min_useful_output_tokens = 64
-input_usd_per_token = 0.0000012
-cached_input_usd_per_token = 0.0000003
-output_usd_per_token = 0.000004
-expected_case_usd = 0.03
+input_usd_per_token = 0.0000003
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.000001
+expected_case_usd = 0.015
 
 [routes.product]
 provider = "openrouter"
@@ -113,10 +115,10 @@ expected_case_usd = 0.06
 
 [routes.review]
 provider = "openrouter"
-model = "z-ai/glm-5.3-flashx"
+model = "z-ai/glm-5.3-flash"
 min_useful_output_tokens = 128
-input_usd_per_token = 0.0000012
-cached_input_usd_per_token = 0.0000003
-output_usd_per_token = 0.000004
-expected_case_usd = 0.06
+input_usd_per_token = 0.0000003
+cached_input_usd_per_token = 0.00000008
+output_usd_per_token = 0.000001
+expected_case_usd = 0.03
 
