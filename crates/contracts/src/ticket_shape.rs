@@ -40,6 +40,16 @@ pub const ACCEPTANCE_CRITERIA_FLEET_THRESHOLD: usize = 10;
 /// tickets name zero to two.
 pub const SUBSYSTEM_DENSITY_FLEET_THRESHOLD: usize = 5;
 
+/// Distinct workspace crate count (`crates/<name>/...`) at or above which
+/// the cross-crate span signal can fire (when paired with
+/// [`CROSS_CRATE_FILES_FLEET_THRESHOLD`] distinct deliverable paths).
+pub const CROSS_CRATE_COUNT_FLEET_THRESHOLD: usize = 2;
+
+/// Distinct deliverable/source path count under `Deliverable paths:` (or
+/// `crates/<name>/...` references) at or above which a multi-crate ticket
+/// triggers the cross-crate span signal.
+pub const CROSS_CRATE_FILES_FLEET_THRESHOLD: usize = 8;
+
 /// Number of fired signals at or above which they corroborate into a
 /// fleet recommendation even without the greenfield signal.
 ///
@@ -140,6 +150,17 @@ pub enum ShapeSignal {
         /// The distinct matched layer names, in vocabulary order.
         layers: Vec<&'static str>,
     },
+    /// The ticket declares deliverables spanning at least
+    /// [`CROSS_CRATE_COUNT_FLEET_THRESHOLD`] workspace crates and at least
+    /// [`CROSS_CRATE_FILES_FLEET_THRESHOLD`] distinct deliverable paths.
+    /// Multi-crate tickets of this size routinely exhaust a single `code`
+    /// session and belong in a program DAG.
+    CrossCrateSpan {
+        /// Sorted distinct workspace crate names (`crates/<name>`).
+        crates: Vec<String>,
+        /// Distinct deliverable/crate file paths counted in the ticket.
+        files: usize,
+    },
 }
 
 impl ShapeSignal {
@@ -150,6 +171,7 @@ impl ShapeSignal {
             Self::AcceptanceCriteriaCount { .. } => "acceptance-criteria-count",
             Self::GreenfieldProduct { .. } => "greenfield-product",
             Self::SubsystemDensity { .. } => "subsystem-density",
+            Self::CrossCrateSpan { .. } => "cross-crate-span",
         }
     }
 
@@ -165,6 +187,9 @@ impl ShapeSignal {
                 format!("greenfield-product:{missing_root}")
             }
             Self::SubsystemDensity { layers } => format!("subsystem-density:{}", layers.len()),
+            Self::CrossCrateSpan { crates, files } => {
+                format!("cross-crate-span:{}c-{}f", crates.len(), files)
+            }
         }
     }
 
@@ -185,6 +210,13 @@ impl ShapeSignal {
                  {SUBSYSTEM_DENSITY_FLEET_THRESHOLD})",
                 layers.len(),
                 layers.join(", ")
+            ),
+            Self::CrossCrateSpan { crates, files } => format!(
+                "{files} deliverable paths spanning {} workspace crates ({}) \
+                 (fleet threshold >= {CROSS_CRATE_COUNT_FLEET_THRESHOLD} crates and >= \
+                 {CROSS_CRATE_FILES_FLEET_THRESHOLD} paths)",
+                crates.len(),
+                crates.join(", ")
             ),
         }
     }
@@ -222,6 +254,12 @@ pub fn classify_ticket_shape(ticket_text: &str, repo: &RepoShapeFacts) -> ShapeA
     let layers = distinct_subsystem_layers(ticket_text);
     if layers.len() >= SUBSYSTEM_DENSITY_FLEET_THRESHOLD {
         signals.push(ShapeSignal::SubsystemDensity { layers });
+    }
+    let (crates, files) = deliverable_crate_span(ticket_text);
+    if crates.len() >= CROSS_CRATE_COUNT_FLEET_THRESHOLD
+        && files >= CROSS_CRATE_FILES_FLEET_THRESHOLD
+    {
+        signals.push(ShapeSignal::CrossCrateSpan { crates, files });
     }
     let recommendation = if greenfield || signals.len() >= CORROBORATING_SIGNALS_FLEET_THRESHOLD {
         ShapeRecommendation::ProgramFleet
@@ -318,6 +356,56 @@ pub fn distinct_subsystem_layers(ticket_text: &str) -> Vec<&'static str> {
         .filter(|(_, words)| words.iter().any(|word| tokens.contains(word)))
         .map(|(layer, _)| *layer)
         .collect()
+}
+
+/// Parses the ticket's `Deliverable paths:` block (if present) and extracts
+/// the sorted distinct `crates/<name>` workspace crates it touches along with
+/// the distinct deliverable path count. Returns `(Vec::new(), 0)` when no
+/// `Deliverable paths:` block is declared.
+#[must_use]
+pub fn deliverable_crate_span(ticket_text: &str) -> (Vec<String>, usize) {
+    let mut in_block = false;
+    let mut crates = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    for line in ticket_text.lines() {
+        let trimmed = line.trim();
+        if !in_block {
+            if trimmed.eq_ignore_ascii_case("Deliverable paths:") {
+                in_block = true;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !paths.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        else {
+            break;
+        };
+        let path = rest
+            .trim()
+            .trim_matches('`')
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches('`');
+        if path.is_empty() {
+            continue;
+        }
+        paths.insert(path.to_owned());
+        if let Some(after_crates) = path.strip_prefix("crates/")
+            && let Some(crate_name) = after_crates.split('/').next()
+            && !crate_name.is_empty()
+        {
+            crates.insert(crate_name.to_owned());
+        }
+    }
+    (crates.into_iter().collect(), paths.len())
 }
 
 #[cfg(test)]
@@ -469,6 +557,50 @@ mod tests {
             assessment.recommendation,
             ShapeRecommendation::SinglePipeline
         );
+    }
+
+    #[test]
+    fn cross_crate_deliverable_span_corroborates_into_program_fleet() {
+        let mut text = checklist_ticket(ACCEPTANCE_CRITERIA_FLEET_THRESHOLD);
+        text.push_str(
+            "\nDeliverable paths:\n\
+             - crates/orchestration/src/workflow.rs\n\
+             - crates/orchestration/src/decomposition.rs\n\
+             - crates/orchestration/src/program.rs\n\
+             - crates/dashboard/src/api.rs\n\
+             - crates/dashboard/src/transcript.rs\n\
+             - crates/dashboard/src/lib.rs\n\
+             - crates/dashboard/assets/workbench.js\n\
+             - crates/dashboard/tests/fidelity.rs\n",
+        );
+        let assessment = classify_ticket_shape(&text, &no_products());
+        assert_eq!(assessment.recommendation, ShapeRecommendation::ProgramFleet);
+        assert!(assessment.signals.contains(&ShapeSignal::CrossCrateSpan {
+            crates: vec!["dashboard".to_owned(), "orchestration".to_owned()],
+            files: 8,
+        }));
+    }
+
+    #[test]
+    fn single_crate_ticket_does_not_fire_cross_crate_span() {
+        let mut text = checklist_ticket(5);
+        text.push_str(
+            "\nDeliverable paths:\n\
+             - crates/dashboard/src/api.rs\n\
+             - crates/dashboard/src/lib.rs\n\
+             - crates/dashboard/src/transcript.rs\n\
+             - crates/dashboard/assets/workbench.css\n\
+             - crates/dashboard/assets/workbench.js\n\
+             - crates/dashboard/templates/workbench.html\n\
+             - crates/dashboard/tests/fidelity.rs\n\
+             - crates/dashboard/tests/source_guard.rs\n",
+        );
+        let assessment = classify_ticket_shape(&text, &no_products());
+        assert_eq!(
+            assessment.recommendation,
+            ShapeRecommendation::SinglePipeline
+        );
+        assert!(assessment.signals.is_empty());
     }
 
     // ---- calibration fixtures (gap #90 requirement) ----

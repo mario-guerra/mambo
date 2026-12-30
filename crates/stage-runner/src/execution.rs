@@ -1105,23 +1105,71 @@ const fn budget_stop_cause(stop: &BudgetStop) -> &'static str {
 /// exited non-zero. A recorded budget stop leads with its cause and the
 /// gateway consumption it served, demoting the agent exit and the stderr
 /// tail to clearly labeled trailing context; a failure with no budget stop
-/// keeps today's exit-led message byte-for-byte.
+/// keeps today's exit-led message byte-for-byte unless stderr is empty or
+/// consists only of Claude Code's startup `unrecognized_model` warning, in
+/// which case any real terminal result/error line from stdout is appended.
 fn agent_failure_detail(
     budget_stop: Option<&BudgetStop>,
     requests_served: u64,
     exit_code: Option<i32>,
+    stdout: &[u8],
     stderr: &[u8],
 ) -> String {
     let exit = exit_code.map_or_else(|| "signal".to_owned(), |code| code.to_string());
+    let stderr_summary = stderr_tail(stderr);
+    let stdout_diag = if stderr_is_only_model_warning(&stderr_summary) {
+        stdout_error_tail(stdout)
+    } else {
+        None
+    };
+    let tail_with_stdout = match stdout_diag {
+        Some(diag) if stderr_summary.is_empty() => format!("stdout tail: {diag}"),
+        Some(diag) => format!("{stderr_summary}; stdout tail: {diag}"),
+        None => stderr_summary,
+    };
     match budget_stop {
         Some(stop) => format!(
             "{} after {requests_served} gateway request(s); agent exit {exit}; \
-             stderr tail: {}",
+             stderr tail: {tail_with_stdout}",
             budget_stop_cause(stop),
-            stderr_tail(stderr)
         ),
-        None => format!("agent exited with {exit}: {}", stderr_tail(stderr)),
+        None => format!("agent exited with {exit}: {tail_with_stdout}"),
     }
+}
+
+fn stderr_is_only_model_warning(stderr_summary: &str) -> bool {
+    let trimmed = stderr_summary.trim();
+    trimmed.is_empty() || trimmed.contains("[claude-code:unrecognized_model]")
+}
+
+fn stdout_error_tail(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let meaningful: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.contains("\"subtype\":\"thinking_tokens\"")
+                && !line.contains("\"subtype\": \"thinking_tokens\"")
+        })
+        .collect();
+    if let Some(result_line) = meaningful.iter().rev().find(|line| {
+        (line.contains("\"type\":\"result\"") || line.contains("\"type\": \"result\""))
+            || (line.contains("\"is_error\":true") || line.contains("\"is_error\": true"))
+            || line.contains("\"type\":\"error\"")
+            || line.contains("\"type\": \"error\"")
+    }) {
+        return Some(truncate_diag(result_line, 400));
+    }
+    meaningful.last().map(|line| truncate_diag(line, 400))
+}
+
+fn truncate_diag(s: &str, max_chars: usize) -> String {
+    let mut out: String = s.chars().take(max_chars).collect();
+    if s.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
 }
 
 fn stderr_tail(stderr: &[u8]) -> String {
@@ -1850,8 +1898,13 @@ fn execute(
             .revocation
             .as_ref()
             .map_or(0, |stop| stop.requests_served);
-        let mut detail =
-            agent_failure_detail(budget_stop.as_ref(), requests_served, exit_code, &stderr);
+        let mut detail = agent_failure_detail(
+            budget_stop.as_ref(),
+            requests_served,
+            exit_code,
+            &stdout,
+            &stderr,
+        );
         let taxonomy = budget_stop.map_or(FailureTaxonomy::Substantive, budget_taxonomy);
         // MAMBO-6-04: a budget stop preserves the workspace WIP as a
         // marked checkpoint commit; the escalation detail carries the
@@ -3352,5 +3405,35 @@ impl FacadeAccess for GatewayFacadeAccess<'_> {
 
     fn drain_events(&mut self) -> Vec<FacadeEvent> {
         self.handle.take_events()
+    }
+}
+
+#[cfg(test)]
+mod failure_detail_tests {
+    use super::*;
+
+    #[test]
+    fn agent_failure_detail_appends_stdout_result_when_stderr_is_only_model_warning() {
+        let stderr = b"[claude-code:unrecognized_model] {\"model\":\"deepseek/deepseek-v4.1-flash-1214\",\"query_source\":\"sdk\"}\n";
+        let stdout = concat!(
+            "{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"estimated_tokens\":100}\n",
+            "{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"num_turns\":244}\n",
+        )
+        .as_bytes();
+        let detail = agent_failure_detail(None, 244, Some(1), stdout, stderr);
+        assert!(detail.contains("agent exited with 1:"));
+        assert!(detail.contains("error_max_turns"));
+        assert!(!detail.contains("thinking_tokens"));
+    }
+
+    #[test]
+    fn agent_failure_detail_preserves_normal_stderr_verbatim() {
+        let stderr = b"fatal: syntax error in workspace";
+        let stdout = b"{\"type\":\"assistant\",\"text\":\"hello\"}";
+        let detail = agent_failure_detail(None, 3, Some(1), stdout, stderr);
+        assert_eq!(
+            detail,
+            "agent exited with 1: fatal: syntax error in workspace"
+        );
     }
 }

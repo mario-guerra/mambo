@@ -307,6 +307,13 @@ pub fn decomposition_instruction(
          final integration ticket MUST register `test:e2e` in \
          `config/test-commands.v2.toml` (and declare `config/test-commands.v2.toml` \
          in `Deliverable paths:`).\n\
+         - TICKET BLAST-RADIUS CEILING: keep every emitted member ticket focused \
+         so a single execution container can implement and verify it in one pass: \
+         NEVER bundle more than 1 workspace crate (`crates/<name>/`) or more than \
+         5 substantial existing source files into one ticket when they represent \
+         distinct layers (e.g., orchestration producer changes, dashboard backend \
+         API, and dashboard frontend assets MUST be separate DAG tickets with \
+         explicit dependency edges rather than one oversized ticket).\n\
          - CONTRACT-FIRST FAN-OUT: whenever the program DAG fans out into two or \
          more parallel lanes, their common upstream foundation ticket MUST commit \
          every cross-lane type, closed enum, API request/response envelope, error \

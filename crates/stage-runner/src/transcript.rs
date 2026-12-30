@@ -234,7 +234,11 @@ impl TailState {
             return;
         }
         let text = String::from_utf8_lossy(raw);
-        let line = self.redactor.redact(text.trim_end_matches(['\r', '\n']));
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if is_ephemeral_telemetry_line(trimmed) {
+            return;
+        }
+        let line = self.redactor.redact(trimmed);
         // Count the joining newline so the budget bounds the stored bytes.
         let line_bytes = line.len() + 1;
         if self.persisted_bytes + self.pending_bytes + line_bytes > TRANSCRIPT_CAP_BYTES {
@@ -292,6 +296,24 @@ impl TailState {
             self.flush();
         }
     }
+}
+
+/// Returns `true` for high-frequency per-token telemetry ticks (such as
+/// Claude Code's `{"type":"system","subtype":"thinking_tokens",...}` lines)
+/// that add no operator signal and otherwise exhaust the 8 MiB per-stage
+/// observability cap during long coding sessions. The raw evidence stdout
+/// pipe is untouched; only the `stage_transcripts` observability tail skips
+/// these lines.
+fn is_ephemeral_telemetry_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let has_system =
+        trimmed.contains("\"type\":\"system\"") || trimmed.contains("\"type\": \"system\"");
+    let has_thinking_tokens = trimmed.contains("\"subtype\":\"thinking_tokens\"")
+        || trimmed.contains("\"subtype\": \"thinking_tokens\"");
+    has_system && has_thinking_tokens
 }
 
 /// Drains `source` to completion on a helper thread, returning the raw
@@ -754,5 +776,36 @@ mod tests {
                 .is_some_and(|detail| detail.contains("write failed")),
             "the first failure latched the degradation slot"
         );
+    }
+
+    #[test]
+    fn ephemeral_thinking_tokens_lines_are_omitted_from_tail_but_preserved_in_raw_pipe() {
+        let sink = Recorder::default();
+        let tail = TranscriptTail::new(Box::new(sink.clone()), TranscriptRedactor::new(Vec::new()));
+        let input = concat!(
+            "{\"type\":\"system\",\"subtype\":\"thinking_tokens\",\"estimated_tokens\":42}\n",
+            "{\"type\":\"assistant\",\"message\":\"editing workflow.rs\"}\n",
+            "{\"type\":\"system\", \"subtype\": \"thinking_tokens\", \"estimated_tokens\": 88}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\"}\n",
+        );
+        let raw = drain_with_tail(input.as_bytes(), Some(tail))
+            .join()
+            .expect("drain thread joins");
+        assert_eq!(
+            raw,
+            input.as_bytes(),
+            "evidence stdout pipe stays byte-identical"
+        );
+        let combined: String = chunks_of(&sink)
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !combined.contains("thinking_tokens"),
+            "per-token thinking telemetry must not consume stage_transcripts budget"
+        );
+        assert!(combined.contains("editing workflow.rs"));
+        assert!(combined.contains("\"subtype\":\"success\""));
     }
 }
