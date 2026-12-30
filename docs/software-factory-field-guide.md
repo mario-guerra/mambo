@@ -997,6 +997,33 @@ reason in the LLM — polling inside an agent loop is pure token burn.*
     local loopback fake provider server; and (d) register `test:e2e` in
     `config/test-commands.v2.toml` so the deterministic `test` stage runs
     it before merge.
+24. **Plan a purpose-built headless agent harness (`mambo-agent`) instead
+    of relying long-term on interactive coding CLIs.** Baking full
+    interactive CLIs (`claude` and `codex`) into Plane A sandboxes gets
+    the factory off the ground fast, but creates structural mismatch once
+    the factory enforces its own isolation (pinned Linux containers,
+    egress proxy allowlists, single-stage gateway lease tokens, and
+    deterministic post-stage guards). We disable their permissions
+    (`--dangerously-skip-permissions`), persistence, telemetry, and model
+    routing — yet still inherit every upstream wire and telemetry quirk:
+    pinned Codex broke on OpenRouter's `/v1/responses` (`additional_tools`
+    HTTP 400), Claude Code flooded `stage_transcripts` to the `8 MiB` cap
+    with 945 chunks of spinner-only `thinking_tokens` ticks, its startup
+    `[claude-code:unrecognized_model]` warning masked real non-zero exit
+    causes, and proprietary third-party binaries cannot be legally
+    redistributed in an external container product. The boring, durable
+    replacement is a small Rust binary (`mambo-agent`) speaking plain
+    OpenAI Chat Completions (`/v1/chat/completions`) to MAMBO's gateway
+    and emitting clean typed JSONL events — **provided** it explicitly
+    preserves the three capabilities that make interactive harnesses
+    effective on large repositories: (a) byte-stable prompt-prefix and
+    cache-breakpoint layout (on `7aa7f0e6`, a 99.4% prompt-cache hit rate
+    kept 244 calls / 84.6M input tokens to $0.92), (b) automatic mid-run
+    context compaction before context-window exhaustion, and (c) bounded
+    tool output truncation plus exact search/edit ergonomics. Keep the
+    `Harness` adapter pluggable (`config/harness.*.toml`) so `mambo-agent`
+    can be A/B benchmarked against `claude` on identical tickets before
+    retiring external CLIs (tracked as `docs/epics/MAMBO-E-06-mambo-agent-harness.md`).
 
 ---
 
