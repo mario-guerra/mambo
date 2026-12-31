@@ -1551,3 +1551,29 @@ away completed `code` stages.
 **Enterprise lesson:** never spend quality-retry budgets on upstream transport
 outages, and never throw away 15 minutes of verified code generation because a
 single model endpoint returned 404.
+
+## Gap #130 — Unbounded stage turn/cost caps and missing harness doom-loop breaker (2026-12-31)
+
+**Status:** Mitigated in `contracts/stages/{review,code,fix}.v0.json`; structural doom-loop breaker scoped in `MAMBO-E-06`.
+
+**Observed:** During `MAMBO-4757-01` Slice 2 (`611f0cb3`), `review` #1 on
+`z-ai/glm-5.3-flash` hallucinated a `mcp_` prefix on a test filename, got empty
+`grep` output, and repeated the same `cd /workspace; ls crates/mcp-operator/tests/`
+command **184 times** — spinning for **399 turns**, **19m 33s**, and **$1.52**
+(24× the cost of `code`, which took 96 calls / $0.064). Nothing stopped it
+because `contracts/stages/review.v0.json` carried `max_agent_turns: 10000`,
+`cost_usd: 10.0`, and `wall_time_seconds: 2700`, and black-box `claude` CLI has
+no tool-repetition circuit breaker.
+
+**Fix direction:**
+- **Landed now:** tightened `contracts/stages/review.v0.json` (`max_agent_turns: 80`,
+  `cost_usd: 0.75`, `wall_time_seconds: 900`), `code.v0.json` (`250` turns,
+  `$3.0`, `2700s`), and `fix.v0.json` (`150` turns, `$2.0`, `1800s`), and
+  synced `crates/stage-runner/tests/execution_runner.rs`.
+- **Structural (`MAMBO-E-06`):** build a sliding-window doom-loop circuit
+  breaker directly into `mambo-agent` (nudge at 5 repeats in 10 turns; abort
+  with typed `doom_loop` event at 8 repeats).
+
+**Enterprise lesson:** a 10,000-turn budget on a read-only review stage is not
+generosity — it is an uncapped burn rate when an open-weight model enters a
+tool-call loop.
