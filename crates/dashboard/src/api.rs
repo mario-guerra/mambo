@@ -15,6 +15,8 @@
 //!      transcript tail for inline drawer inspection.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Component, Path as StdPath, PathBuf};
 
 use artifact_store::ArtifactStore;
 use axum::Json;
@@ -42,13 +44,35 @@ use crate::transcript;
 /// Staleness threshold matching `board::STUCK_AFTER_SECONDS`.
 const STUCK_AFTER_SECONDS: i64 = 1800;
 
-/// Default orphan threshold (MAMBO-8163-02): 90 minutes, strictly above
-/// the 4500-second stage wall-time ceiling. An unclosed stage older than
-/// this has no live signal and is classified `orphaned`.
-const DEFAULT_ORPHAN_THRESHOLD_SECS: i64 = 5400;
+/// Default mounted routing table when `MAMBO_ROUTING_TABLE_PATH` is unset
+/// or blank (MAMBO-8163-02).
+const DEFAULT_ROUTING_PATH: &str = "config/routing.v2.toml";
 
-/// Environment override for the orphan threshold, in seconds.
-const ORPHAN_THRESHOLD_ENV: &str = "MAMBO_DASHBOARD_ORPHAN_SECONDS";
+/// Ceiling configuration read cap: 64 KiB via `Read::take`. The shipped
+/// `config/routing.v2.toml` is 11,641 bytes, leaving ~54 KiB headroom.
+const MAX_CEILING_READ_BYTES: u64 = 64 * 1024;
+
+/// Config root env naming the mounted `config/` tree.
+const CONFIG_ROOT_ENV: &str = "MAMBO_DASHBOARD_CONFIG_ROOT";
+
+/// Routing table path env, relative to the config root.
+const ROUTING_TABLE_PATH_ENV: &str = "MAMBO_ROUTING_TABLE_PATH";
+
+/// Maximum character width of one operator-facing summary line.
+const SUMMARY_MAX_CHARS: usize = 140;
+
+/// Capability probe for the model-gateway daily spend ledger, issued
+/// before the daily-spend query so a missing table never fails the rest
+/// of `/api/overview` (MAMBO-8163-02).
+const DAILY_SPEND_CAPABILITY_SQL: &str = "SELECT (pg_catalog.to_regclass('public.model_gateway_daily_spend') IS NOT NULL) AS has_daily_spend";
+
+/// Today's UTC-midnight-safe daily spend roll-up (MAMBO-8163-02). The
+/// date predicate stays in SQL so application-side clock arithmetic can
+/// never misattribute spend across midnight.
+const DAILY_SPEND_TODAY_SQL: &str = "SELECT COALESCE(SUM(attributed_usd), 0)::float8 AS attributed_usd, \
+     COALESCE(SUM(reserved_usd), 0)::float8 AS reserved_usd \
+     FROM model_gateway_daily_spend \
+     WHERE day = (NOW() AT TIME ZONE 'UTC')::date";
 
 /// Batched newest evidence instant per chain.
 const EVIDENCE_NEWEST_SQL: &str = "SELECT request_id::text AS request_id, \
@@ -76,11 +100,24 @@ pub(crate) struct OverviewResponse {
     generated_at: String,
     counts: OverviewCounts,
     total_spend_usd: f64,
+    spend: OverviewSpendDto,
     running_now: Vec<RunningNowDto>,
     needs_move: Vec<ActionItemDto>,
     paused_items: Vec<ActionItemDto>,
     programs: Vec<ProgramEntryDto>,
     standalone: Vec<StandaloneEntryDto>,
+}
+
+/// The daily-spend fields of `/api/overview` (MAMBO-8163-02). Database
+/// spend fields are `null` when the daily-spend ledger is unavailable,
+/// never fabricated as `0`; the ceiling is parsed independently from the
+/// mounted routing table, so a missing table never hides it.
+#[derive(Debug, Serialize)]
+pub(crate) struct OverviewSpendDto {
+    today_attributed_usd: Option<f64>,
+    today_reserved_usd: Option<f64>,
+    all_time_usd: Option<f64>,
+    daily_ceiling_usd: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -686,30 +723,12 @@ fn waiting_details(
     }
 }
 
-/// Reads the orphan threshold from the environment, falling back to
-/// [`DEFAULT_ORPHAN_THRESHOLD_SECS`] for unset, blank, invalid, or
-/// non-positive values.
-fn orphan_threshold_secs() -> i64 {
-    let raw = std::env::var(ORPHAN_THRESHOLD_ENV).ok();
-    parse_orphan_threshold_secs(raw.as_deref())
-}
-
-/// Pure parser for the `MAMBO_DASHBOARD_ORPHAN_SECONDS` override.
-fn parse_orphan_threshold_secs(raw: Option<&str>) -> i64 {
-    raw.and_then(|value| value.trim().parse::<i64>().ok())
-        .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_ORPHAN_THRESHOLD_SECS)
-}
-
-/// Liveness classification of an unclosed stage operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StageLiveness {
-    /// The newest signal is within the configured orphan threshold.
-    Live,
-    /// The unclosed stage has been silent past the configured threshold.
-    Orphaned,
-    /// No unclosed stage operation exists for the run.
-    Inactive,
+/// Reads the orphan threshold from the environment; the pure parser and
+/// default live in `heartbeat` so the handler layer carries only this thin
+/// `std::env::var` wrapper.
+fn orphan_threshold_secs() -> u64 {
+    let raw = std::env::var(heartbeat::ORPHAN_THRESHOLD_ENV).ok();
+    heartbeat::orphan_threshold_secs(raw.as_deref())
 }
 
 /// The newest heartbeat row for a run, by `last_recorded_at`.
@@ -722,51 +741,40 @@ fn unclosed_operation(ops: Option<&Vec<StageOperation>>) -> Option<&StageOperati
     ops.and_then(|list| list.iter().rev().find(|op| !op.completed))
 }
 
-/// `last_signal = max(op.dispatched_at, newest_beat.last_recorded_at)`.
-/// Zero-call `Starting` stages stay live through `dispatched_at`.
-fn last_signal_for_open_stage(
-    op: &StageOperation,
-    newest_beat: Option<&StageHeartbeat>,
-) -> DateTime<Utc> {
-    newest_beat.map_or(op.dispatched_at, |beat| {
-        op.dispatched_at.max(beat.last_recorded_at)
-    })
-}
-
-/// Classifies one unclosed stage: live while `(now - last_signal)` is
-/// within the threshold, orphaned once it strictly exceeds it.
+/// Classifies one unclosed stage through the pure liveness seam:
+/// `last_signal = max(dispatched_at, newest_beat.last_recorded_at)`, live
+/// iff `now - last_signal <= orphan_threshold_secs`. Zero-call `Starting`
+/// stages stay live through `dispatched_at`.
 fn classify_open_stage(
     op: &StageOperation,
     newest_beat: Option<&StageHeartbeat>,
     now: DateTime<Utc>,
-    orphan_threshold_secs: i64,
-) -> StageLiveness {
-    let last_signal = last_signal_for_open_stage(op, newest_beat);
-    if (now - last_signal).num_seconds() <= orphan_threshold_secs {
-        StageLiveness::Live
-    } else {
-        StageLiveness::Orphaned
-    }
+    orphan_threshold_secs: u64,
+) -> heartbeat::Liveness {
+    let last_signal = heartbeat::compute_last_signal(
+        Some(op.dispatched_at),
+        newest_beat.map(|beat| beat.last_recorded_at),
+    );
+    heartbeat::classify_liveness(last_signal, now, orphan_threshold_secs)
 }
 
-/// Liveness classification for a run's unclosed stage (if any).
+/// Liveness classification for a run's unclosed stage (if any): `None`
+/// when no stage operation is open.
 fn open_stage_liveness(
     ops: Option<&Vec<StageOperation>>,
     beats: Option<&Vec<StageHeartbeat>>,
     now: DateTime<Utc>,
-    orphan_threshold_secs: i64,
-) -> StageLiveness {
-    match unclosed_operation(ops) {
-        Some(op) => classify_open_stage(op, newest_heartbeat(beats), now, orphan_threshold_secs),
-        None => StageLiveness::Inactive,
-    }
+    orphan_threshold_secs: u64,
+) -> Option<heartbeat::Liveness> {
+    unclosed_operation(ops)
+        .map(|op| classify_open_stage(op, newest_heartbeat(beats), now, orphan_threshold_secs))
 }
 
 fn build_live_stage(
     ops: Option<&Vec<StageOperation>>,
     beats: Option<&Vec<StageHeartbeat>>,
     now: DateTime<Utc>,
-    orphan_threshold_secs: i64,
+    orphan_threshold_secs: u64,
 ) -> Option<LiveStageDto> {
     // Prefer an open stage operation; otherwise fall back to the newest heartbeat
     // if it occurred recently (within 15 minutes).
@@ -775,7 +783,7 @@ fn build_live_stage(
 
     if let Some(op) = open_op {
         if classify_open_stage(op, newest_beat, now, orphan_threshold_secs)
-            == StageLiveness::Orphaned
+            == heartbeat::Liveness::Orphaned
         {
             return None;
         }
@@ -824,6 +832,222 @@ fn build_live_stage(
     }
 
     None
+}
+
+// ---------------------------------------------------------------------------
+// MAMBO-8163-02 pure helper seams (ceiling, summary, duration, spend probe)
+// ---------------------------------------------------------------------------
+
+/// Collapses arbitrary text to one line of at most
+/// [`SUMMARY_MAX_CHARS`] characters, truncated on a UTF-8 character
+/// boundary. Used for operator-facing one-line summaries.
+fn truncate_summary(s: &str) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = collapsed.chars().take(SUMMARY_MAX_CHARS).collect();
+    truncated.trim_end().to_owned()
+}
+
+/// Strips a TOML trailing `#` comment outside quoted strings.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (index, ch) in line.char_indices() {
+        match ch {
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Strips one pair of matching optional TOML quotes from a value.
+fn unquote_toml_value(value: &str) -> &str {
+    let trimmed = value.trim();
+    for quote in ['"', '\''] {
+        if trimmed.len() >= 2 && trimmed.starts_with(quote) && trimmed.ends_with(quote) {
+            return &trimmed[1..trimmed.len() - 1];
+        }
+    }
+    trimmed
+}
+
+/// Whether a comment-stripped, trimmed TOML line opens the
+/// `[daily_ceiling]` table.
+fn is_daily_ceiling_header(line: &str) -> bool {
+    line.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|inner| inner.trim() == "daily_ceiling")
+}
+
+/// Parses `[daily_ceiling]` → first `usd = <value>` before the next `[`
+/// table with a zero-dependency stdlib reader (MAMBO-8163-02). Trailing
+/// comments and optional quotes are stripped; non-finite and negative
+/// values are rejected, while `usd = 0` is `Some(0.0)` (distinct from an
+/// absent or malformed value).
+fn parse_daily_ceiling_usd(toml_text: &str) -> Option<f64> {
+    let mut in_section = false;
+    for raw_line in toml_text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if in_section {
+                return None;
+            }
+            in_section = is_daily_ceiling_header(line);
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "usd" {
+            continue;
+        }
+        let parsed = unquote_toml_value(value).parse::<f64>().ok()?;
+        if !parsed.is_finite() || parsed < 0.0 {
+            return None;
+        }
+        return Some(if parsed == 0.0 { 0.0 } else { parsed });
+    }
+    None
+}
+
+/// Resolves `MAMBO_ROUTING_TABLE_PATH`: blank or unset falls back to
+/// `config/routing.v2.toml`; the returned path is never empty.
+fn resolve_routing_path(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| DEFAULT_ROUTING_PATH.to_owned(), str::to_owned)
+}
+
+/// Reads `[daily_ceiling].usd` from `<root>/<routing_path>` with a
+/// bounded 64 KiB `Read::take`, requiring UTF-8. Rejects absolute paths
+/// and `..` components; any I/O, UTF-8, or parse failure degrades to
+/// `None`.
+fn load_daily_ceiling(root: &StdPath, routing_path: &str) -> Option<f64> {
+    let relative = StdPath::new(routing_path);
+    if relative.as_os_str().is_empty()
+        || relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let file = std::fs::File::open(root.join(relative)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CEILING_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    parse_daily_ceiling_usd(&text)
+}
+
+/// Thin handler-layer env wrapper for the configured ceiling.
+fn configured_daily_ceiling() -> Option<f64> {
+    let root: PathBuf = std::env::var(CONFIG_ROOT_ENV)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from("."), PathBuf::from);
+    let routing_raw = std::env::var(ROUTING_TABLE_PATH_ENV).ok();
+    let routing_path = resolve_routing_path(routing_raw.as_deref());
+    load_daily_ceiling(&root, &routing_path)
+}
+
+/// Stage duration in whole seconds (MAMBO-8163-02). A positive direct
+/// delta wins; historical records whose `ended_at == started_at` fall
+/// back to the positive inter-stage delta to `next_started_at`; anything
+/// else (equal with no positive successor, negative, absent) is `None`
+/// and never negative.
+fn stage_duration(
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    next_started_at: Option<DateTime<Utc>>,
+) -> Option<i64> {
+    let direct = (ended_at - started_at).num_seconds();
+    if direct > 0 {
+        return Some(direct);
+    }
+    if ended_at != started_at {
+        return None;
+    }
+    let next = next_started_at?;
+    let inter = (next - ended_at).num_seconds();
+    (inter > 0).then_some(inter)
+}
+
+/// The daily-spend probe result (MAMBO-8163-02): `Available` carries the
+/// UTC-day attributed/reserved sums and the all-time total; `Unavailable`
+/// means the ledger table is absent, unreadable, or the query failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SpendProbe {
+    Available {
+        today_attributed_usd: f64,
+        today_reserved_usd: f64,
+        all_time_usd: f64,
+    },
+    Unavailable,
+}
+
+/// Capability-gated daily-spend probe. The capability check runs before
+/// the daily query; any failure degrades to `Unavailable` so the rest of
+/// `/api/overview` still serves.
+async fn probe_daily_spend(pool: &PgPool, all_time_usd: f64) -> SpendProbe {
+    let available = match sqlx::query(DAILY_SPEND_CAPABILITY_SQL)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(row) => row.try_get::<bool, _>("has_daily_spend").unwrap_or(false),
+        Err(_) => return SpendProbe::Unavailable,
+    };
+    if !available {
+        return SpendProbe::Unavailable;
+    }
+    let row = match sqlx::query(DAILY_SPEND_TODAY_SQL).fetch_one(pool).await {
+        Ok(row) => row,
+        Err(_) => return SpendProbe::Unavailable,
+    };
+    match (
+        row.try_get::<f64, _>("attributed_usd"),
+        row.try_get::<f64, _>("reserved_usd"),
+    ) {
+        (Ok(today_attributed_usd), Ok(today_reserved_usd)) => SpendProbe::Available {
+            today_attributed_usd,
+            today_reserved_usd,
+            all_time_usd,
+        },
+        _ => SpendProbe::Unavailable,
+    }
+}
+
+/// Maps a [`SpendProbe`] onto the wire DTO; unavailable DB values stay
+/// `null` while the independently parsed ceiling is always reported.
+fn spend_dto(probe: SpendProbe, daily_ceiling_usd: Option<f64>) -> OverviewSpendDto {
+    match probe {
+        SpendProbe::Available {
+            today_attributed_usd,
+            today_reserved_usd,
+            all_time_usd,
+        } => OverviewSpendDto {
+            today_attributed_usd: Some(today_attributed_usd),
+            today_reserved_usd: Some(today_reserved_usd),
+            all_time_usd: Some(all_time_usd),
+            daily_ceiling_usd,
+        },
+        SpendProbe::Unavailable => OverviewSpendDto {
+            today_attributed_usd: None,
+            today_reserved_usd: None,
+            all_time_usd: None,
+            daily_ceiling_usd,
+        },
+    }
 }
 
 /// The live run-status vocabulary the overview reasons over (MAMBO-8163-02
@@ -949,13 +1173,14 @@ fn build_stage_pills(
     let mut seen = HashSet::new();
 
     if let Some(stage_list) = facts {
-        for fact in stage_list {
+        for (index, fact) in stage_list.iter().enumerate() {
             let status = match fact.verdict.to_lowercase().as_str() {
                 "pass" | "accepted" | "clean" | "ok" | "go" => "pass",
                 "fail" | "rejected" | "escalated" | "no_go" | "blocked" => "fail",
                 _ => "pass",
             };
-            let dur = (fact.ended_at - fact.started_at).num_seconds().max(0);
+            let next_started_at = stage_list.get(index + 1).map(|next| next.started_at);
+            let dur = stage_duration(fact.started_at, fact.ended_at, next_started_at).unwrap_or(0);
             seen.insert(fact.name.clone());
             pills.push(StagePillDto {
                 name: fact.name.clone(),
@@ -2057,7 +2282,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
     let mut orphaned_ids: HashSet<String> = HashSet::new();
     for (id, ops) in &stage_ops {
         if open_stage_liveness(Some(ops), heartbeats.get(id), now, orphan_threshold)
-            == StageLiveness::Orphaned
+            == Some(heartbeat::Liveness::Orphaned)
         {
             orphaned_ids.insert(id.clone());
         }
@@ -2070,6 +2295,8 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         .spend()
         .await
         .map_or(0.0, |report| report.total.cost_usd);
+    let daily_ceiling_usd = configured_daily_ceiling();
+    let spend_probe = probe_daily_spend(&state.pool, total_spend_usd).await;
 
     // MAMBO-4755-01: each standalone plan's ordered slices, read once from
     // its `tickets` stage artifact through the existing read-only CAS path
@@ -2197,7 +2424,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             prog_spent = b.spent_usd;
             envelope_budget = b.envelope_budget_usd;
             paused = b.paused;
-            purpose = b.purpose.clone();
+            purpose = truncate_summary(&b.purpose);
 
             for row in &b.rows {
                 let live = if row.position.is_machine_running() {
@@ -2394,7 +2621,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             heartbeats.get(&s.request_id),
             now,
             orphan_threshold,
-        ) == StageLiveness::Orphaned;
+        ) == Some(heartbeat::Liveness::Orphaned);
         let mut live_stage = plan_live_stage.clone();
         let mut any_child_live = false;
         let child_facts: Vec<SliceChildFacts> = children
@@ -2411,7 +2638,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                     heartbeats.get(&child.request_id),
                     now,
                     orphan_threshold,
-                ) == StageLiveness::Orphaned;
+                ) == Some(heartbeat::Liveness::Orphaned);
                 any_child_live = any_child_live
                     || (child.queue == Queue::InFlight && !child_orphaned)
                     || live.is_some();
@@ -2529,6 +2756,7 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         generated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
         counts: model.counts,
         total_spend_usd,
+        spend: spend_dto(spend_probe, daily_ceiling_usd),
         running_now: model.running_now,
         needs_move: model.needs_move,
         paused_items: model.paused_items,
@@ -2828,7 +3056,7 @@ pub(crate) async fn program_detail_json(
         generated_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
         program_id,
         ticket_name: ticket_display_name(&prog_summary.ticket_path),
-        purpose: board.purpose,
+        purpose: truncate_summary(&board.purpose),
         status,
         status_label,
         paused: board.paused,
@@ -2904,7 +3132,7 @@ pub(crate) async fn run_inspector_json(
     let mut escalation: Option<EscalationDto> = None;
     let mut timeline: Vec<TimelineEventDto> = Vec::new();
 
-    for event in &detail.events {
+    for (event_index, event) in detail.events.iter().enumerate() {
         match event {
             TimelineEvent::Stage {
                 at,
@@ -2920,7 +3148,14 @@ pub(crate) async fn run_inspector_json(
                 ..
             } => {
                 seen_stage_ids.insert(stage_id.clone());
-                let dur_s = (*ended_at - *started_at).num_seconds().max(0);
+                let next_started_at =
+                    detail.events[event_index + 1..]
+                        .iter()
+                        .find_map(|next| match next {
+                            TimelineEvent::Stage { started_at, .. } => Some(*started_at),
+                            _ => None,
+                        });
+                let dur_s = stage_duration(*started_at, *ended_at, next_started_at);
                 let beat = beat_by_stage_id.get(stage_id.as_str()).copied();
                 let tx = tx_by_stage_id.get(stage_id.as_str()).copied();
                 let status = match verdict.to_lowercase().as_str() {
@@ -2935,7 +3170,7 @@ pub(crate) async fn run_inspector_json(
                     attempt: i64::try_from(*attempts).unwrap_or(1),
                     status: status.to_owned(),
                     verdict: Some(verdict.clone()),
-                    duration: format_duration_secs(dur_s),
+                    duration: dur_s.map_or_else(|| "—".to_owned(), format_duration_secs),
                     calls: spend
                         .as_ref()
                         .map_or_else(|| beat.map_or(0, |b| b.calls), |sp| sp.invocations),
@@ -2967,7 +3202,10 @@ pub(crate) async fn run_inspector_json(
                     kind: "stage".to_owned(),
                     recorded_at: at.to_rfc3339_opts(SecondsFormat::Secs, true),
                     age: relative_age(now, *at),
-                    summary: format!("{name} → {verdict} ({})", format_duration_secs(dur_s)),
+                    summary: format!(
+                        "{name} → {verdict} ({})",
+                        dur_s.map_or_else(|| "—".to_owned(), format_duration_secs)
+                    ),
                 });
             }
             TimelineEvent::Approval {
@@ -4074,19 +4312,20 @@ mod tests {
 
     #[test]
     fn orphan_threshold_parsing_defaults_and_overrides() {
-        assert_eq!(parse_orphan_threshold_secs(None), 5400);
-        assert_eq!(parse_orphan_threshold_secs(Some("")), 5400);
-        assert_eq!(parse_orphan_threshold_secs(Some("   ")), 5400);
-        assert_eq!(parse_orphan_threshold_secs(Some("not-a-number")), 5400);
-        assert_eq!(parse_orphan_threshold_secs(Some("0")), 5400);
-        assert_eq!(parse_orphan_threshold_secs(Some("-30")), 5400);
-        assert_eq!(parse_orphan_threshold_secs(Some(" 600 ")), 600);
+        assert_eq!(heartbeat::orphan_threshold_secs(None), 5400);
+        assert_eq!(heartbeat::orphan_threshold_secs(Some("")), 5400);
+        assert_eq!(heartbeat::orphan_threshold_secs(Some("   ")), 5400);
+        assert_eq!(heartbeat::orphan_threshold_secs(Some("not-a-number")), 5400);
+        assert_eq!(heartbeat::orphan_threshold_secs(Some("0")), 5400);
+        assert_eq!(heartbeat::orphan_threshold_secs(Some("-30")), 5400);
+        assert_eq!(heartbeat::orphan_threshold_secs(Some(" 600 ")), 600);
     }
 
     #[test]
     fn liveness_uses_last_signal_and_orphan_threshold() {
         let now = at(1_000_000);
-        let threshold = DEFAULT_ORPHAN_THRESHOLD_SECS;
+        let threshold = heartbeat::DEFAULT_ORPHAN_THRESHOLD_SECS;
+        let threshold_secs = i64::try_from(threshold).expect("threshold fits i64");
 
         // Zero-call Starting stage: dispatched 10s ago, no heartbeat yet.
         let starting = vec![operation(
@@ -4096,7 +4335,7 @@ mod tests {
         )];
         assert_eq!(
             open_stage_liveness(Some(&starting), None, now, threshold),
-            StageLiveness::Live
+            Some(heartbeat::Liveness::Live)
         );
         let live = build_live_stage(Some(&starting), None, now, threshold)
             .expect("zero-call starting stage remains live");
@@ -4111,23 +4350,23 @@ mod tests {
         assert!(build_live_stage(Some(&seventy_five), None, now, threshold).is_some());
         let boundary = vec![operation(
             "code",
-            now - chrono::Duration::seconds(threshold),
+            now - chrono::Duration::seconds(threshold_secs),
             false,
         )];
         assert_eq!(
             open_stage_liveness(Some(&boundary), None, now, threshold),
-            StageLiveness::Live
+            Some(heartbeat::Liveness::Live)
         );
 
         // One second past the threshold is orphaned and returns None.
         let stale = vec![operation(
             "code",
-            now - chrono::Duration::seconds(threshold + 1),
+            now - chrono::Duration::seconds(threshold_secs + 1),
             false,
         )];
         assert_eq!(
             open_stage_liveness(Some(&stale), None, now, threshold),
-            StageLiveness::Orphaned
+            Some(heartbeat::Liveness::Orphaned)
         );
         assert!(build_live_stage(Some(&stale), None, now, threshold).is_none());
 
@@ -4161,7 +4400,7 @@ mod tests {
         )];
         assert_eq!(
             open_stage_liveness(Some(&custom), None, now, 600),
-            StageLiveness::Orphaned
+            Some(heartbeat::Liveness::Orphaned)
         );
     }
 
@@ -4391,5 +4630,261 @@ mod tests {
         assert_eq!(model.counts.active, 1);
         assert_eq!(model.counts.completed, 1);
         assert_eq!(model.counts.failed, 1);
+    }
+
+    // -- MAMBO-8163-02 pure ceiling, summary, duration and spend seams ----
+
+    /// PID-scoped temp directory under `std::env::temp_dir()` with
+    /// `remove_dir_all` cleanup on drop (no `tempfile`, no env mutation).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("mambo-dashboard-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &StdPath {
+            &self.0
+        }
+
+        fn write(&self, relative: &str, bytes: &[u8]) {
+            let path = self.0.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent");
+            }
+            std::fs::write(path, bytes).expect("write temp file");
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn ceiling_parser_requires_the_daily_ceiling_section_and_usd_value() {
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = 12.5\n"),
+            Some(12.5)
+        );
+        assert_eq!(parse_daily_ceiling_usd("daily_ceiling = 12.5\n"), None);
+        assert_eq!(parse_daily_ceiling_usd("[other]\nusd = 12.5\n"), None);
+        assert_eq!(parse_daily_ceiling_usd("[daily_ceiling]\n"), None);
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = 1.0\n[other]\n"),
+            Some(1.0)
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = 1.0\nusd = 2.0\n"),
+            Some(1.0),
+            "the first usd value wins"
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\n[daily_ceiling_extra]\nusd = 3.0\n"),
+            None,
+            "a usd value after the next table is not this section's"
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = nope\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn ceiling_parser_accepts_comments_and_quotes_and_rejects_negative_non_finite() {
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = 25.0 # daily cap\n"),
+            Some(25.0)
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling] # cap table\nusd = \"25.0\"\n"),
+            Some(25.0)
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = '25.0' # quoted\n"),
+            Some(25.0)
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = 0\n"),
+            Some(0.0),
+            "zero is Some(0.0), distinct from None"
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = 0.0\n"),
+            Some(0.0)
+        );
+        assert_ne!(parse_daily_ceiling_usd("[daily_ceiling]\nusd = 0\n"), None);
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = -5.0\n"),
+            None
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = -0.01 # negative\n"),
+            None
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = inf\n"),
+            None
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = nan\n"),
+            None
+        );
+        assert_eq!(
+            parse_daily_ceiling_usd("[daily_ceiling]\nusd = 1e999\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn routing_path_blank_or_unset_falls_back_and_is_never_empty() {
+        assert_eq!(resolve_routing_path(None), "config/routing.v2.toml");
+        assert_eq!(resolve_routing_path(Some("")), "config/routing.v2.toml");
+        assert_eq!(resolve_routing_path(Some("   ")), "config/routing.v2.toml");
+        assert_eq!(
+            resolve_routing_path(Some(" config/custom.toml ")),
+            "config/custom.toml"
+        );
+        assert!(!resolve_routing_path(None).is_empty());
+    }
+
+    #[test]
+    fn load_daily_ceiling_reads_under_the_root_and_rejects_unsafe_paths() {
+        let temp = TempDir::new("ceiling-load");
+        temp.write(
+            "config/routing.v2.toml",
+            b"[daily_ceiling]\nusd = 42.5 # mounted\n",
+        );
+        assert_eq!(
+            load_daily_ceiling(temp.path(), "config/routing.v2.toml"),
+            Some(42.5)
+        );
+        assert_eq!(
+            load_daily_ceiling(temp.path(), resolve_routing_path(None).as_str()),
+            Some(42.5)
+        );
+        assert_eq!(load_daily_ceiling(temp.path(), "config/missing.toml"), None);
+
+        // Absolute paths are rejected even when the target exists.
+        let absolute = temp.path().join("config/routing.v2.toml");
+        assert_eq!(
+            load_daily_ceiling(temp.path(), absolute.to_str().expect("utf8 path")),
+            None
+        );
+        // `..` components are rejected before any read.
+        assert_eq!(
+            load_daily_ceiling(temp.path(), "../config/routing.v2.toml"),
+            None
+        );
+        assert_eq!(
+            load_daily_ceiling(temp.path(), "config/../config/routing.v2.toml"),
+            None
+        );
+
+        // An unreadable target (a directory in place of the file) ⇒ None.
+        let directory = temp.path().join("config/as-dir.toml");
+        std::fs::create_dir_all(&directory).expect("create directory");
+        assert_eq!(load_daily_ceiling(temp.path(), "config/as-dir.toml"), None);
+
+        // Invalid UTF-8 ⇒ None.
+        temp.write("config/binary.toml", &[0xff, 0xfe, 0x00]);
+        assert_eq!(load_daily_ceiling(temp.path(), "config/binary.toml"), None);
+    }
+
+    #[test]
+    fn truncate_summary_collapses_to_one_line_and_caps_on_char_boundaries() {
+        assert_eq!(
+            truncate_summary("  first line\n\n second\tline   "),
+            "first line second line"
+        );
+
+        let long_ascii = "a".repeat(300);
+        let bounded = truncate_summary(&long_ascii);
+        assert_eq!(bounded.chars().count(), 140);
+        assert!(bounded.len() <= 140);
+
+        // Multibyte input: 140 chars ending on a whole code point.
+        let multibyte = format!("{}😀tail", "é".repeat(139));
+        let bounded = truncate_summary(&multibyte);
+        assert_eq!(bounded.chars().count(), 140);
+        assert!(bounded.ends_with('😀'));
+        assert!(bounded.chars().all(|ch| ch == 'é' || ch == '😀'));
+
+        let wide = "😀".repeat(200);
+        let bounded = truncate_summary(&wide);
+        assert_eq!(bounded.chars().count(), 140);
+        assert!(bounded.chars().all(|ch| ch == '😀'));
+        assert!(bounded.chars().count() <= SUMMARY_MAX_CHARS);
+    }
+
+    #[test]
+    fn stage_duration_handles_equal_positive_negative_and_inter_stage_deltas() {
+        let start = at(100);
+        let later = at(340);
+        let next = at(400);
+        assert_eq!(stage_duration(start, start, None), None);
+        assert_eq!(
+            stage_duration(start, start, Some(at(90))),
+            None,
+            "a non-positive inter-stage delta stays None"
+        );
+        assert_eq!(
+            stage_duration(start, start, Some(start)),
+            None,
+            "an equal successor delta stays None"
+        );
+        assert_eq!(
+            stage_duration(start, later, Some(next)),
+            Some(240),
+            "a positive direct delta wins"
+        );
+        assert_eq!(
+            stage_duration(start, start, Some(next)),
+            Some(300),
+            "historical equal timestamps use the positive inter-stage delta"
+        );
+        assert_eq!(
+            stage_duration(later, start, Some(next)),
+            None,
+            "negative deltas are never emitted"
+        );
+    }
+
+    #[test]
+    fn spend_dto_keeps_unavailable_fields_null_and_ceiling_independent() {
+        let unavailable = spend_dto(SpendProbe::Unavailable, Some(200.0));
+        assert_eq!(unavailable.today_attributed_usd, None);
+        assert_eq!(unavailable.today_reserved_usd, None);
+        assert_eq!(unavailable.all_time_usd, None);
+        assert_eq!(unavailable.daily_ceiling_usd, Some(200.0));
+
+        let available = spend_dto(
+            SpendProbe::Available {
+                today_attributed_usd: 0.0,
+                today_reserved_usd: 0.0,
+                all_time_usd: 12.5,
+            },
+            None,
+        );
+        assert_eq!(available.today_attributed_usd, Some(0.0));
+        assert_eq!(available.today_reserved_usd, Some(0.0));
+        assert_eq!(available.all_time_usd, Some(12.5));
+        assert_eq!(available.daily_ceiling_usd, None);
+    }
+
+    #[tokio::test]
+    async fn probe_daily_spend_degrades_to_unavailable_when_the_pool_fails() {
+        let pool = crate::read_only_pool("postgres://factory_boot_probe@127.0.0.1:1/void")
+            .expect("parseable URL");
+        assert_eq!(
+            probe_daily_spend(&pool, 9.5).await,
+            SpendProbe::Unavailable,
+            "a failed capability probe degrades to Unavailable, never 0"
+        );
     }
 }

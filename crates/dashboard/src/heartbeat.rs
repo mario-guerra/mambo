@@ -190,6 +190,72 @@ pub(crate) fn heartbeat_view(groups: &[StageHeartbeat], now: DateTime<Utc>) -> H
     }
 }
 
+/// Default orphan threshold (MAMBO-8163-02): 90 minutes, strictly above
+/// the 4500-second stage wall-time ceiling. An unclosed stage older than
+/// this has no live signal and is classified `orphaned`.
+pub(crate) const DEFAULT_ORPHAN_THRESHOLD_SECS: u64 = 5400;
+
+/// Environment override for the orphan threshold, in seconds.
+pub(crate) const ORPHAN_THRESHOLD_ENV: &str = "MAMBO_DASHBOARD_ORPHAN_SECONDS";
+
+/// Pure parser for the `MAMBO_DASHBOARD_ORPHAN_SECONDS` override: unset,
+/// blank, non-numeric, non-positive, and out-of-range values all fall back
+/// to [`DEFAULT_ORPHAN_THRESHOLD_SECS`]. The thin `std::env::var` wrapper
+/// lives at the API handler layer so this stays a pure function of its
+/// argument.
+pub(crate) fn orphan_threshold_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_ORPHAN_THRESHOLD_SECS)
+}
+
+/// Liveness classification of an unclosed stage operation (MAMBO-8163-02):
+/// live while `now - last_signal <= threshold_secs`, orphaned otherwise. A
+/// missing signal is never live — an unclosed stage with no dispatch time
+/// and no heartbeat cannot be proven alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    /// The newest signal is within the configured orphan threshold.
+    Live,
+    /// The unclosed stage has been silent past the threshold, or has no
+    /// signal at all.
+    Orphaned,
+}
+
+/// Pure liveness classifier: `Live` iff `now - last_signal <= threshold_secs`;
+/// `None` (no signal) is always `Orphaned`. A future signal (negative
+/// elapsed) stays live rather than wrapping or classifying stale.
+pub(crate) fn classify_liveness(
+    last_signal: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    threshold_secs: u64,
+) -> Liveness {
+    let Some(signal) = last_signal else {
+        return Liveness::Orphaned;
+    };
+    let elapsed = (now - signal).num_seconds();
+    if elapsed <= 0 || elapsed.cast_unsigned() <= threshold_secs {
+        Liveness::Live
+    } else {
+        Liveness::Orphaned
+    }
+}
+
+/// Pure `last_signal` rule (MAMBO-8163-02): the maximum of the dispatch
+/// instant and the newest heartbeat instant, whichever are present. A
+/// zero-call `Starting` stage keeps its `dispatched_at` signal.
+pub(crate) fn compute_last_signal(
+    dispatched_at: Option<DateTime<Utc>>,
+    newest_beat_at: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    match (dispatched_at, newest_beat_at) {
+        (Some(dispatched), Some(beat)) => Some(dispatched.max(beat)),
+        (Some(dispatched), None) => Some(dispatched),
+        (None, Some(beat)) => Some(beat),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +396,91 @@ mod tests {
             .await
             .expect("no query, no failure");
         assert!(map.is_empty());
+    }
+
+    // -- MAMBO-8163-02 pure liveness seams -------------------------------
+
+    /// Bar: 75m ⇒ live; exactly 5400s ⇒ live; 5401s ⇒ orphaned; None ⇒
+    /// orphaned. The boundary is inclusive on the threshold.
+    #[test]
+    fn classify_liveness_boundaries_and_missing_signal() {
+        let now = at(NOW);
+        let threshold = DEFAULT_ORPHAN_THRESHOLD_SECS;
+        assert_eq!(threshold, 5400);
+        assert_eq!(
+            classify_liveness(Some(now - chrono::Duration::minutes(75)), now, threshold),
+            Liveness::Live,
+            "a valid 75m stage remains live"
+        );
+        assert_eq!(
+            classify_liveness(Some(now - chrono::Duration::seconds(5400)), now, threshold),
+            Liveness::Live,
+            "exactly 5400s is live (now - signal <= threshold)"
+        );
+        assert_eq!(
+            classify_liveness(Some(now - chrono::Duration::seconds(5401)), now, threshold),
+            Liveness::Orphaned,
+            "5401s strictly exceeds the 5400s threshold"
+        );
+        assert_eq!(
+            classify_liveness(None, now, threshold),
+            Liveness::Orphaned,
+            "no signal at all is orphaned"
+        );
+        assert_eq!(
+            classify_liveness(Some(now), now, 0),
+            Liveness::Live,
+            "a zero threshold still treats an instant signal as live"
+        );
+        assert_eq!(
+            classify_liveness(Some(now - chrono::Duration::seconds(1)), now, 0),
+            Liveness::Orphaned
+        );
+    }
+
+    /// `last_signal = max(dispatched_at, newest_beat)`; a zero-call
+    /// `Starting` stage is kept live by `dispatched_at` alone.
+    #[test]
+    fn compute_last_signal_is_the_maximum_of_the_present_signals() {
+        let now = at(NOW);
+        let dispatched = now - chrono::Duration::seconds(10);
+        let beat = now - chrono::Duration::seconds(2);
+        assert_eq!(
+            compute_last_signal(Some(dispatched), None),
+            Some(dispatched)
+        );
+        assert_eq!(compute_last_signal(None, Some(beat)), Some(beat));
+        assert_eq!(
+            compute_last_signal(Some(dispatched), Some(beat)),
+            Some(beat)
+        );
+        assert_eq!(
+            compute_last_signal(Some(beat), Some(dispatched)),
+            Some(beat),
+            "max is order-independent"
+        );
+        assert_eq!(compute_last_signal(None, None), None);
+
+        let zero_call_last_signal = compute_last_signal(Some(dispatched), None);
+        assert_eq!(
+            classify_liveness(zero_call_last_signal, now, DEFAULT_ORPHAN_THRESHOLD_SECS),
+            Liveness::Live,
+            "a zero-call Starting beat remains live via dispatched_at"
+        );
+    }
+
+    /// Bar: `"abc"` / `"0"` / absent threshold ⇒ 5400; positive overrides
+    /// apply; whitespace is trimmed.
+    #[test]
+    fn orphan_threshold_parsing_defaults_and_overrides() {
+        assert_eq!(orphan_threshold_secs(None), 5400);
+        assert_eq!(orphan_threshold_secs(Some("")), 5400);
+        assert_eq!(orphan_threshold_secs(Some("   ")), 5400);
+        assert_eq!(orphan_threshold_secs(Some("abc")), 5400);
+        assert_eq!(orphan_threshold_secs(Some("0")), 5400);
+        assert_eq!(orphan_threshold_secs(Some("-30")), 5400);
+        assert_eq!(orphan_threshold_secs(Some("not-a-number")), 5400);
+        assert_eq!(orphan_threshold_secs(Some(" 600 ")), 600);
+        assert_eq!(orphan_threshold_secs(Some("5401")), 5401);
     }
 }
