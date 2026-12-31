@@ -362,12 +362,277 @@ pub(crate) async fn auto_merge_take(
     .await
 }
 
-/// After an execution run converges, auto-merge it when the local
-/// publication target is configured. A deterministic failure (or exhausted
-/// transient retries) records once and parks the run row; a hold stays
-/// terminal and is never bypassed.
+/// The outcome of the autonomous delivery transition after one converged
+/// execution: local publication when the ledger has no record, the
+/// bars-gated auto-merge, checkout-mirror refresh after a performed
+/// merge, and only then the plan-advance step. Every non-success outcome
+/// stops fail-closed with no next-slice enqueue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutonomousDeliveryOutcome {
+    /// Publication (when needed) succeeded and the merge was performed;
+    /// the mirrors refreshed and the plan-advance step ran.
+    Merged {
+        merge_commit: String,
+        published: bool,
+        advance: autonomy::PlanAdvance,
+    },
+    /// Local publication was refused or failed (scanner finding,
+    /// declaration guard refusal, or an I/O/database failure). The caller
+    /// records the failure and parks without retrying.
+    PublicationFailed { detail: String },
+    /// The merge verdict held for a human; never converted into a merge
+    /// and never followed by a plan advance.
+    HeldForHuman { verdict_digest: String },
+    /// The auto-merge preflight skipped the take (existing terminal merge
+    /// evidence, not accepted, or not published).
+    MergeSkipped(delivery::AutoMergeSkip),
+    /// The merge attempt failed deterministically (or exhausted its
+    /// transient retries); the take is parked.
+    MergeParked { detail: String },
+    /// The merge landed but the local checkout mirrors could not be
+    /// refreshed to the merged head; no plan advance follows.
+    MirrorRefreshFailed { detail: String },
+    /// The mirrors refreshed but reserving/enqueuing the next slice
+    /// failed; no slice was enqueued and the run parks.
+    PlanAdvanceFailed { detail: String },
+}
+
+/// The one autonomous delivery transition, with every effect injected so
+/// the ordering and fail-closed stops are testable without a database.
+///
+/// Order: publish locally only when `publication_needed` (the
+/// `PublicationLedger` has no record for the execution) → run the
+/// bars-gated auto-merge → refresh the checkout mirrors when the merge
+/// was performed → reserve the next digest-bound approval and enqueue
+/// the next eligible slice. A publication failure stops before the merge;
+/// a hold, skip, or park stops before the mirror refresh; a refresh
+/// failure stops before the plan advance.
+pub async fn autonomous_delivery_transition<
+    Publish,
+    PublishFuture,
+    Merge,
+    MergeFuture,
+    Refresh,
+    RefreshFuture,
+    Advance,
+    AdvanceFuture,
+>(
+    publication_needed: bool,
+    publish: Publish,
+    merge: Merge,
+    refresh: Refresh,
+    advance: Advance,
+) -> AutonomousDeliveryOutcome
+where
+    Publish: FnOnce() -> PublishFuture,
+    PublishFuture: Future<Output = Result<(), String>>,
+    Merge: FnOnce() -> MergeFuture,
+    MergeFuture: Future<Output = AutoMergeTakeOutcome>,
+    Refresh: FnOnce(String) -> RefreshFuture,
+    RefreshFuture: Future<Output = Result<(), String>>,
+    Advance: FnOnce() -> AdvanceFuture,
+    AdvanceFuture: Future<Output = Result<autonomy::PlanAdvance, String>>,
+{
+    let published = if publication_needed {
+        if let Err(detail) = publish().await {
+            return AutonomousDeliveryOutcome::PublicationFailed { detail };
+        }
+        true
+    } else {
+        false
+    };
+    match merge().await {
+        AutoMergeTakeOutcome::Merged { merge_commit, .. } => {
+            if let Err(detail) = refresh(merge_commit.clone()).await {
+                return AutonomousDeliveryOutcome::MirrorRefreshFailed { detail };
+            }
+            match advance().await {
+                Ok(advance) => AutonomousDeliveryOutcome::Merged {
+                    merge_commit,
+                    published,
+                    advance,
+                },
+                Err(detail) => AutonomousDeliveryOutcome::PlanAdvanceFailed { detail },
+            }
+        }
+        AutoMergeTakeOutcome::HeldForHuman { verdict_digest } => {
+            AutonomousDeliveryOutcome::HeldForHuman { verdict_digest }
+        }
+        AutoMergeTakeOutcome::Skipped(reason) => AutonomousDeliveryOutcome::MergeSkipped(reason),
+        AutoMergeTakeOutcome::Parked { detail } => {
+            AutonomousDeliveryOutcome::MergeParked { detail }
+        }
+    }
+}
+
+/// Refreshes every local checkout mirror under `checkout_root` to the
+/// merged head: each child directory that is a git clone (has `.git`)
+/// fetches the merged commit from the local publication repository and
+/// checks it out detached, force-updating the working tree. Non-git
+/// children are left untouched. Failures name the path, operation, and
+/// commit so a failed refresh is actionable and never silent.
+///
+/// # Errors
+///
+/// The checkout root is not a directory, the head is not a 40-hex sha, or
+/// any mirror's fetch/checkout fails.
+pub fn refresh_checkout_mirrors(
+    checkout_root: &Path,
+    publish_repository: &Path,
+    merged_head: &str,
+) -> Result<(), String> {
+    if !checkout_root.is_dir() {
+        return Err(format!(
+            "checkout-mirror refresh failed: {} is not a directory",
+            checkout_root.display()
+        ));
+    }
+    if merged_head.len() != 40 || !merged_head.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "checkout-mirror refresh failed: `{merged_head}` is not a 40-hex commit sha"
+        ));
+    }
+    let publish = publish_repository
+        .to_str()
+        .ok_or_else(|| {
+            format!(
+                "checkout-mirror refresh failed: publication repository path {} is not UTF-8",
+                publish_repository.display()
+            )
+        })?
+        .to_owned();
+    let entries = std::fs::read_dir(checkout_root).map_err(|error| {
+        format!(
+            "checkout-mirror refresh failed: cannot read checkout root {}: {error}",
+            checkout_root.display()
+        )
+    })?;
+    for entry in entries {
+        let path = entry
+            .map_err(|error| {
+                format!(
+                    "checkout-mirror refresh failed: cannot read an entry under {}: {error}",
+                    checkout_root.display()
+                )
+            })?
+            .path();
+        if !path.is_dir() || !path.join(".git").exists() {
+            continue;
+        }
+        let fetch = mirror_git(
+            &path,
+            "fetch the merged head",
+            &["fetch", "--quiet", &publish, merged_head],
+        )?;
+        if !fetch.status.success() {
+            return Err(format!(
+                "checkout-mirror refresh failed: `git fetch {publish} {merged_head}` in {} \
+                 exited with {}: {}",
+                path.display(),
+                fetch.status,
+                String::from_utf8_lossy(&fetch.stderr).trim()
+            ));
+        }
+        let checkout = mirror_git(
+            &path,
+            "check out the merged head",
+            &["checkout", "--detach", "--force", merged_head],
+        )?;
+        if !checkout.status.success() {
+            return Err(format!(
+                "checkout-mirror refresh failed: `git checkout --detach --force {merged_head}` \
+                 in {} exited with {}: {}",
+                path.display(),
+                checkout.status,
+                String::from_utf8_lossy(&checkout.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn mirror_git(path: &Path, operation: &str, args: &[&str]) -> Result<std::process::Output, String> {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .map_err(|error| {
+            format!(
+                "checkout-mirror refresh failed: could not invoke git to {operation} in {}: \
+                 {error}",
+                path.display()
+            )
+        })
+}
+
+/// Whether the publication ledger already records a publication for the
+/// execution. Queried directly from `publication_records`, matching the
+/// orchestration crate's existing direct read that keeps the crate
+/// dependency direction intact.
+async fn publication_recorded(pool: &sqlx::PgPool, request_id: Uuid) -> Result<bool, String> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT result_tree_digest FROM publication_records WHERE request_id = $1::uuid",
+    )
+    .bind(request_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| format!("publication ledger read failed: {error}"))?;
+    Ok(row.is_some())
+}
+
+/// Resolves the planning request an execution belongs to from the
+/// dispatch-visibility row written at submission.
+///
+/// `Ok(None)` means only that no dispatch row exists (older fixtures), in
+/// which case no plan advance is attempted. A database error or a
+/// malformed id is an `Err` so the caller fails closed instead of
+/// silently skipping the plan advance.
+async fn planning_request_id_for_execution(
+    pool: &sqlx::PgPool,
+    request_id: Uuid,
+) -> Result<Option<Uuid>, String> {
+    let row = sqlx::query_as::<_, (String,)>(
+        "SELECT planning_request_id::text FROM execution_dispatches WHERE request_id = $1::uuid",
+    )
+    .bind(request_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        format!("planning-request lookup failed for execution {request_id}: {error}")
+    })?;
+    planning_request_id_from_row(request_id, row)
+}
+
+/// Classifies the dispatch-row lookup result: an absent row is the legacy
+/// no-plan case, a present row must carry a valid planning request id,
+/// and anything else is an error rather than an absent plan.
+fn planning_request_id_from_row(
+    request_id: Uuid,
+    row: Option<(String,)>,
+) -> Result<Option<Uuid>, String> {
+    let Some((id,)) = row else {
+        return Ok(None);
+    };
+    Uuid::parse_str(&id).map(Some).map_err(|error| {
+        format!(
+            "planning-request lookup for execution {request_id} returned an invalid \
+             planning_request_id `{id}`: {error}"
+        )
+    })
+}
+
+/// After an execution run converges, run the autonomous delivery
+/// transition when the local publication target is configured: publish
+/// locally when the ledger has no record, auto-merge, refresh checkout
+/// mirrors after a performed merge, and only then advance the plan. A
+/// deterministic failure (or exhausted transient retries), a refused
+/// publication, or a failed mirror refresh records once and parks the run
+/// row; a hold stays terminal and is never bypassed.
 async fn auto_merge_after_execution(
     env: &EngineEnv,
+    run_state: &RunStateStore,
+    planning_request_id: Option<Uuid>,
     request_id: Uuid,
     base: DriveOutcome,
 ) -> Result<DriveOutcome, String> {
@@ -379,25 +644,166 @@ async fn auto_merge_after_execution(
     let pool = sqlx::PgPool::connect(&url)
         .await
         .map_err(|error| format!("evidence database connect failed: {error}"))?;
-    let outcome = auto_merge_take(
-        &pool,
-        &env.runtime.repository_root,
-        publish_repository,
-        request_id,
-        chrono::Utc::now(),
-    )
-    .await;
-    pool.close().await;
-    match outcome {
-        AutoMergeTakeOutcome::Parked { detail } => Ok(DriveOutcome::Parked {
+    let publication_needed = match publication_recorded(&pool, request_id).await {
+        Ok(recorded) => !recorded,
+        Err(detail) => {
+            let outcome = park_after_delivery_failure(
+                &pool,
+                env,
+                request_id,
+                "execution-publish-parked",
+                detail,
+            )
+            .await;
+            pool.close().await;
+            return Ok(outcome);
+        }
+    };
+    let planning_id = match planning_request_id {
+        Some(id) => Some(id),
+        None => match planning_request_id_for_execution(&pool, request_id).await {
+            Ok(id) => id,
+            Err(detail) => {
+                let outcome = park_after_delivery_failure(
+                    &pool,
+                    env,
+                    request_id,
+                    "execution-advance-parked",
+                    detail,
+                )
+                .await;
+                pool.close().await;
+                return Ok(outcome);
+            }
+        },
+    };
+    let root = env.runtime.repository_root.clone();
+    let checkout_root = env.runtime.checkout_root.clone();
+    let publish_path = publish_repository.to_path_buf();
+    let now = chrono::Utc::now();
+    let outcome = {
+        let publish_pool = pool.clone();
+        let publish_root = root.clone();
+        let publish_path = publish_path.clone();
+        let merge_pool = pool.clone();
+        let merge_root = root.clone();
+        let merge_path = publish_path.clone();
+        let advance_pool = pool.clone();
+        let advance_root = root.clone();
+        let advance_state = run_state.clone();
+        let refresh_path = publish_path.clone();
+        autonomous_delivery_transition(
+            publication_needed,
+            move || async move {
+                delivery::publish_execution(&publish_pool, &publish_root, &publish_path, request_id)
+                    .await
+                    .map(|_| ())
+            },
+            move || async move {
+                auto_merge_take(&merge_pool, &merge_root, &merge_path, request_id, now).await
+            },
+            move |merge_commit| async move {
+                refresh_checkout_mirrors(&checkout_root, &refresh_path, &merge_commit)
+            },
+            move || async move {
+                match planning_id {
+                    Some(planning) => {
+                        autonomy::advance_plan_after_merge(
+                            &advance_pool,
+                            &advance_root,
+                            planning,
+                            &advance_state,
+                        )
+                        .await
+                    }
+                    None => Ok(autonomy::PlanAdvance::NotApplicable),
+                }
+            },
+        )
+        .await
+    };
+    let parked = match outcome {
+        AutonomousDeliveryOutcome::Merged {
+            merge_commit,
+            published,
+            advance,
+        } => {
+            eprintln!(
+                "engine: execution {request_id} {} as {merge_commit} ({advance:?})",
+                if published {
+                    "published and auto-merged"
+                } else {
+                    "auto-merged"
+                }
+            );
+            None
+        }
+        AutonomousDeliveryOutcome::HeldForHuman { verdict_digest } => {
+            eprintln!(
+                "engine: merge of execution {request_id} held for a human \
+                 (verdict {verdict_digest}); no slice was advanced"
+            );
+            None
+        }
+        AutonomousDeliveryOutcome::MergeSkipped(reason) => {
+            eprintln!(
+                "engine: auto-merge of execution {request_id} skipped ({}); no slice was advanced",
+                reason.as_str()
+            );
+            None
+        }
+        AutonomousDeliveryOutcome::MergeParked { detail } => Some(DriveOutcome::Parked {
             step: "execution-merge-parked".to_owned(),
             reason: detail,
         }),
-        AutoMergeTakeOutcome::Skipped(_) => Ok(base),
-        other => {
-            eprintln!("engine: {}", other.detail(request_id));
-            Ok(base)
-        }
+        AutonomousDeliveryOutcome::PublicationFailed { detail } => Some(
+            park_after_delivery_failure(&pool, env, request_id, "execution-publish-parked", detail)
+                .await,
+        ),
+        AutonomousDeliveryOutcome::MirrorRefreshFailed { detail } => Some(
+            park_after_delivery_failure(
+                &pool,
+                env,
+                request_id,
+                "execution-mirror-refresh-parked",
+                detail,
+            )
+            .await,
+        ),
+        AutonomousDeliveryOutcome::PlanAdvanceFailed { detail } => Some(DriveOutcome::Parked {
+            step: "execution-advance-parked".to_owned(),
+            reason: detail,
+        }),
+    };
+    pool.close().await;
+    Ok(parked.unwrap_or(base))
+}
+
+/// Records one delivery failure on the take's evidence chain (idempotent
+/// against existing terminal merge evidence) and returns the parked
+/// outcome so the resume loop never retries it blindly.
+async fn park_after_delivery_failure(
+    pool: &sqlx::PgPool,
+    env: &EngineEnv,
+    request_id: Uuid,
+    step: &str,
+    detail: String,
+) -> DriveOutcome {
+    let detail = match record_merge_failure(
+        pool,
+        &env.runtime.repository_root,
+        request_id,
+        &detail,
+        chrono::Utc::now(),
+    )
+    .await
+    {
+        Ok(_) => detail,
+        Err(error) => format!("{detail}; recording the failure also failed: {error}"),
+    };
+    DriveOutcome::Parked {
+        step: step.to_owned(),
+        reason: detail,
     }
 }
 
@@ -551,16 +957,25 @@ async fn drive_program_decomposition(
 /// append are all idempotent under the durable request identity.
 async fn drive_execution_run(
     env: &EngineEnv,
+    run_state: &RunStateStore,
     payload: serde_json::Value,
 ) -> Result<DriveOutcome, String> {
     let request: execution::ExecutionRequest = serde_json::from_value(payload)
         .map_err(|error| format!("execution payload did not deserialize: {error}"))?;
     let request_id = request.request_id;
+    let planning_request_id = request.planning_request_id;
     let response =
         execution::wiring::drive_execution(&request, env.telemetry.as_ref().as_ref()).await?;
     let outcome = execution_outcome(&response);
     if response.status == "converged" {
-        auto_merge_after_execution(env, request_id, outcome).await
+        auto_merge_after_execution(
+            env,
+            run_state,
+            Some(planning_request_id),
+            request_id,
+            outcome,
+        )
+        .await
     } else {
         Ok(outcome)
     }
@@ -570,6 +985,7 @@ async fn drive_execution_run(
 /// selecting the same three resume flavors by the same request flags.
 async fn drive_execution_resume_run(
     env: &EngineEnv,
+    run_state: &RunStateStore,
     payload: serde_json::Value,
 ) -> Result<DriveOutcome, String> {
     let request: execution::resume::ExecutionResumeRequest = serde_json::from_value(payload)
@@ -585,7 +1001,7 @@ async fn drive_execution_resume_run(
     };
     let outcome = execution_outcome(&response);
     if response.status == "converged" {
-        auto_merge_after_execution(env, request_id, outcome).await
+        auto_merge_after_execution(env, run_state, None, request_id, outcome).await
     } else {
         Ok(outcome)
     }
@@ -666,8 +1082,8 @@ pub async fn drive(env: &EngineEnv, run_state: &RunStateStore, row: &RunRow) -> 
         WorkflowKind::Program => drive_program(env, payload).await,
         WorkflowKind::ProgramDecomposition => drive_program_decomposition(env, payload).await,
         WorkflowKind::ProgramDispatch => drive_program_dispatch(env, run_state, payload).await,
-        WorkflowKind::Execution => drive_execution_run(env, payload).await,
-        WorkflowKind::ExecutionResume => drive_execution_resume_run(env, payload).await,
+        WorkflowKind::Execution => drive_execution_run(env, run_state, payload).await,
+        WorkflowKind::ExecutionResume => drive_execution_resume_run(env, run_state, payload).await,
     };
     match result {
         Ok(outcome) => outcome,
@@ -1764,11 +2180,52 @@ mod tests {
             store: ArtifactStore::new(pool),
             telemetry: Arc::new(None),
         };
+        let run_state = memory();
         let base = DriveOutcome::terminal("execution-converged");
-        let outcome = auto_merge_after_execution(&env, Uuid::now_v7(), base.clone())
-            .await
-            .expect("unconfigured delivery is a clean no-op");
+        let outcome =
+            auto_merge_after_execution(&env, &run_state, None, Uuid::now_v7(), base.clone())
+                .await
+                .expect("unconfigured delivery is a clean no-op");
         assert_eq!(outcome, base);
+    }
+
+    /// A planning-request lookup error is returned as an error, never the
+    /// `None` sentinel that means "no dispatch row exists": conflating the
+    /// two would silently skip the plan advance after a delivery.
+    #[tokio::test]
+    async fn planning_request_lookup_failure_is_not_an_absent_plan() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(250))
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let error = planning_request_id_for_execution(&pool, Uuid::now_v7())
+            .await
+            .expect_err("an unreachable database must fail the lookup, not report absence");
+        assert!(
+            error.contains("planning-request lookup failed"),
+            "the error names the failed lookup: {error}"
+        );
+    }
+
+    /// The lookup classifies its row: absent is the legacy no-op, a valid
+    /// id resolves, and a malformed id fails closed instead of degrading
+    /// to `PlanAdvance::NotApplicable`.
+    #[test]
+    fn planning_request_row_distinguishes_absence_from_a_malformed_id() {
+        let request_id = Uuid::now_v7();
+        assert_eq!(
+            planning_request_id_from_row(request_id, None).expect("absent row is the legacy no-op"),
+            None
+        );
+        let planning_request_id = Uuid::now_v7();
+        assert_eq!(
+            planning_request_id_from_row(request_id, Some((planning_request_id.to_string(),)))
+                .expect("a valid row resolves"),
+            Some(planning_request_id)
+        );
+        let error = planning_request_id_from_row(request_id, Some(("not-a-uuid".to_owned(),)))
+            .expect_err("a malformed planning id must not degrade to an absent plan");
+        assert!(error.contains("invalid planning_request_id"), "{error}");
     }
 
     /// The parked-failure record is a schema-valid v2 evidence record that
