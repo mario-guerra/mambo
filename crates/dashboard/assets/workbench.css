@@ -28,16 +28,18 @@
 :root {
   color-scheme: dark light;
 
-  /* Dark palette (default studio) */
-  --bg-dark: #0a0d12;
-  --surface-dark: #11161f;
-  --surface-2-dark: #171d29;
-  --surface-3-dark: #1e2636;
-  --border-dark: #232c3d;
-  --border-strong-dark: #334155;
-  --ink-dark: #f1f5f9;
-  --ink-muted-dark: #94a3b8;
-  --ink-dim-dark: #64748b;
+  /* Blue Note Cleanroom palette — verbatim tokens from
+   * docs/epics/MAMBO-E-05-dashboard-v2.md (MAMBO-8163-03). */
+  --bg-dark: #0C0E11;            /* obsidian canvas */
+  --term-bg: #07080A;            /* deep terminal */
+  --surface-dark: #13171E;       /* slate cards */
+  --surface-2-dark: #1A202A;     /* hover */
+  --surface-3-dark: #1A202A;     /* hover */
+  --border-dark: #262C36;        /* steel borders */
+  --border-strong-dark: #262C36; /* steel borders */
+  --ink-dark: #F4F1EA;           /* warm cream ink */
+  --ink-muted-dark: #8B949E;     /* muted ink */
+  --ink-dim-dark: #8B949E;       /* muted ink */
 
   /* Light palette */
   --bg-light: #f6f7f9;
@@ -51,21 +53,19 @@
   --ink-dim-light: #64748b;
 
   /* Semantic tokens (consistent across themes) */
-  --emerald: #10b981;
+  /* Semantic locks: emerald = merged/verified, amber = active/running/CTA,
+   * vermilion = blocked/escalated. */
+  --emerald: #10B981;
   --emerald-soft: rgba(16, 185, 129, 0.14);
   --emerald-border: rgba(16, 185, 129, 0.35);
 
-  --amber: #f59e0b;
+  --amber: #F59E0B;
   --amber-soft: rgba(245, 158, 11, 0.14);
   --amber-border: rgba(245, 158, 11, 0.38);
 
-  --vermilion: #ef4444;
-  --vermilion-soft: rgba(239, 68, 68, 0.14);
-  --vermilion-border: rgba(239, 68, 68, 0.38);
-
-  --indigo: #6366f1;
-  --indigo-soft: rgba(99, 102, 241, 0.14);
-  --indigo-border: rgba(99, 102, 241, 0.35);
+  --vermilion: #E11D48;
+  --vermilion-soft: rgba(225, 29, 72, 0.14);
+  --vermilion-border: rgba(225, 29, 72, 0.38);
 
   /* Active theme variables (default dark) */
   --bg: var(--bg-dark);
@@ -141,17 +141,18 @@ button {
 
 .mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Topbar (compact single-row, < 54px)                                       */
+/* Topbar (quiet single row, 54px — Blue Note Cleanroom)                     */
 /* ------------------------------------------------------------------------- */
 
 .topbar {
   position: sticky;
   top: 0;
   z-index: 20;
-  height: 52px;
+  height: 54px;
   padding: 0 24px;
   display: flex;
   align-items: center;
@@ -177,14 +178,17 @@ button {
   font-weight: 700;
   letter-spacing: 0.04em;
   font-size: 15px;
+  /* 90/10 tilt rule: the MAMBO brand stamp is the only tilted element. */
+  transform: rotate(-1.6deg);
+  transform-origin: left center;
 }
 
 .brand-mark {
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  background: linear-gradient(135deg, #f59e0b, #d97706);
-  color: #0b0d11;
+  background: var(--amber);
+  color: var(--term-bg);
   display: grid;
   place-items: center;
   font-weight: 700;
@@ -928,6 +932,10 @@ button {
   font-size: 12px;
   font-weight: 600;
   color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dag-node-title {
@@ -946,6 +954,10 @@ button {
   font-size: 11px;
   color: var(--ink-dim);
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1671,8 +1683,112 @@ button {
   margin-bottom: 14px;
 }
 
+/* ------------------------------------------------------------------------- */
+/* MAMBO-8163-03 — Blue Note Cleanroom layout seams                          */
+/* ------------------------------------------------------------------------- */
+
+/* Calm three-band Overview: Needs your move, Running now, Recent work. */
+.overview-bands {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  width: 100%;
+}
+
+.overview-band {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 18px 22px;
+}
+
+.overview-band[hidden] {
+  display: none;
+}
+
+.overview-band-needs-move {
+  border-left: 3px solid var(--vermilion);
+}
+
+.overview-band-running-now {
+  border-left: 3px solid var(--amber);
+}
+
+.primary-cta {
+  background: var(--amber);
+  color: var(--term-bg);
+  border: 1px solid var(--amber);
+  border-radius: var(--radius-sm);
+  padding: 7px 14px;
+  font-weight: 600;
+}
+
+/* Full-width two-column Ticket Detail with a sticky right-hand rail. */
+.ticket-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+  width: 100%;
+}
+
+.detail-rail {
+  position: sticky;
+  top: 70px;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: calc(100dvh - 86px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Full-screen log reader. */
+.console-modal {
+  width: min(1480px, 96vw);
+  max-width: none;
+  height: 92dvh;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--term-bg);
+  color: var(--ink-dark);
+  overscroll-behavior: contain;
+}
+
+.console-modal[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.console-modal:modal {
+  overscroll-behavior: contain;
+}
+
+.console-modal::backdrop {
+  background: rgba(7, 8, 10, 0.78);
+  overscroll-behavior: contain;
+}
+
+.console-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--ink-dark);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  line-height: 1.65;
+}
+
 @media (max-width: 900px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .epics-grid { grid-template-columns: 1fr; }
   .inspector-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ticket-detail { grid-template-columns: 1fr; }
+  .detail-rail { position: static; max-height: none; }
 }

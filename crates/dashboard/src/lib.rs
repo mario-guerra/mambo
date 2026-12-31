@@ -4902,6 +4902,229 @@ mod tests {
         }
     }
 
+    /// Returns the body of the first CSS rule declaring `selector` in
+    /// `workbench.css` (the selector and its braces, inclusive).
+    fn css_rule<'a>(css: &'a str, selector: &str) -> &'a str {
+        let needle = format!("{selector} {{");
+        let start = css
+            .find(&needle)
+            .unwrap_or_else(|| panic!("`{needle}` is missing from workbench.css"));
+        let open = start + needle.len() - 1;
+        let close = css[open..]
+            .find('}')
+            .map(|offset| open + offset)
+            .expect("CSS rule closes");
+        &css[open..=close]
+    }
+
+    /// MAMBO-8163-03 (asset-routes): `/assets/workbench.js` and every
+    /// `crates/dashboard/assets/js/*.js` module are served by GET-only
+    /// `include_str!` routes using the dashboard's existing JavaScript
+    /// MIME convention, and reject every write method.
+    #[tokio::test]
+    async fn every_js_asset_route_serves_embedded_module_bytes_and_rejects_writes() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut assets: Vec<(String, Vec<u8>)> = vec![(
+            "/assets/workbench.js".to_owned(),
+            std::fs::read(manifest_dir.join("assets/workbench.js"))
+                .expect("read assets/workbench.js"),
+        )];
+        let modules_dir = manifest_dir.join("assets/js");
+        if modules_dir.is_dir() {
+            let mut modules: Vec<_> = std::fs::read_dir(&modules_dir)
+                .expect("read assets/js")
+                .map(|entry| entry.expect("directory entry").path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("js"))
+                .collect();
+            modules.sort();
+            for path in modules {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("module file name")
+                    .to_owned();
+                assets.push((
+                    format!("/assets/js/{name}"),
+                    std::fs::read(&path).expect("read JS module"),
+                ));
+            }
+        }
+
+        for (path, bytes) in assets {
+            let response = offline_router()
+                .oneshot(Request::get(&path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "GET {path} must be routed"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/javascript; charset=utf-8"),
+                "GET {path} must use the dashboard JavaScript MIME convention"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff"),
+                "GET {path} must disable MIME sniffing"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store"),
+                "GET {path} must not be cached"
+            );
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(
+                body.as_ref(),
+                bytes.as_slice(),
+                "GET {path} must serve the embedded asset verbatim"
+            );
+
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                let response = offline_router()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(&path)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{method} {path} must be rejected"
+                );
+            }
+        }
+    }
+
+    /// MAMBO-8163-03 (workbench-module-mount): the workbench shell loads
+    /// the ES-module entry and keeps the verified mounts and copy.
+    #[test]
+    fn workbench_template_loads_the_es_module_entry_and_preserves_mounts() {
+        let html = include_str!("../templates/workbench.html");
+        assert!(
+            html.contains("<script type=\"module\" src=\"/assets/workbench.js\"></script>"),
+            "workbench.html must load /assets/workbench.js as an ES module"
+        );
+        assert!(
+            !html.contains("<script src=\"/assets/workbench.js\""),
+            "the legacy non-module script tag must be gone"
+        );
+        assert!(
+            html.contains("<link rel=\"stylesheet\" href=\"/assets/workbench.css\">"),
+            "workbench.html must keep the Cleanroom stylesheet link"
+        );
+        for mount in [
+            "running-now",
+            "running-now-empty",
+            "running-now-list",
+            "paused-items",
+            "paused-toggle",
+            "paused-list",
+            "inspector-rollup",
+            "inspector-slices",
+            "inspector-detail",
+        ] {
+            assert!(
+                html.contains(&format!("id=\"{mount}\"")),
+                "workbench.html must preserve the verified `{mount}` mount"
+            );
+        }
+        for copy in [
+            "No active executions right now",
+            "Show paused (0)",
+            "Loading pipeline hierarchy…",
+        ] {
+            assert!(
+                html.contains(copy),
+                "workbench.html must preserve the required copy `{copy}`"
+            );
+        }
+    }
+
+    /// MAMBO-8163-03 (cleanroom-tokens): `workbench.css` carries the
+    /// verbatim Blue Note Cleanroom palette/typography and its layout
+    /// seams (54px topbar, three bands, console modal, sticky detail
+    /// rail, DAG nowrap).
+    #[test]
+    fn workbench_css_carries_the_cleanroom_tokens_and_layout_seams() {
+        let css = include_str!("../assets/workbench.css");
+        for token in [
+            "#0C0E11", "#07080A", "#13171E", "#1A202A", "#262C36", "#F4F1EA", "#8B949E", "#10B981",
+            "#F59E0B", "#E11D48",
+        ] {
+            assert!(
+                css.contains(token),
+                "workbench.css must carry the verbatim Cleanroom token {token}"
+            );
+        }
+        for family in ["Space Grotesk", "Inter", "JetBrains Mono"] {
+            assert!(
+                css.contains(&format!("font-family: \"{family}\"")),
+                "workbench.css must self-host {family}"
+            );
+        }
+        assert!(
+            css_rule(css, ".mono").contains("font-variant-numeric: tabular-nums"),
+            "monospace IDs, spend, durations, and logs must be tabular"
+        );
+
+        let topbar = css_rule(css, ".topbar");
+        assert!(topbar.contains("height: 54px"), "the topbar is 54px tall");
+
+        let brand = css_rule(css, ".brand");
+        assert!(
+            brand.contains("rotate(-1.6deg)"),
+            "only the MAMBO brand stamp is tilted"
+        );
+        assert_eq!(
+            css.matches("-1.6deg").count(),
+            1,
+            "no data surface may share the brand stamp tilt"
+        );
+
+        let bands = css_rule(css, ".overview-bands");
+        assert!(bands.contains("flex-direction: column"));
+        assert!(css_rule(css, ".overview-band-needs-move").contains("var(--vermilion)"));
+        assert!(css_rule(css, ".overview-band-running-now").contains("var(--amber)"));
+        assert!(css_rule(css, ".primary-cta").contains("background: var(--amber)"));
+
+        let modal = css_rule(css, ".console-modal");
+        assert!(modal.contains("width: min(1480px, 96vw)"));
+        assert!(modal.contains("height: 92dvh"));
+        assert!(modal.contains("overscroll-behavior: contain"));
+        let open_modal = css_rule(css, ".console-modal[open]");
+        assert!(open_modal.contains("display: flex"));
+        assert!(open_modal.contains("flex-direction: column"));
+
+        let rail = css_rule(css, ".detail-rail");
+        assert!(rail.contains("position: sticky"));
+        assert!(rail.contains("overscroll-behavior: contain"));
+
+        assert!(
+            css_rule(css, ".dag-node-id").contains("white-space: nowrap"),
+            "DAG member ids stay on one line"
+        );
+        assert!(
+            css_rule(css, ".dag-node-foot").contains("white-space: nowrap"),
+            "DAG node footers stay on one line"
+        );
+    }
+
     #[tokio::test]
     async fn health_is_database_independent_and_serves_head() {
         let (status, body) = send(
