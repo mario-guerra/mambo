@@ -137,8 +137,7 @@ const OVERVIEW_MAX_LIMIT: usize = 200;
 const OVERVIEW_RECENT_WINDOW_SECS: i64 = 24 * 60 * 60;
 
 /// Transcript/container runtime for planning (engine) stages.
-const ENGINE_RUNTIME: &str = "engine";
-const ENGINE_CONTAINER_NAME: &str = "mambo-engine (model-gateway)";
+const ENGINE_CONTAINER_NAME: &str = transcript::ENGINE_CONTAINER_NAME;
 const SANDBOX_RUNTIME: &str = "sandbox";
 
 /// Batched newest evidence instant per chain.
@@ -581,8 +580,21 @@ pub(crate) struct TranscriptTailResponse {
     stage_name: String,
     attempt: i64,
     open: bool,
+    /// MAMBO-8163-02-F3: the stage's terminal marker (`stage_closed`), and
+    /// the cursor the next request polls with (`next_seq`).
+    stage_closed: bool,
     total_chunks: i64,
+    next_seq: Option<i64>,
+    /// MAMBO-8163-02-F3: `"engine"` for planning stages, `"sandbox"` for
+    /// execution stages, with the deterministic container identity
+    /// derived from `crates/sandbox/src/names.rs`.
+    runtime: String,
+    container_name: String,
+    proxy_container_name: Option<String>,
     chunks: Vec<TranscriptChunkDto>,
+    /// The same chunks pre-classified for display, so the client toggles
+    /// clean/raw without re-parsing JSONL.
+    lines: Vec<TranscriptLineDto>,
     full_url: String,
 }
 
@@ -590,6 +602,21 @@ pub(crate) struct TranscriptTailResponse {
 struct TranscriptChunkDto {
     seq: i64,
     content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TranscriptLineDto {
+    seq: i64,
+    kind: String,
+    text: String,
+}
+
+/// The transcript route's optional cursor (`?after_seq=<i64>`). The raw
+/// value is parsed before any database access so a malformed cursor is a
+/// 400, never an absent cursor.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TranscriptQuery {
+    after_seq: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1147,21 +1174,13 @@ fn ticket_summary_from_doc(doc: Option<&str>, manifest_title: Option<&str>) -> O
 
 /// The runtime vocabulary for a live stage: execution stages run in the
 /// sandbox (`sandbox`), every planning stage in the engine (`engine`).
+/// The stage-name classification is the transcript module's single
+/// vocabulary (`transcript::runtime_for_stage`, MAMBO-8163-02-F3).
 fn stage_runtime(workflow_type: &str, stage_name: &str) -> &'static str {
-    const EXECUTION_STAGES: [&str; 8] = [
-        "scaffold",
-        "code",
-        "verify",
-        "review",
-        "fix",
-        "test",
-        "security-review",
-        "package-pr",
-    ];
-    if workflow_type == "execute" || EXECUTION_STAGES.contains(&stage_name) {
-        SANDBOX_RUNTIME
+    if workflow_type == "execute" {
+        transcript::StageRuntime::Sandbox.as_str()
     } else {
-        ENGINE_RUNTIME
+        transcript::runtime_for_stage(stage_name).as_str()
     }
 }
 
@@ -4662,23 +4681,60 @@ pub(crate) async fn run_inspector_json(
 pub(crate) async fn transcript_tail_json(
     State(state): State<DashboardState>,
     Path((request_id, stage_id)): Path<(String, String)>,
+    Query(query): Query<TranscriptQuery>,
 ) -> Response {
-    match transcript::transcript_tail(&state.pool, &request_id, &stage_id).await {
-        Ok(Some(tail)) => Json(TranscriptTailResponse {
-            full_url: format!("/runs/{request_id}/stages/{stage_id}/transcript"),
-            request_id,
-            stage_id,
-            stage_name: tail.stage_name,
-            attempt: tail.attempt,
-            open: tail.open,
-            total_chunks: tail.total_chunks,
-            chunks: tail
-                .chunks
+    let after_seq = match transcript::parse_after_seq(query.after_seq.as_deref()) {
+        Ok(after_seq) => after_seq,
+        Err(transcript::BadRequest) => {
+            return json_error(StatusCode::BAD_REQUEST, "after_seq must be an integer");
+        }
+    };
+    let Ok(request_uuid) = Uuid::parse_str(&request_id) else {
+        return json_error(StatusCode::NOT_FOUND, "transcript not found");
+    };
+    // The route pattern carries no static suffix (axum's matcher has no
+    // dynamic suffixes), so the documented `…/transcript/{stage_id}.json`
+    // form arrives with the suffix attached to the stage id: strip it so
+    // both URL forms address the same stage.
+    let stage_id = stage_id
+        .strip_suffix(".json")
+        .unwrap_or(&stage_id)
+        .to_owned();
+    match transcript::transcript_tail_page(&state.pool, &request_id, &stage_id, after_seq).await {
+        Ok(Some(page)) => {
+            let runtime = transcript::runtime_for_stage(&page.stage_name);
+            let (container_name, proxy_container_name) =
+                transcript::container_names(&request_uuid, &stage_id, runtime);
+            let lines = transcript::classified_lines(&page.chunks)
                 .into_iter()
-                .map(|(seq, content)| TranscriptChunkDto { seq, content })
-                .collect(),
-        })
-        .into_response(),
+                .map(|line| TranscriptLineDto {
+                    seq: line.seq,
+                    kind: line.kind.to_owned(),
+                    text: line.text,
+                })
+                .collect();
+            Json(TranscriptTailResponse {
+                full_url: format!("/runs/{request_id}/stages/{stage_id}/transcript"),
+                request_id,
+                stage_id,
+                stage_name: page.stage_name,
+                attempt: page.attempt,
+                open: !page.stage_closed,
+                stage_closed: page.stage_closed,
+                total_chunks: page.total_chunks,
+                next_seq: page.next_seq,
+                runtime: runtime.as_str().to_owned(),
+                container_name,
+                proxy_container_name,
+                chunks: page
+                    .chunks
+                    .into_iter()
+                    .map(|(seq, content)| TranscriptChunkDto { seq, content })
+                    .collect(),
+                lines,
+            })
+            .into_response()
+        }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "transcript not found"),
         Err(error) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,

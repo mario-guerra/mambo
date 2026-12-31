@@ -1259,6 +1259,288 @@ async fn transcript_surface_degrades_cleanly_without_the_tables() {
     .await;
 }
 
+/// MAMBO-8163-02-F3: the transcript JSON route pages incrementally by
+/// `?after_seq=` — 250 seeded chunks page as 200 + 50, the cursor is the
+/// page's highest `seq`, the tail page echoes the cursor, and
+/// `stage_closed` follows the stage's terminal marker rather than the
+/// page's fullness. Every pre-existing response key is preserved
+/// alongside the runtime, container identity, and pre-classified lines.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn transcript_json_route_pages_250_chunks_by_cursor() {
+    const RUN: &str = "d1000000-0000-7000-8000-000000000001";
+    const STAGE: &str = "019b0000-0000-7000-8000-0000000000f1";
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            for sql in [
+                include_str!("../../orchestration/migrations/0001_execution_state.sql"),
+                include_str!("../../orchestration/migrations/0003_stage_transcripts.sql"),
+            ] {
+                sqlx::raw_sql(sql)
+                    .execute(&db.migrate)
+                    .await
+                    .expect("apply the orchestration migrations");
+            }
+            sqlx::query(
+                "INSERT INTO execution_operations \
+                 (request_id, stage_name, attempt, stage_id, input_digest_set, created_at) \
+                 VALUES ($1::uuid, 'code', 1, $2::uuid, '[]'::jsonb, to_timestamp($3))",
+            )
+            .bind(RUN)
+            .bind(STAGE)
+            .bind(EPOCH_BASE)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: open operation row");
+
+            // 250 chunks, each a one-line assistant narration the display
+            // classifier turns into a `text` line.
+            sqlx::query(
+                "INSERT INTO stage_transcripts (request_id, stage_id, seq, content) \
+                 SELECT $1, $2, g, format('{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"chunk %s\"}]}}', g) \
+                 FROM generate_series(0, 249) AS g",
+            )
+            .bind(RUN)
+            .bind(STAGE)
+            .execute(&db.writer)
+            .await
+            .expect("seed: 250 transcript chunks");
+
+            let href = format!("/api/runs/{RUN}/transcript/{STAGE}.json");
+            let container = format!("mambo-plane-a-{RUN}-{STAGE}");
+            let proxy = format!("mambo-plane-a-proxy-{RUN}-{STAGE}");
+
+            // Page 1: the first 200 chunks, oldest first.
+            let (status, body) = get(db.dashboard_router(), &href).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("transcript json");
+            let chunks = page["chunks"].as_array().expect("chunks");
+            assert_eq!(chunks.len(), 200, "page 1 is the bounded 200-chunk page");
+            assert_eq!(chunks[0]["seq"], 0, "oldest first: {body}");
+            assert_eq!(chunks[199]["seq"], 199);
+            assert!(
+                chunks[0]["content"]
+                    .as_str()
+                    .expect("chunk content")
+                    .contains("chunk 0")
+            );
+            assert_eq!(page["next_seq"], 199, "row 200's seq is the cursor: {body}");
+            assert_eq!(page["total_chunks"], 250);
+            assert_eq!(page["stage_closed"], false);
+            assert_eq!(page["open"], true);
+            assert_eq!(page["runtime"], "sandbox");
+            assert_eq!(page["container_name"], container.as_str());
+            assert_eq!(page["proxy_container_name"], proxy.as_str());
+            // Every pre-existing response key is preserved.
+            assert_eq!(page["request_id"], RUN);
+            assert_eq!(page["stage_id"], STAGE);
+            assert_eq!(page["stage_name"], "code");
+            assert_eq!(page["attempt"], 1);
+            assert_eq!(
+                page["full_url"],
+                format!("/runs/{RUN}/stages/{STAGE}/transcript")
+            );
+            // The pre-classified display lines carry their chunk's seq.
+            let lines = page["lines"].as_array().expect("lines");
+            assert_eq!(lines.len(), 200);
+            assert_eq!(lines[0]["seq"], 0);
+            assert_eq!(lines[0]["kind"], "text");
+            assert_eq!(lines[0]["text"], "chunk 0");
+            assert_eq!(lines[199]["seq"], 199);
+            assert_eq!(lines[199]["text"], "chunk 199");
+
+            // The client's existing suffix-less URL addresses the same stage.
+            let (status, bare_body) = get(
+                db.dashboard_router(),
+                &format!("/api/runs/{RUN}/transcript/{STAGE}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{bare_body}");
+            let bare: serde_json::Value = serde_json::from_str(&bare_body).expect("transcript json");
+            assert_eq!(bare, page, "both URL forms serve the same page");
+
+            // Page 2: the remaining 50, cursor carried forward.
+            let (status, body) = get(db.dashboard_router(), &format!("{href}?after_seq=199")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("transcript json");
+            let chunks = page["chunks"].as_array().expect("chunks");
+            assert_eq!(chunks.len(), 50, "250 - 200 remaining: {body}");
+            assert_eq!(chunks[0]["seq"], 200);
+            assert_eq!(chunks[49]["seq"], 249);
+            assert_eq!(page["next_seq"], 249);
+            assert_eq!(
+                page["total_chunks"], 250,
+                "the stage total does not shrink with the cursor: {body}"
+            );
+            assert_eq!(page["stage_closed"], false);
+
+            // The tail page echoes the cursor it was given.
+            let (status, body) = get(db.dashboard_router(), &format!("{href}?after_seq=249")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("transcript json");
+            assert!(page["chunks"].as_array().expect("chunks").is_empty());
+            assert!(page["lines"].as_array().expect("lines").is_empty());
+            assert_eq!(
+                page["next_seq"], 249,
+                "the tail page echoes the cursor: {body}"
+            );
+
+            // Closing the stage flips the terminal marker, not the page.
+            sqlx::query(
+                "UPDATE execution_operations SET state = 'completed', \
+                 completed_at = to_timestamp($1), stage_verdict = 'pass', \
+                 completion_disposition = 'completed' \
+                 WHERE request_id = $2::uuid AND stage_id = $3::uuid",
+            )
+            .bind(EPOCH_BASE + 90.0)
+            .bind(RUN)
+            .bind(STAGE)
+            .execute(&db.migrate)
+            .await
+            .expect("seed: close the stage");
+            let (status, body) = get(db.dashboard_router(), &format!("{href}?after_seq=249")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("transcript json");
+            assert_eq!(
+                page["stage_closed"], true,
+                "a completed stage is closed: {body}"
+            );
+            assert_eq!(page["open"], false);
+            let (status, body) = get(db.dashboard_router(), &href).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("transcript json");
+            assert_eq!(page["chunks"].as_array().expect("chunks").len(), 200);
+            assert_eq!(page["stage_closed"], true);
+        })
+    })
+    .await;
+}
+
+/// MAMBO-8163-02-F3: a planning-plane transcript (no
+/// `execution_operations` row) reports the engine runtime, the model
+/// gateway container and no proxy — and still pages to a cursor-echoing
+/// tail page rather than 404ing once the window is past the last chunk.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn transcript_json_route_reports_the_engine_runtime_for_planning_stages() {
+    const RUN: &str = "d1000000-0000-7000-8000-000000000002";
+    const STAGE: &str = "019b0000-0000-7000-8000-0000000000f2";
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            for sql in [
+                include_str!("../../orchestration/migrations/0001_execution_state.sql"),
+                include_str!("../../orchestration/migrations/0003_stage_transcripts.sql"),
+            ] {
+                sqlx::raw_sql(sql)
+                    .execute(&db.migrate)
+                    .await
+                    .expect("apply the orchestration migrations");
+            }
+            let chunks = [
+                "[architect gateway request 1]\nDraft the plan for src/lib.rs",
+                "[architect gateway response 1]\nHere is the plan outline.",
+            ];
+            for (seq, content) in chunks.iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO stage_transcripts (request_id, stage_id, seq, content) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(RUN)
+                .bind(STAGE)
+                .bind(i64::try_from(seq).unwrap())
+                .bind(*content)
+                .execute(&db.writer)
+                .await
+                .expect("seed: planning transcript chunk");
+            }
+
+            let href = format!("/api/runs/{RUN}/transcript/{STAGE}.json");
+            let (status, body) = get(db.dashboard_router(), &href).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("transcript json");
+            assert_eq!(page["runtime"], "engine");
+            assert_eq!(page["container_name"], "mambo-engine (model-gateway)");
+            assert!(
+                page["proxy_container_name"].is_null(),
+                "the engine has no proxy twin: {body}"
+            );
+            assert_eq!(page["stage_name"], "stage");
+            assert_eq!(page["attempt"], 0);
+            assert_eq!(page["stage_closed"], false);
+            assert_eq!(page["open"], true);
+            assert_eq!(page["total_chunks"], 2);
+            assert_eq!(page["next_seq"], 1);
+            let lines = page["lines"].as_array().expect("lines");
+            assert_eq!(lines.len(), 4, "two source lines per chunk: {body}");
+            assert_eq!(lines[0]["seq"], 0);
+            assert_eq!(lines[0]["text"], "[architect gateway request 1]");
+            assert_eq!(lines[1]["seq"], 0);
+            assert_eq!(lines[1]["text"], "Draft the plan for src/lib.rs");
+            assert_eq!(lines[2]["seq"], 1);
+            assert_eq!(lines[3]["seq"], 1);
+            assert_eq!(lines[0]["kind"], "raw");
+
+            // Paging past the last chunk still answers, echoing the cursor.
+            let (status, body) = get(db.dashboard_router(), &format!("{href}?after_seq=1")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: serde_json::Value = serde_json::from_str(&body).expect("transcript json");
+            assert!(page["chunks"].as_array().expect("chunks").is_empty());
+            assert_eq!(page["next_seq"], 1);
+        })
+    })
+    .await;
+}
+
+/// MAMBO-8163-02-F3: a present-but-malformed `after_seq` is a 400, never
+/// an absent cursor — rejected before any database access, so the answer
+/// does not depend on the run, the stage, or the schema.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn transcript_json_route_rejects_a_malformed_cursor_before_any_read() {
+    const RUN: &str = "d1000000-0000-7000-8000-000000000003";
+    const STAGE: &str = "019b0000-0000-7000-8000-0000000000f3";
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            // No migrations: the 400 must fire before any SQL, so the
+            // schema state cannot matter.
+            let href = format!("/api/runs/{RUN}/transcript/{STAGE}.json");
+            for bad in ["abc", "", "1.5", "5x", "+"] {
+                let (status, body) =
+                    get(db.dashboard_router(), &format!("{href}?after_seq={bad}")).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "after_seq={bad:?} must be a 400: {body}"
+                );
+                let error: serde_json::Value = serde_json::from_str(&body).expect("error json");
+                assert!(
+                    error["error"]
+                        .as_str()
+                        .expect("error message")
+                        .contains("after_seq"),
+                    "the error names the parameter: {body}"
+                );
+            }
+            // The same malformed cursor against an unknown run is still a
+            // 400 — the parse precedes every database read.
+            let (status, _) = get(
+                db.dashboard_router(),
+                &format!(
+                    "/api/runs/00000000-0000-7000-8000-000000000000/transcript/{STAGE}.json?after_seq=abc"
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            // Without a cursor the route reads the schema and 404s when
+            // the transcript surface is absent.
+            let (status, _) = get(db.dashboard_router(), &href).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        })
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------
 // MAMBO-5-12: the unified pipeline run view.
 // ---------------------------------------------------------------------

@@ -1,5 +1,6 @@
 //! SALSA-3-42 live agent transcript tail — the `stage_transcripts` reads
-//! plus the pure line presentation.
+//! plus the pure line presentation, extended (MAMBO-8163-02-F3) with the
+//! cursor page the JSON route tails with.
 //!
 //! The stage runner streams redacted agent stdout into the append-only
 //! `stage_transcripts` table while a probabilistic stage runs; this
@@ -17,6 +18,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
 
 /// Transcript tail window: the page renders at most this many of the
 /// most recent chunks (tail-first), keeping the page bounded no matter
@@ -74,6 +76,31 @@ pub async fn transcript_capability(pool: &PgPool) -> Result<bool, sqlx::Error> {
     let row = sqlx::query(CAPABILITY_SQL).fetch_one(pool).await?;
     Ok(row.try_get("has_stage_transcripts")? && row.try_get("has_execution_operations")?)
 }
+
+/// The cursor page read (MAMBO-8163-02-F3): the chunks strictly after the
+/// cursor, oldest first, bounded by the same 200-chunk page limit. The
+/// absent cursor is the `i64::MIN` sentinel bound into the one SQL text,
+/// so "start of the transcript" and "after seq N" are the same statement
+/// (`seq >= 0` by schema, so every chunk is past the sentinel).
+const PAGE_SQL: &str = "SELECT seq, content FROM stage_transcripts \
+     WHERE request_id = $1 AND stage_id = $2 AND seq > $3 \
+     ORDER BY seq ASC LIMIT 200";
+
+/// The stage's label and terminal marker plus its total chunk count, in
+/// exactly one row: the single-row anchor keeps the count even when the
+/// stage wrote no `execution_operations` row (planning-plane transcripts)
+/// or the cursor page came back empty. `state = 'completed'` is the
+/// schema's terminal marker — the page's fullness never decides closure.
+const PAGE_STATE_SQL: &str = "SELECT o.stage_name, o.attempt::bigint AS attempt, \
+     (o.state <> 'completed') AS open, \
+     (SELECT COUNT(*)::bigint FROM stage_transcripts t \
+       WHERE t.request_id = $1 AND t.stage_id = $2) AS total_chunks \
+     FROM (SELECT 1) AS anchor \
+     LEFT JOIN LATERAL ( \
+       SELECT stage_name, attempt, state FROM execution_operations \
+       WHERE request_id::text = $1 AND stage_id::text = $2 \
+       ORDER BY attempt DESC LIMIT 1 \
+     ) o ON TRUE";
 
 /// One transcript link on the run detail page. The three labeled fields
 /// come from the stage's `execution_operations` row and are `None` when
@@ -239,6 +266,204 @@ pub async fn transcript_tail(
         total_chunks,
         chunks,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Incremental cursor paging (MAMBO-8163-02-F3): the JSON route's page, its
+// runtime/container identity, and the pure parameter parsing.
+// ---------------------------------------------------------------------------
+
+/// The runtime vocabulary for a stage: execution stages run in the Docker
+/// sandbox plane, planning stages in the engine
+/// (`docs/design/dashboard-v2-spec.md` §2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageRuntime {
+    Engine,
+    Sandbox,
+}
+
+impl StageRuntime {
+    /// The wire value the transcript route reports.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Engine => "engine",
+            Self::Sandbox => "sandbox",
+        }
+    }
+}
+
+/// The stage names that execute in the sandbox plane; everything else is
+/// a planning stage. The single vocabulary for the dashboard — the
+/// overview's live-stage rows classify through this function too.
+const EXECUTION_STAGES: [&str; 8] = [
+    "scaffold",
+    "code",
+    "verify",
+    "review",
+    "fix",
+    "test",
+    "security-review",
+    "package-pr",
+];
+
+/// Classifies a stage name into its runtime.
+#[must_use]
+pub fn runtime_for_stage(stage_name: &str) -> StageRuntime {
+    if EXECUTION_STAGES.contains(&stage_name) {
+        StageRuntime::Sandbox
+    } else {
+        StageRuntime::Engine
+    }
+}
+
+/// The engine's container identity for planning stages: the model gateway,
+/// never a per-stage sandbox (`docs/design/dashboard-v2-spec.md` §2.5).
+pub const ENGINE_CONTAINER_NAME: &str = "mambo-engine (model-gateway)";
+
+/// Deterministic container identity for a stage, mirroring
+/// `crates/sandbox/src/names.rs` — the single source the sandbox plane
+/// launches with (`mambo-plane-a-{request_id}-{stage_id}` and its
+/// `mambo-plane-a-proxy-…` twin). The dashboard never talks to Docker (no
+/// socket is mounted), so the identity is derived, never discovered.
+#[must_use]
+pub fn container_names(
+    request_id: &Uuid,
+    stage_id: &str,
+    runtime: StageRuntime,
+) -> (String, Option<String>) {
+    match runtime {
+        StageRuntime::Engine => (ENGINE_CONTAINER_NAME.to_owned(), None),
+        StageRuntime::Sandbox => {
+            let suffix = format!("{request_id}-{stage_id}");
+            (
+                format!("mambo-plane-a-{suffix}"),
+                Some(format!("mambo-plane-a-proxy-{suffix}")),
+            )
+        }
+    }
+}
+
+/// A rejected query parameter: the route answers 400 before any database
+/// access, never treating a malformed value as an absent one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadRequest;
+
+/// Parses the optional `?after_seq=` cursor. Absent is `None`; any present
+/// value that is not a base-10 `i64` (including the empty string) is
+/// rejected — a malformed cursor is never silently treated as absent.
+///
+/// # Errors
+///
+/// [`BadRequest`] when a value is present but not an `i64`.
+pub fn parse_after_seq(raw: Option<&str>) -> Result<Option<i64>, BadRequest> {
+    match raw {
+        None => Ok(None),
+        Some(value) => value.parse::<i64>().map(Some).map_err(|_| BadRequest),
+    }
+}
+
+/// One cursor page of a stage's transcript: the chunks after the cursor in
+/// chronological order plus what the route reports about them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptPage {
+    pub stage_name: String,
+    pub attempt: i64,
+    /// The stage's terminal marker (`execution_operations.state` reached
+    /// `completed`), never the page's fullness.
+    pub stage_closed: bool,
+    /// Total persisted chunks for the stage (the page may be smaller).
+    pub total_chunks: i64,
+    /// The page's chunks in ascending `seq` order.
+    pub chunks: Vec<(i64, String)>,
+    /// Highest `seq` on the page, else the echoed cursor.
+    pub next_seq: Option<i64>,
+}
+
+/// Reads one cursor page of a stage's transcript. `None` when neither an
+/// operation row nor any persisted chunk exists for
+/// `(request_id, stage_id)` — the route 404s rather than render an empty
+/// claim. Three SELECT-only round trips at most: the capability probe, the
+/// stage/total read, and the page itself.
+pub async fn transcript_tail_page(
+    pool: &PgPool,
+    request_id: &str,
+    stage_id: &str,
+    after_seq: Option<i64>,
+) -> Result<Option<TranscriptPage>, sqlx::Error> {
+    if !transcript_capability(pool).await? {
+        return Ok(None);
+    }
+    let state = sqlx::query(PAGE_STATE_SQL)
+        .bind(request_id)
+        .bind(stage_id)
+        .fetch_one(pool)
+        .await?;
+    let stage_name: Option<String> = state.try_get("stage_name")?;
+    let total_chunks: i64 = state.try_get("total_chunks")?;
+    if stage_name.is_none() && total_chunks == 0 {
+        return Ok(None);
+    }
+    let rows = sqlx::query(PAGE_SQL)
+        .bind(request_id)
+        .bind(stage_id)
+        .bind(after_seq.unwrap_or(i64::MIN))
+        .fetch_all(pool)
+        .await?;
+    let mut chunks = Vec::with_capacity(rows.len());
+    for row in &rows {
+        chunks.push((row.try_get("seq")?, row.try_get::<String, _>("content")?));
+    }
+    // The cursor the client polls with next: the page's highest `seq`, or
+    // the cursor it sent when the page is empty (the tail page).
+    let next_seq = chunks.iter().map(|(seq, _)| *seq).max().or(after_seq);
+    let (stage_name, attempt, open) = match stage_name {
+        Some(stage_name) => (
+            stage_name,
+            state.try_get::<i64, _>("attempt")?,
+            state.try_get::<bool, _>("open")?,
+        ),
+        // A transcript without an operation row (planning-plane stages
+        // write none) still pages; it cannot be declared closed.
+        None => ("stage".to_owned(), 0, true),
+    };
+    Ok(Some(TranscriptPage {
+        stage_name,
+        attempt,
+        stage_closed: !open,
+        total_chunks,
+        chunks,
+        next_seq,
+    }))
+}
+
+/// One pre-classified display line of a cursor page: the `seq` of the
+/// chunk it came from, its display class, and its display text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedLine {
+    pub seq: i64,
+    pub kind: &'static str,
+    pub text: String,
+}
+
+/// Classifies a page of chunks with the same display classifier the
+/// transcript pages render: one entry per non-empty source line, in page
+/// order, carrying the `seq` of its chunk. Pure and infallible.
+#[must_use]
+pub fn classified_lines(chunks: &[(i64, String)]) -> Vec<ClassifiedLine> {
+    let mut out = Vec::new();
+    for (seq, content) in chunks {
+        for source in content.lines().filter(|line| !line.trim().is_empty()) {
+            for line in classify_line(source).lines {
+                out.push(ClassifiedLine {
+                    seq: *seq,
+                    kind: line.kind,
+                    text: line.text,
+                });
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -961,5 +1186,161 @@ mod tests {
     fn tail_sql_is_bounded_and_tail_first() {
         assert!(TAIL_SQL.contains("ORDER BY seq DESC"), "newest chunks");
         assert!(TAIL_SQL.contains("LIMIT $3"), "bounded page size");
+    }
+
+    #[test]
+    fn parse_after_seq_accepts_absent_and_integers_and_rejects_malformed() {
+        assert_eq!(parse_after_seq(None), Ok(None));
+        for (raw, expected) in [
+            ("0", 0),
+            ("42", 42),
+            ("-5", -5),
+            (&i64::MAX.to_string(), i64::MAX),
+            (&i64::MIN.to_string(), i64::MIN),
+        ] {
+            assert_eq!(
+                parse_after_seq(Some(raw)),
+                Ok(Some(expected)),
+                "{raw:?} is a valid cursor"
+            );
+        }
+        for malformed in ["abc", "", "1.5", " 5", "5 ", "12abc", "+", "1e3"] {
+            assert_eq!(
+                parse_after_seq(Some(malformed)),
+                Err(BadRequest),
+                "{malformed:?} must be rejected, never treated as absent"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_for_stage_classifies_execution_and_planning_stages() {
+        for stage in [
+            "scaffold",
+            "code",
+            "verify",
+            "review",
+            "fix",
+            "test",
+            "security-review",
+            "package-pr",
+        ] {
+            assert_eq!(
+                runtime_for_stage(stage),
+                StageRuntime::Sandbox,
+                "{stage} runs in the sandbox plane"
+            );
+        }
+        for stage in [
+            "product",
+            "architect",
+            "critique",
+            "happy-gate",
+            "tickets",
+            "plan",
+            "decompose",
+            "prd",
+            "intake-classify",
+            "context-snapshot",
+            // The route's label for a transcript with no operation row.
+            "stage",
+        ] {
+            assert_eq!(
+                runtime_for_stage(stage),
+                StageRuntime::Engine,
+                "{stage} runs in the engine"
+            );
+        }
+        assert_eq!(StageRuntime::Engine.as_str(), "engine");
+        assert_eq!(StageRuntime::Sandbox.as_str(), "sandbox");
+    }
+
+    #[test]
+    fn container_names_mirror_the_sandbox_names_and_the_engine_identity() {
+        let request_id =
+            Uuid::parse_str("019b0000-0000-7000-8000-0000000000d1").expect("uuid fixture");
+        assert_eq!(
+            container_names(
+                &request_id,
+                "019b0000-0000-7000-8000-0000000000e2",
+                StageRuntime::Sandbox
+            ),
+            (
+                format!("mambo-plane-a-{request_id}-019b0000-0000-7000-8000-0000000000e2"),
+                Some(format!(
+                    "mambo-plane-a-proxy-{request_id}-019b0000-0000-7000-8000-0000000000e2"
+                )),
+            ),
+            "sandbox stages carry the names.rs container and proxy twin"
+        );
+        assert_eq!(
+            container_names(
+                &request_id,
+                "019b0000-0000-7000-8000-0000000000e2",
+                StageRuntime::Engine
+            ),
+            (ENGINE_CONTAINER_NAME.to_owned(), None),
+            "engine stages report the model-gateway container and no proxy"
+        );
+    }
+
+    #[test]
+    fn classified_lines_carry_the_chunk_seq_kind_and_text() {
+        let chunks = vec![
+            (
+                7_i64,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the ticket.\nThen editing."},{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}"#
+                    .to_owned(),
+            ),
+            (9_i64, "plain progress text\n\n".to_owned()),
+        ];
+        assert_eq!(
+            classified_lines(&chunks),
+            vec![
+                ClassifiedLine {
+                    seq: 7,
+                    kind: "text",
+                    text: "Reading the ticket.".to_owned(),
+                },
+                ClassifiedLine {
+                    seq: 7,
+                    kind: "text",
+                    text: "Then editing.".to_owned(),
+                },
+                ClassifiedLine {
+                    seq: 7,
+                    kind: "tool",
+                    text: "Bash: cargo test".to_owned(),
+                },
+                ClassifiedLine {
+                    seq: 9,
+                    kind: "raw",
+                    text: "plain progress text".to_owned(),
+                },
+            ],
+            "the display classifier runs per source line, tagged with its chunk's seq"
+        );
+    }
+
+    #[test]
+    fn page_sql_is_cursor_scoped_ascending_and_bounded_by_the_tail_limit() {
+        assert!(
+            PAGE_SQL.contains("AND seq > $3 ORDER BY seq ASC LIMIT 200"),
+            "the cursor predicate is fixed: {PAGE_SQL}"
+        );
+        assert!(
+            PAGE_SQL.contains(&format!("LIMIT {TAIL_CHUNK_LIMIT}")),
+            "the page bound is the transcript tail limit"
+        );
+        for sql in [PAGE_SQL, PAGE_STATE_SQL] {
+            assert!(sql.starts_with("SELECT "), "SELECT-only read model");
+            for verb in ["INSERT", "UPDATE", "DELETE", "ALTER", "DROP"] {
+                assert!(!sql.contains(verb), "{verb} must not appear in {sql}");
+            }
+        }
+        assert!(
+            PAGE_STATE_SQL.contains("(o.state <> 'completed') AS open"),
+            "stage closure comes from the stage's terminal marker"
+        );
     }
 }
