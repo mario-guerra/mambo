@@ -140,6 +140,10 @@ pub fn router(state: DashboardState) -> Router {
         .route("/assets/js/format.js", get(workbench_format_js))
         .route("/assets/js/components.js", get(workbench_components_js))
         .route("/assets/js/api.js", get(workbench_api_js))
+        .route("/assets/js/app.js", get(workbench_app_js))
+        .route("/assets/js/containers.js", get(workbench_containers_js))
+        .route("/assets/js/dag.js", get(workbench_dag_js))
+        .route("/assets/js/detail.js", get(workbench_detail_js))
         .route("/runs", get(index))
         .route("/runs/{request_id}", get(run_detail))
         .route("/sessions/{request_id}", get(session_view))
@@ -853,6 +857,58 @@ async fn workbench_api_js() -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         include_str!("../assets/js/api.js"),
+    )
+        .into_response()
+}
+
+/// Browser ES module: application bootstrap, routing, overview, dialog.
+async fn workbench_app_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/js/app.js"),
+    )
+        .into_response()
+}
+
+/// Browser ES module: live containers surface.
+async fn workbench_containers_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/js/containers.js"),
+    )
+        .into_response()
+}
+
+/// Browser ES module: program DAG surface.
+async fn workbench_dag_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/js/dag.js"),
+    )
+        .into_response()
+}
+
+/// Browser ES module: full-width Ticket Detail surface.
+async fn workbench_detail_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/js/detail.js"),
     )
         .into_response()
 }
