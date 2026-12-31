@@ -525,7 +525,7 @@ fn the_typefaces_are_self_hosted_with_their_licenses() {
 #[test]
 fn every_route_is_preserved_and_read_only() {
     let source = read("src/lib.rs");
-    const ROUTES: [&str; 29] = [
+    const ROUTES: [&str; 33] = [
         "\"/health\"",
         "\"/\"",
         "\"/api/overview\"",
@@ -537,6 +537,10 @@ fn every_route_is_preserved_and_read_only() {
         "\"/assets/js/format.js\"",
         "\"/assets/js/components.js\"",
         "\"/assets/js/api.js\"",
+        "\"/assets/js/app.js\"",
+        "\"/assets/js/containers.js\"",
+        "\"/assets/js/dag.js\"",
+        "\"/assets/js/detail.js\"",
         "\"/runs\"",
         "\"/runs/{request_id}\"",
         "\"/sessions/{request_id}\"",
@@ -1659,15 +1663,30 @@ fn the_workbench_template_carries_the_running_now_and_paused_mounts() {
 #[tokio::test]
 async fn the_live_projections_render_through_text_safe_dom_apis() {
     let assets = served_workbench_js().await;
-    for module in [
+    let mut required_modules = [
         "/assets/js/format.js",
         "/assets/js/components.js",
         "/assets/js/api.js",
-    ] {
+        "/assets/js/app.js",
+        "/assets/js/containers.js",
+        "/assets/js/dag.js",
+        "/assets/js/detail.js",
+    ]
+    .to_vec();
+    required_modules.sort();
+    for module in required_modules {
         assert!(
             assets.iter().any(|(path, _)| path == module),
             "the workbench module graph must serve {module}"
         );
+    }
+    for (path, js) in &assets {
+        if path.starts_with("/assets/js/") && path != "/assets/js/api.js" {
+            assert!(
+                js.contains("textContent"),
+                "{path} must render API text through textContent"
+            );
+        }
     }
     for (path, js) in &assets {
         for forbidden in [
@@ -1760,6 +1779,462 @@ async fn the_live_projections_render_through_text_safe_dom_apis() {
         !entry.contains("document.createElement"),
         "no monolithic renderer may remain in workbench.js"
     );
+
+    let module_source = |path: &str| -> &str {
+        assets
+            .iter()
+            .find(|(candidate, _)| candidate.as_str() == path)
+            .map(|(_, js)| js.as_str())
+            .unwrap_or_else(|| panic!("{path} must serve"))
+    };
+    let app = module_source("/assets/js/app.js");
+    assert!(
+        app.contains("export function bootstrap("),
+        "app.js must export bootstrap"
+    );
+    assert!(
+        app.contains("export function createLogReader("),
+        "app.js must export the log-reader dialog factory"
+    );
+    assert!(
+        app.contains("export function createStreamCoordinator("),
+        "app.js must export the shared-stream coordinator"
+    );
+    let containers = module_source("/assets/js/containers.js");
+    assert!(
+        containers.contains("export function createContainersSurface("),
+        "containers.js must export the containers surface"
+    );
+    let dag = module_source("/assets/js/dag.js");
+    assert!(
+        dag.contains("export function computeDagLayout(")
+            && dag.contains("export function edgeBezier("),
+        "dag.js must export the layout and bezier helpers"
+    );
+    let detail = module_source("/assets/js/detail.js");
+    assert!(
+        detail.contains("export function createDetailSurface(")
+            && detail.contains("export function parseDurationSeconds(")
+            && detail.contains("export function barWidthPercent("),
+        "detail.js must export the detail surface and timeline duration helpers"
+    );
+}
+
+/// AC — `workbench.js` composes the complete seven-module graph: every
+/// relative import resolves to a served `/assets/js/*.js` module.
+#[tokio::test]
+async fn workbench_module_graph_is_complete_and_wired() {
+    let assets = served_workbench_js().await;
+    for name in [
+        "api.js",
+        "format.js",
+        "components.js",
+        "app.js",
+        "containers.js",
+        "dag.js",
+        "detail.js",
+    ] {
+        assert!(
+            assets
+                .iter()
+                .any(|(path, _)| path == &format!("/assets/js/{name}")),
+            "module {name} must be served from /assets/js/"
+        );
+    }
+    for (path, js) in &assets {
+        let mut search = js.as_str();
+        while let Some(index) = search.find("from './js/") {
+            let rest = &search[index + "from './js/".len()..];
+            let end = rest.find('\'').expect("import specifier closes");
+            let target = format!("/assets/js/{}", &rest[..end]);
+            assert!(
+                assets.iter().any(|(candidate, _)| candidate == &target),
+                "{path} imports {target} which the router does not serve"
+            );
+            search = &rest[end..];
+        }
+        let mut search = js.as_str();
+        while let Some(index) = search.find("from './") {
+            let rest = &search[index + "from './".len()..];
+            let end = rest.find('\'').expect("import specifier closes");
+            let specifier = &rest[..end];
+            if !specifier.starts_with("js/") && !specifier.contains('/') {
+                let target = format!("/assets/js/{specifier}");
+                assert!(
+                    assets.iter().any(|(candidate, _)| candidate == &target),
+                    "{path} imports {target} which the router does not serve"
+                );
+            }
+            search = &rest[end..];
+        }
+    }
+}
+
+/// AC — Overview is the calm three-band surface: Needs your move hidden at
+/// zero, Running now, Recent work / All history; one solid amber primary
+/// CTA; no KPI strip, bottom shortcut bar, or duplicate Running-now rows.
+#[tokio::test]
+async fn the_overview_surface_is_calm_three_bands_with_one_primary_cta() {
+    let assets = served_workbench_js().await;
+    let app = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/app.js")
+        .map(|(_, js)| js.as_str())
+        .expect("app.js serves");
+    for copy in [
+        "Needs your move",
+        "Running now",
+        "Recent work / All history",
+        "No active executions right now",
+        "Watch live containers",
+        "Copy CLI",
+    ] {
+        assert!(
+            app.contains(copy),
+            "the overview surface must carry `{copy}`"
+        );
+    }
+    assert!(
+        app.contains("buildBand(")
+            && app.contains("buildTicketRow(")
+            && app.contains("buildTicketIdentity("),
+        "the overview must build its bands and rows through the safe DOM builders"
+    );
+    assert_eq!(
+        app.matches("'primary-cta'").count(),
+        1,
+        "exactly one solid amber primary CTA is constructed in the overview"
+    );
+    assert!(
+        app.contains("hidden: needs.length === 0"),
+        "the Needs-your-move band must be hidden when it has zero rows"
+    );
+    assert!(
+        app.contains("runningKeys") && app.contains("recentRunRows("),
+        "Recent work must exclude the rows already shown in Running now"
+    );
+    for path in [
+        "/assets/js/app.js",
+        "/assets/js/containers.js",
+        "/assets/js/dag.js",
+        "/assets/js/detail.js",
+    ] {
+        let js = assets
+            .iter()
+            .find(|(candidate, _)| candidate.as_str() == path)
+            .map(|(_, js)| js.as_str())
+            .expect("module serves");
+        assert!(
+            !js.contains("kpi-grid") && !js.contains("kpi-card"),
+            "{path} must not render a four-card KPI strip"
+        );
+        assert!(
+            !js.contains("shortcut-bar") && !js.contains("keyboard-footer"),
+            "{path} must not render a fixed bottom shortcut bar"
+        );
+    }
+}
+
+/// AC — the Containers surface is a two-column active grid with one-column
+/// and calm idle states, global Clean/Raw JSONL and Following/Paused
+/// toggles, surgical incremental DOM append from the shared `?after_seq=N`
+/// stream, and Expand ⤢ triggers.
+#[tokio::test]
+async fn the_containers_surface_is_a_live_two_column_grid() {
+    let assets = served_workbench_js().await;
+    let containers = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/containers.js")
+        .map(|(_, js)| js.as_str())
+        .expect("containers.js serves");
+    assert!(
+        containers.contains("repeat(2, minmax(0, 1fr))"),
+        "two or more active containers render in a two-column grid"
+    );
+    assert!(
+        containers.contains("minmax(0, 1fr)") && containers.contains("gridColumnTemplate"),
+        "one active container collapses to a single column"
+    );
+    assert!(
+        containers.contains("buildIdleState(")
+            && containers.contains("No active containers right now"),
+        "zero active containers render a calm idle line"
+    );
+    assert!(
+        containers.contains("buildGlobalToggles(")
+            && containers.contains("onModeChange")
+            && containers.contains("onFollowingChange"),
+        "containers must offer global Clean/Raw JSONL and Following/Paused toggles"
+    );
+    assert!(
+        containers.contains("buildExpandButton("),
+        "container cards must render the Expand ⤢ trigger"
+    );
+    assert!(
+        containers.contains("after_seq"),
+        "the containers surface must document its use of the ?after_seq=N cursor stream"
+    );
+    assert!(
+        containers.contains("seq > previousSeq") && containers.contains("appendLineNodes("),
+        "the surface must append only lines newer than the cursor without re-rendering"
+    );
+    assert!(
+        containers.contains("stage_closed") && containers.contains("coordinator.follow("),
+        "containers must subscribe to the shared stream and stop on stage_closed"
+    );
+    assert!(
+        !containers.contains("setInterval(") && !containers.contains("runStageFetch"),
+        "the surface must not own a second transcript poll"
+    );
+}
+
+/// AC — the DAG surface snaps bezier edges to measured node left/right
+/// center ports, keeps member IDs and footers single-line, routes node
+/// clicks to Ticket Detail, and re-measures unconditionally on every resize.
+#[tokio::test]
+async fn the_dag_surface_snaps_edges_to_ports_and_remeasures_on_resize() {
+    let assets = served_workbench_js().await;
+    let dag = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/dag.js")
+        .map(|(_, js)| js.as_str())
+        .expect("dag.js serves");
+    assert!(
+        dag.contains("document.createElementNS(") && dag.contains("'path'"),
+        "edges must be built as SVG path nodes"
+    );
+    assert!(
+        dag.contains("edgeBezier(") && dag.contains("getBoundingClientRect("),
+        "edge curves must be computed from measured node boxes"
+    );
+    assert!(
+        dag.contains("right: rect.right - canvasRect.left")
+            && dag.contains("left: rect.left - canvasRect.left")
+            && dag.contains("rect.height / 2"),
+        "ports must snap to the node right/left center"
+    );
+    assert!(
+        dag.contains("id.style.whiteSpace = 'nowrap'")
+            && dag.contains("foot.style.whiteSpace = 'nowrap'"),
+        "member_id and footer must remain single-line"
+    );
+    assert!(
+        dag.contains("#/tickets/") && dag.contains("navigate(routeFor(target))"),
+        "node clicks must route to full-width Ticket Detail"
+    );
+    let resize_start = dag
+        .find("resizeHandler = () => {")
+        .expect("dag.js must install a resize handler");
+    let resize_body = &dag[resize_start..resize_start + 160];
+    assert!(
+        resize_body.contains("measureEdges();"),
+        "resize must re-measure node ports: {resize_body}"
+    );
+    assert!(
+        dag.contains("window.addEventListener('resize', resizeHandler)"),
+        "the resize handler must be bound to the window"
+    );
+    assert!(
+        dag.contains("export function computeDagLayout("),
+        "the DAG layout must be a shared pure helper"
+    );
+}
+
+/// AC — Ticket Detail is the full-width two-column surface with a four
+/// column slice grid, clickable proportional Stage Timeline, real durations
+/// or an em dash, proper call pluralization, sticky Stage Log and Run
+/// Provenance, and no emoji.
+#[tokio::test]
+async fn the_detail_surface_is_full_width_with_a_proportional_timeline() {
+    let assets = served_workbench_js().await;
+    let detail = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/detail.js")
+        .map(|(_, js)| js.as_str())
+        .expect("detail.js serves");
+    assert!(
+        detail.contains("SLICE_GRID_COLUMNS = '82px minmax(0, 1fr) 98px 118px'"),
+        "the planned slices must use the fixed four-column grid"
+    );
+    assert!(
+        detail.contains("gridTemplateColumns = SLICE_GRID_COLUMNS"),
+        "slice rows must apply the four-column grid"
+    );
+    assert!(
+        detail.contains("ticket-detail") && detail.contains("detail-rail"),
+        "detail must render the full-width two-column layout with a sticky rail"
+    );
+    assert!(
+        detail.contains("Stage Timeline"),
+        "the left column must carry the Stage Timeline"
+    );
+    assert!(
+        detail.contains("formatCallCount(") && detail.contains("formatDuration("),
+        "stage rows must use the shared duration and call-count formatters"
+    );
+    assert!(
+        detail.contains("barWidthPercent(") && detail.contains("style.width = `${pct}%`"),
+        "timeline bars must be proportional to stage duration"
+    );
+    assert!(
+        detail.contains("addEventListener('click', () => selectStage(stage))"),
+        "every stage row must be clickable to load its log"
+    );
+    assert!(
+        detail.contains("'Stage Log'") && detail.contains("'Run Provenance'"),
+        "the sticky rail must carry Stage Log and Run Provenance"
+    );
+    assert!(
+        detail.contains("PRESERVED_SUMMARY_NOTICE")
+            && detail.contains("permanent summary preserved"),
+        "missing transcripts must render the calm preserved-summary notice"
+    );
+    for ch in detail.chars() {
+        let code = ch as u32;
+        assert!(
+            !(0x1F000..=0x1FAFF).contains(&code),
+            "detail surface must not contain emoji U+{code:04X}"
+        );
+    }
+}
+
+/// AC — the log reader is a native `<dialog class="console-modal"
+/// closedby="any">` with live filter, Clean/Raw JSONL, dialog-local
+/// Following/Paused, Copy log, Esc close, and a pointerdown/pointerup
+/// light-dismiss fallback.
+#[tokio::test]
+async fn the_log_reader_is_a_native_full_screen_dialog_with_live_controls() {
+    let assets = served_workbench_js().await;
+    let app = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/app.js")
+        .map(|(_, js)| js.as_str())
+        .expect("app.js serves");
+    assert!(
+        app.contains("document.createElement('dialog')")
+            && app.contains("dialog.className = 'console-modal'")
+            && app.contains("dialog.setAttribute('closedby', 'any')"),
+        "the log reader must be a native console-modal dialog with closedby=any"
+    );
+    assert!(
+        app.contains("showModal"),
+        "the log reader must open as a native modal"
+    );
+    for copy in [
+        "Filter lines...",
+        "Copy log",
+        "Close (Esc)",
+        "Clean",
+        "Raw JSONL",
+        "Following",
+        "Paused",
+    ] {
+        assert!(
+            app.contains(copy) || assets.iter().any(|(_, js)| js.contains(copy)),
+            "the log reader must expose `{copy}`"
+        );
+    }
+    assert!(
+        app.contains("filterInput.addEventListener('input'"),
+        "typing in Filter lines must update the log live"
+    );
+    assert!(
+        app.contains("buildGlobalToggles(")
+            && app.contains("onFollowingChange")
+            && app.contains("coordinator.setOwnerFollowing(ownerId, session.following)"),
+        "the dialog must keep its own Following/Paused state"
+    );
+    assert!(
+        app.contains("dialog.addEventListener('cancel'") && app.contains("event.key === 'Escape'"),
+        "Esc must close the log reader"
+    );
+    assert!(
+        app.contains("dialog.addEventListener('pointerdown'")
+            && app.contains("dialog.addEventListener('pointerup'")
+            && app.contains("pointInsideDialog("),
+        "light dismiss must use a pointerdown/pointerup fallback"
+    );
+    assert!(
+        app.contains("coordinator.release(ownerId)"),
+        "closing the dialog must release only the dialog subscriber"
+    );
+    let css = read("assets/workbench.css");
+    for needle in [
+        "width: min(1480px, 96vw)",
+        "height: 92dvh",
+        "overscroll-behavior: contain",
+        "flex-direction: column",
+    ] {
+        assert!(css.contains(needle), "console-modal must carry `{needle}`");
+    }
+}
+
+/// AC — polling and stop rules: Overview every 5s, per-stage tails every
+/// 2s only while the stage is open and the document visible; one shared
+/// stream per stage; at least one follower keeps the transport polling
+/// while toggles remain independent.
+#[tokio::test]
+async fn polling_and_following_rules_share_streams_without_hidden_tails() {
+    let assets = served_workbench_js().await;
+    let api = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/api.js")
+        .map(|(_, js)| js.as_str())
+        .expect("api.js serves");
+    assert!(
+        api.contains("OVERVIEW_POLL_MS = 5000") && api.contains("TRANSCRIPT_POLL_MS = 2000"),
+        "the shared transport must poll overview at 5s and transcript tails at 2s"
+    );
+    assert!(
+        api.contains("visibilityState")
+            && api.contains("stage_closed")
+            && api.contains("after_seq="),
+        "the transport must pause when hidden and stop on stage_closed"
+    );
+    let app = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/app.js")
+        .map(|(_, js)| js.as_str())
+        .expect("app.js serves");
+    assert!(
+        app.contains("startOverviewPolling(")
+            && app.contains("subscribeStage,")
+            && app.contains("setFollowing as setStageFollowing"),
+        "app bootstrap must wire api.js polling to the surfaces"
+    );
+    assert!(
+        app.contains("document.addEventListener('visibilitychange'")
+            && app.contains("pauseAll()")
+            && app.contains("resumeAll()"),
+        "app bootstrap must handle document visibility"
+    );
+    assert!(
+        app.contains("setFollow(entry.stageId, anyFollowing(entry))"),
+        "the transport must poll while at least one subscriber follows"
+    );
+    assert!(
+        app.contains("owner.following = Boolean(following)"),
+        "changing one follower must not mutate another follower's state"
+    );
+    assert!(
+        app.contains("follow(ownerId") && app.contains("coordinator.release(ownerId)"),
+        "the dialog subscribes to the shared stream and releases only its subscriber"
+    );
+    for path in [
+        "/assets/js/containers.js",
+        "/assets/js/dag.js",
+        "/assets/js/detail.js",
+    ] {
+        let js = assets
+            .iter()
+            .find(|(candidate, _)| candidate.as_str() == path)
+            .map(|(_, js)| js.as_str())
+            .expect("module serves");
+        assert!(
+            !js.contains("setInterval("),
+            "{path} must not create its own polling timer"
+        );
+    }
 }
 
 /// AC — the workbench is read-only at the client boundary too: every fetch
@@ -1817,6 +2292,10 @@ async fn every_projection_route_rejects_mutation_methods() {
         format!("/api/runs/{run_id}/transcript/stage-1"),
         "/assets/workbench.js".to_owned(),
         "/assets/workbench.css".to_owned(),
+        "/assets/js/app.js".to_owned(),
+        "/assets/js/containers.js".to_owned(),
+        "/assets/js/dag.js".to_owned(),
+        "/assets/js/detail.js".to_owned(),
     ];
     for path in &paths {
         for method in ["POST", "PUT", "PATCH", "DELETE"] {
