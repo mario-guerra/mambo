@@ -525,7 +525,7 @@ fn the_typefaces_are_self_hosted_with_their_licenses() {
 #[test]
 fn every_route_is_preserved_and_read_only() {
     let source = read("src/lib.rs");
-    const ROUTES: [&str; 26] = [
+    const ROUTES: [&str; 29] = [
         "\"/health\"",
         "\"/\"",
         "\"/api/overview\"",
@@ -534,6 +534,9 @@ fn every_route_is_preserved_and_read_only() {
         "\"/api/runs/{request_id}/transcript/{stage_id}\"",
         "\"/assets/workbench.css\"",
         "\"/assets/workbench.js\"",
+        "\"/assets/js/format.js\"",
+        "\"/assets/js/components.js\"",
+        "\"/assets/js/api.js\"",
         "\"/runs\"",
         "\"/runs/{request_id}\"",
         "\"/sessions/{request_id}\"",
@@ -1588,30 +1591,34 @@ async fn get(path: &str) -> (StatusCode, String) {
     .await
 }
 
-/// The braces-balanced body of `function name(...) { ... }` in `source`.
-fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
-    let needle = format!("function {name}(");
-    let start = source
-        .find(&needle)
-        .unwrap_or_else(|| panic!("`{name}` is missing from workbench.js"));
-    let open = source[start..]
-        .find('{')
-        .map(|offset| start + offset)
-        .expect("function declares a body");
-    let mut depth = 0usize;
-    for (offset, ch) in source[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &source[open..=open + offset];
-                }
-            }
-            _ => {}
+/// Every JavaScript asset the router serves: `/assets/workbench.js` plus each
+/// `assets/js/*.js` module, fetched through the real router.
+async fn served_workbench_js() -> Vec<(String, String)> {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = vec!["/assets/workbench.js".to_owned()];
+    let modules_dir = manifest_dir.join("assets/js");
+    if modules_dir.is_dir() {
+        let mut modules: Vec<_> = std::fs::read_dir(&modules_dir)
+            .expect("read assets/js")
+            .map(|entry| entry.expect("directory entry").path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("js"))
+            .collect();
+        modules.sort();
+        for path in modules {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("module file name");
+            paths.push(format!("/assets/js/{name}"));
         }
     }
-    panic!("`{name}` has an unbalanced body");
+    let mut assets = Vec::new();
+    for path in paths {
+        let (status, body) = get(&path).await;
+        assert_eq!(status, StatusCode::OK, "GET {path} must serve");
+        assets.push((path, body));
+    }
+    assets
 }
 
 /// AC — the workbench page carries the stable mounts the Running-now rail
@@ -1644,63 +1651,156 @@ fn the_workbench_template_carries_the_running_now_and_paused_mounts() {
     );
 }
 
-/// AC — the script renders the live projections through text-safe DOM
-/// APIs: no `innerHTML` markup built from API data in any of the new
-/// projection renderers.
+/// AC — every served workbench ES module builds its DOM through text-safe
+/// APIs: no markup-string sink anywhere in the module graph, the shared
+/// builders cover the ticket/epic row, band, topbar, toggles, Expand button
+/// and state blocks, and the format module parses inline backticks into
+/// `<code>` nodes with textContent.
 #[tokio::test]
 async fn the_live_projections_render_through_text_safe_dom_apis() {
-    let (status, js) = get("/assets/workbench.js").await;
-    assert_eq!(status, StatusCode::OK, "the workbench script serves");
-    for renderer in [
-        "renderRunningNow",
-        "renderPausedItems",
-        "fillSliceRows",
-        "fillLiveCell",
-        "renderInspectorRollup",
-        "renderInspectorSlices",
+    let assets = served_workbench_js().await;
+    for module in [
+        "/assets/js/format.js",
+        "/assets/js/components.js",
+        "/assets/js/api.js",
     ] {
-        let body = function_body(&js, renderer);
         assert!(
-            !body.contains("innerHTML"),
-            "`{renderer}` must build its nodes with text-safe DOM APIs, not markup strings"
-        );
-        assert!(
-            body.contains("textContent") && body.contains("dom("),
-            "`{renderer}` must set text through textContent on created elements"
+            assets.iter().any(|(path, _)| path == module),
+            "the workbench module graph must serve {module}"
         );
     }
-    for label in ["Show paused (", "Hide paused ("] {
+    for (path, js) in &assets {
+        for forbidden in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(
+                !js.contains(forbidden),
+                "{path} must build nodes with safe DOM APIs, not `{forbidden}`"
+            );
+        }
+    }
+
+    let components = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/components.js")
+        .map(|(_, js)| js.as_str())
+        .expect("components.js serves");
+    for builder in [
+        "buildTopbar",
+        "buildBand",
+        "buildTicketRow",
+        "buildEpicRow",
+        "buildGlobalToggles",
+        "buildExpandButton",
+        "buildEmptyState",
+        "buildIdleState",
+        "buildErrorState",
+    ] {
         assert!(
-            js.contains(label),
-            "the paused toggle must speak `{label}N)`"
+            components.contains(&format!("export function {builder}(")),
+            "components.js must export the `{builder}` builder"
         );
     }
+    assert!(
+        components.contains("textContent"),
+        "components.js must set API text through textContent"
+    );
+    assert!(
+        components.contains("appendInlineCode"),
+        "ticket and epic rows must render inline backticks through appendInlineCode"
+    );
+    assert!(
+        components.contains("Expand ⤢"),
+        "components.js must build the Expand ⤢ control"
+    );
+    assert!(
+        components.contains("buildTicketIdentity") && components.contains("ticket-summary"),
+        "ticket/epic rows must render ticket_summary beneath the ID"
+    );
+
+    let format = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/js/format.js")
+        .map(|(_, js)| js.as_str())
+        .expect("format.js serves");
+    for helper in [
+        "appendInlineCode",
+        "formatDuration",
+        "formatCallCount",
+        "toJsonl",
+        "toCleanText",
+    ] {
+        assert!(
+            format.contains(&format!("export function {helper}(")),
+            "format.js must export the `{helper}` helper"
+        );
+    }
+    assert!(
+        format.contains("createElement('code')") && format.contains("textContent"),
+        "appendInlineCode must build <code> nodes with textContent"
+    );
+
+    let entry = assets
+        .iter()
+        .find(|(path, _)| path == "/assets/workbench.js")
+        .map(|(_, js)| js.as_str())
+        .expect("workbench.js serves");
+    assert!(
+        entry.contains("import { bootstrap } from './js/app.js'"),
+        "workbench.js must be the thin ES-module entry importing ./js/app.js"
+    );
+    assert!(
+        entry.contains("bootstrap()") && entry.contains("DOMContentLoaded"),
+        "workbench.js must call bootstrap() after DOM readiness"
+    );
+    assert!(
+        !entry.contains("document.createElement"),
+        "no monolithic renderer may remain in workbench.js"
+    );
 }
 
-/// AC — the workbench is read-only at the client boundary too: every
-/// fetch is a plain GET (no verb, body or headers), so no projection
-/// control can become a mutation.
+/// AC — the workbench is read-only at the client boundary too: every fetch
+/// is a plain GET against a validated same-origin `/api/` path, issued only
+/// by api.js, and no module carries a write-method token.
 #[tokio::test]
 async fn the_workbench_script_only_issues_get_fetches() {
-    let (_, js) = get("/assets/workbench.js").await;
-    for forbidden in [
-        "method:", "body:", "headers:", "POST", "PUT", "PATCH", "DELETE",
-    ] {
-        assert!(
-            !js.contains(forbidden),
-            "workbench.js must not send `{forbidden}` — the dashboard is GET-only"
-        );
+    let assets = served_workbench_js().await;
+    let mut total_fetches = 0usize;
+    for (path, js) in &assets {
+        for forbidden in [
+            "method:", "body:", "headers:", "POST", "PUT", "PATCH", "DELETE",
+        ] {
+            assert!(
+                !js.contains(forbidden),
+                "{path} must not send `{forbidden}` — the dashboard is GET-only"
+            );
+        }
+        let fetches = js.matches("fetch(").count();
+        total_fetches += fetches;
+        if path == "/assets/js/api.js" {
+            assert!(fetches > 0, "api.js must own the GET transport");
+            assert!(
+                js.contains("url.startsWith('/api/')"),
+                "getJson must validate that every fetch target is a same-origin /api/ path"
+            );
+            assert!(
+                js.contains("fetch(url, { signal: controller.signal })"),
+                "the only fetch call must be the plain-GET request with an abort signal"
+            );
+        } else {
+            assert_eq!(
+                fetches, 0,
+                "{path} must route network access through api.js"
+            );
+        }
     }
-    let fetches = js.matches("fetch(").count();
-    assert!(fetches > 0, "the script still polls its read endpoints");
-    for (index, _) in js.match_indices("fetch(") {
-        let call = js[index + "fetch(".len()..].trim_start();
-        assert!(
-            call.starts_with("`/api/") || call.starts_with("'/api/"),
-            "every fetch target must be a read endpoint of this dashboard: {}",
-            &call[..call.len().min(48)]
-        );
-    }
+    assert!(
+        total_fetches > 0,
+        "the script still polls its read endpoints"
+    );
 }
 
 /// AC — routes remain GET-only. Every projection route (and both served

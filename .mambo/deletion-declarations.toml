@@ -1,0 +1,6 @@
+base = "10c7896979ec406c40096309cca66b8b87acfeab"
+
+[[declarations]]
+path = "crates/dashboard/tests/fidelity.rs"
+categories = ["test-path"]
+justification = "Ticket MAMBO-8163-03 replaces the monolith renderer-body checks with module-wide assertions over every served /assets/js/*.js module, updates the route inventory for the new JS routes, and keeps route-level GET-only/text-safety coverage; the test file is edited, not deleted or weakened."

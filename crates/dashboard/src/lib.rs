@@ -137,6 +137,9 @@ pub fn router(state: DashboardState) -> Router {
         )
         .route("/assets/workbench.css", get(workbench_css))
         .route("/assets/workbench.js", get(workbench_js))
+        .route("/assets/js/format.js", get(workbench_format_js))
+        .route("/assets/js/components.js", get(workbench_components_js))
+        .route("/assets/js/api.js", get(workbench_api_js))
         .route("/runs", get(index))
         .route("/runs/{request_id}", get(run_detail))
         .route("/sessions/{request_id}", get(session_view))
@@ -811,6 +814,45 @@ async fn workbench_js() -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         include_str!("../assets/workbench.js"),
+    )
+        .into_response()
+}
+
+/// Browser ES module: pure formatting helpers, embedded at build time.
+async fn workbench_format_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/js/format.js"),
+    )
+        .into_response()
+}
+
+/// Browser ES module: safe DOM builders, embedded at build time.
+async fn workbench_components_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/js/components.js"),
+    )
+        .into_response()
+}
+
+/// Browser ES module: read-only API client and transcript stream ownership.
+async fn workbench_api_js() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        include_str!("../assets/js/api.js"),
     )
         .into_response()
 }
