@@ -28,104 +28,10 @@ version = "test-commands.v2"
 argv = ["cargo", "test", "--workspace"]
 cwd = "crates"
 
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "ci"]
-cwd = "products/video-call-evaluation"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "test"]
-cwd = "products/video-call-evaluation"
-
-# TEMPORARILY REMOVED (2026-12-11): ["npm", "run", "lint"] in
-# products/video-call-evaluation. The v1 lint (`tsc --noEmit`) fails at
-# program 01a262c5's pinned base with five pre-existing TS2307 errors on
-# vitest `?query` cache-busting imports — broken before any candidate,
-# unfixable within any member's scope (v2-only, one-commit tickets), so
-# the gate failed every take regardless of its diff. Fixed on main in
-# e8938f6; RE-ADD this entry once no in-flight program pins a base older
-# than e8938f6. npm test and npm run build still guard v1 in-gate.
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "run", "build"]
-cwd = "products/video-call-evaluation"
-
-# video-call-evaluation-v2 (program 01a262c5 / MAMBO-7528): entries added
-# 2026-12-11 after MAMBO-7528-02 merged the product's npm scaffolding
-# (publication mambo/8f1ecb79…, merge daf1300). All four commands were
-# validated green against the merged tree before being armed here; adding
-# them earlier would have failed every take closed on a missing
-# package.json (same sequencing rule as the MAMBO-10-05 note above).
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "ci"]
-cwd = "products/video-call-evaluation-v2"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "test"]
-cwd = "products/video-call-evaluation-v2"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "run", "lint"]
-cwd = "products/video-call-evaluation-v2"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "run", "build"]
-cwd = "products/video-call-evaluation-v2"
-
-# video-call-evaluation-v3 (program 01a272c9 / MAMBO-69249): entries added
-# 2026-12-14 by the operator BEFORE the scaffolding merge — a deliberate
-# exception to the post-merge sequencing rule above. MAMBO-69249-01's
-# acceptance criteria require in-take registration, but the verification-
-# surface guard (stage-runner verify_guards) rightly forbids the member
-# from editing this file without a ticket `Deliverable paths:` block,
-# which the decomposition did not emit; the member's take review-held to
-# exhaustion on that deadlock. The only in-flight program is 01a272c9 and
-# its next take carries the v3 scaffolding, so no live take can fail
-# closed on a missing package.json. If a take WITHOUT the v3 product ever
-# runs before the merge, these four entries are why it failed.
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "ci"]
-cwd = "products/video-call-evaluation-v3"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "test"]
-cwd = "products/video-call-evaluation-v3"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "run", "lint"]
-cwd = "products/video-call-evaluation-v3"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["npm", "run", "build"]
-cwd = "products/video-call-evaluation-v3"
-
-# video-call-evaluation-v4 (program 01a2a98d-6aac-7612-868b-8798da0bc650 /
-# MAMBO-4752-01-SCAFFOLD): four product commands registered by the
-# scaffolding ticket, install first so every build/test/lint run starts from
-# the locked dependency set. The product root owns its pnpm-lock.yaml and
-# determines dependencies deterministically via
-# `pnpm --dir products/video-call-evaluation-v4 install --frozen-lockfile
-# --ignore-workspace`; `--ignore-workspace` keeps the install from walking
-# out of the product root and creating workspace artifacts above it. `test`
-# runs the committed Vitest suite only and never invokes Playwright or
-# downloads a browser.
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["pnpm", "install", "--frozen-lockfile", "--ignore-workspace"]
-cwd = "products/video-call-evaluation-v4"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["pnpm", "run", "build"]
-cwd = "products/video-call-evaluation-v4"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["pnpm", "run", "test"]
-cwd = "products/video-call-evaluation-v4"
-
-[[repositories."mario-guerra/mambo".commands]]
-argv = ["pnpm", "run", "lint"]
-cwd = "products/video-call-evaluation-v4"
+# Archived rehearsal prototypes (video-call-evaluation v1–v4) were retired from
+# the active repo-wide test gate on 2026-12-30 (Gap #128): keeping superseded
+# JS/TS prototypes in the monorepo gate added 15 slow, brittle commands to
+# unrelated Rust tickets. Active product coverage stays on v5 below.
 
 # video-call-evaluation-v5 (program 01a2b8f8-e483-73de-8b1b-ec28a3167381 /
 # MAMBO-57569-01-F1): four product commands registered by the foundation

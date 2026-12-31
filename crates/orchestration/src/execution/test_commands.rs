@@ -244,14 +244,8 @@ shell = "bash -c"
     }
 
     /// AC4 (SALSA-3-43): the SHIPPED registry resolves `mario-guerra/mambo`
-    /// to exactly the ordered offline commands, in order. The `npm run lint`
-    /// entry is temporarily withdrawn (see config/test-commands.v2.toml:
-    /// re-add once no in-flight program pins a pre-e8938f6 base). The e2e
-    /// smoke entry is intentionally absent until the product ships
-    /// `test:e2e` (MAMBO-10-05, ticket §4). The v4 block opens with its
-    /// `pnpm install --frozen-lockfile --ignore-workspace` entry, so that
-    /// product's build/test/lint entries always run against the locked
-    /// dependency set installed inside the product root.
+    /// to the active ordered offline commands (Rust workspace + active v5
+    /// product; archived rehearsal prototypes v1–v4 retired per Gap #128).
     #[test]
     fn shipped_registry_resolves_mambo_to_the_ordered_offline_commands() {
         let shipped = std::fs::read(concat!(
@@ -262,41 +256,8 @@ shell = "bash -c"
         let bytes = resolve_test_command(&shipped, "mario-guerra/mambo").unwrap();
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let commands = value["commands"].as_array().unwrap();
-        let expected: [(&[&str], &str); 20] = [
+        let expected: [(&[&str], &str); 5] = [
             (&["cargo", "test", "--workspace"], "crates"),
-            (&["npm", "ci"], "products/video-call-evaluation"),
-            (&["npm", "test"], "products/video-call-evaluation"),
-            (&["npm", "run", "build"], "products/video-call-evaluation"),
-            (&["npm", "ci"], "products/video-call-evaluation-v2"),
-            (&["npm", "test"], "products/video-call-evaluation-v2"),
-            (&["npm", "run", "lint"], "products/video-call-evaluation-v2"),
-            (
-                &["npm", "run", "build"],
-                "products/video-call-evaluation-v2",
-            ),
-            (&["npm", "ci"], "products/video-call-evaluation-v3"),
-            (&["npm", "test"], "products/video-call-evaluation-v3"),
-            (&["npm", "run", "lint"], "products/video-call-evaluation-v3"),
-            (
-                &["npm", "run", "build"],
-                "products/video-call-evaluation-v3",
-            ),
-            (
-                &["pnpm", "install", "--frozen-lockfile", "--ignore-workspace"],
-                "products/video-call-evaluation-v4",
-            ),
-            (
-                &["pnpm", "run", "build"],
-                "products/video-call-evaluation-v4",
-            ),
-            (
-                &["pnpm", "run", "test"],
-                "products/video-call-evaluation-v4",
-            ),
-            (
-                &["pnpm", "run", "lint"],
-                "products/video-call-evaluation-v4",
-            ),
             (
                 &["pnpm", "install", "--frozen-lockfile", "--ignore-workspace"],
                 "products/video-call-evaluation-v5",

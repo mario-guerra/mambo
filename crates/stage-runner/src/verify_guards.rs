@@ -958,22 +958,58 @@ pub fn package_json_toolchain_findings(
     findings
 }
 
+/// Non-executable metadata and documentation paths that should never widen
+/// `verify` or `test` command selection into unrelated `products/<name>/`
+/// suites (e.g., `.mambo/deletion-declarations.toml` or Phase-0 verified-facts
+/// reports under `docs/reports/`).
+fn is_scope_neutral_metadata(path: &str) -> bool {
+    path.starts_with(".mambo/") || path.starts_with("docs/")
+}
+
+/// Core factory paths that belong to the Rust control/execution plane and its
+/// local compose/host wiring, independent of `products/<name>/` deliverables.
+fn is_factory_core_path(path: &str) -> bool {
+    path.starts_with("crates/") || path.starts_with("infra/") || path.starts_with("scripts/")
+}
+
+/// Gate-definition files whose modification must always validate the full
+/// registered command matrix.
+fn is_gate_config_path(path: &str) -> bool {
+    path == "config/test-commands.v2.toml" || path == "config/verification-profiles.v1.toml"
+}
+
+fn product_root_of(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("products/")?;
+    let (product, _) = rest.split_once('/')?;
+    if product.is_empty() {
+        return None;
+    }
+    Some(format!("products/{product}"))
+}
+
+fn is_non_product_cwd(cwd: &str) -> bool {
+    let norm = cwd.trim_end_matches('/');
+    norm.is_empty() || norm == "." || norm == "crates" || norm.starts_with("crates/")
+}
+
 /// Conservative monorepo affected-target filter for deterministic `test` and
 /// `verify` commands:
-/// - If `touched_paths` is empty, returns `commands` unchanged.
-/// - If EVERY touched path lives under one or more `products/<name>/`
-///   directories, keeps commands with `always_keep(cmd)` true, repo-root
-///   commands (`cwd == "."` or `""`), and commands whose `cwd` is under one of
-///   those touched `products/<name>` roots — skipping unrelated archived
-///   products and the Rust workspace.
-/// - If EVERY touched path lives under `crates/`, keeps commands with
-///   `always_keep(cmd)` true, repo-root commands, and commands whose `cwd` is
-///   `crates` or under `crates/` — skipping unrelated `products/*` suites.
-/// - Any other touch (cross-cutting, `config/`, `contracts/`, `infra/`, root
-///   files) returns `commands` unchanged so cross-cutting changes run the full
-///   matrix.
-/// - If filtering would leave zero commands, falls back to the full list
-///   (fail-closed: never silently skip all checks).
+/// - If `touched_paths` is empty or touches a gate-definition file
+///   (`config/test-commands.v2.toml` or `config/verification-profiles.v1.toml`),
+///   returns `commands` unchanged.
+/// - Non-executable metadata (`docs/`, `.mambo/`) is ignored when classifying
+///   which `products/<name>/` suites apply.
+/// - If all substantive touched paths live under factory-core directories
+///   (`crates/`, `infra/`, `scripts/`) or there are no substantive paths, keeps
+///   `always_keep(cmd)` and non-product (`crates`, `.`) commands — skipping all
+///   `products/*` suites.
+/// - If substantive paths touch one or more `products/<name>/` roots (optionally
+///   alongside factory-core paths), keeps matching product suites (plus `crates`
+///   when factory-core paths are also touched) and skips unrelated products; if
+///   any touched product has zero registered commands, falls back fail-closed to
+///   the full matrix.
+/// - Any unknown/root/config touch or empty filtered set falls back fail-closed
+///   to `commands` unchanged.
 #[must_use]
 pub fn scope_commands_to_touched_products<T>(
     commands: Vec<T>,
@@ -981,46 +1017,65 @@ pub fn scope_commands_to_touched_products<T>(
     always_keep: impl Fn(&T) -> bool,
     touched_paths: &[String],
 ) -> Vec<T> {
-    if touched_paths.is_empty() {
+    if touched_paths.is_empty() || touched_paths.iter().any(|p| is_gate_config_path(p)) {
         return commands;
     }
-    let all_crates = touched_paths.iter().all(|path| path.starts_with("crates/"));
-    if all_crates {
-        let matches_crates = |cmd: &T| {
-            if always_keep(cmd) {
-                return true;
-            }
-            let cwd = cwd_of(cmd).trim_end_matches('/');
-            cwd.is_empty() || cwd == "." || cwd == "crates" || cwd.starts_with("crates/")
-        };
-        if !commands.iter().any(&matches_crates) {
+    let substantive: Vec<&str> = touched_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !is_scope_neutral_metadata(path))
+        .collect();
+
+    // Pure docs/.mambo/ diffs or factory-core-only diffs (`crates/`, `infra/`,
+    // `scripts/`) run non-product factory commands and skip all `products/*`.
+    if substantive.is_empty() || substantive.iter().all(|path| is_factory_core_path(path)) {
+        let matches_factory = |cmd: &T| always_keep(cmd) || is_non_product_cwd(cwd_of(cmd));
+        if !commands.iter().any(&matches_factory) {
             return commands;
         }
-        return commands.into_iter().filter(matches_crates).collect();
+        return commands.into_iter().filter(matches_factory).collect();
     }
+
     let mut touched_products: BTreeSet<String> = BTreeSet::new();
-    for path in touched_paths {
-        let Some(rest) = path.strip_prefix("products/") else {
-            return commands;
-        };
-        let Some((product, _)) = rest.split_once('/') else {
-            return commands;
-        };
-        if product.is_empty() {
+    let mut touched_factory_core = false;
+    for path in &substantive {
+        if let Some(root) = product_root_of(path) {
+            touched_products.insert(root);
+        } else if is_factory_core_path(path) {
+            touched_factory_core = true;
+        } else {
+            // Unknown or cross-cutting root/config path: fail closed to full matrix.
             return commands;
         }
-        touched_products.insert(format!("products/{product}"));
     }
+
+    // Fail closed if any touched product has zero matching commands registered
+    // (e.g. a brand-new product before its test commands are registered).
+    let product_matches = |cmd: &T, root: &str| {
+        let cwd = cwd_of(cmd).trim_end_matches('/');
+        cwd == root || cwd.starts_with(&format!("{root}/"))
+    };
+    if touched_products
+        .iter()
+        .any(|root| !commands.iter().any(|cmd| product_matches(cmd, root)))
+    {
+        return commands;
+    }
+
     let matches_touched = |cmd: &T| {
         if always_keep(cmd) {
             return true;
         }
         let cwd = cwd_of(cmd).trim_end_matches('/');
-        cwd.is_empty()
-            || cwd == "."
-            || touched_products
-                .iter()
-                .any(|root| cwd == root || cwd.starts_with(&format!("{root}/")))
+        if cwd.is_empty() || cwd == "." {
+            return true;
+        }
+        if touched_factory_core && is_non_product_cwd(cwd) {
+            return true;
+        }
+        touched_products
+            .iter()
+            .any(|root| product_matches(cmd, root))
     };
     if !commands.iter().any(&matches_touched) {
         return commands;
@@ -1028,22 +1083,21 @@ pub fn scope_commands_to_touched_products<T>(
     commands.into_iter().filter(matches_touched).collect()
 }
 
-/// Returns the distinct `products/<name>` roots when EVERY touched path lives
-/// under `products/<name>/...`; returns `None` if `touched_paths` is empty or
-/// any path lies outside `products/<name>/`.
+/// Returns the distinct `products/<name>` roots when EVERY substantive
+/// (non-`.mambo/`, non-`docs/`) touched path lives under `products/<name>/...`;
+/// returns `None` if no substantive paths exist or any substantive path lies
+/// outside `products/<name>/`.
 #[must_use]
 pub fn product_only_roots(touched_paths: &[String]) -> Option<BTreeSet<String>> {
-    if touched_paths.is_empty() {
-        return None;
-    }
     let mut roots = BTreeSet::new();
     for path in touched_paths {
-        let rest = path.strip_prefix("products/")?;
-        let (product, _) = rest.split_once('/')?;
-        if product.is_empty() {
-            return None;
+        if is_scope_neutral_metadata(path) {
+            continue;
         }
-        roots.insert(format!("products/{product}"));
+        roots.insert(product_root_of(path)?);
+    }
+    if roots.is_empty() {
+        return None;
     }
     Some(roots)
 }
@@ -2005,12 +2059,67 @@ cwd = "products/app"
 
         // Unregistered product falls back to full matrix (fail-closed).
         let unregistered = super::scope_commands_to_touched_products(
-            cmds,
+            cmds.clone(),
             |c| &c.cwd,
             |_| false,
             &["products/v5/index.ts".into()],
         );
         assert_eq!(unregistered.len(), 3);
+
+        // Crates + infra + .mambo/ + docs/ metadata stays scoped to crates
+        // (never drags in unrelated product suites).
+        let crates_with_metadata = super::scope_commands_to_touched_products(
+            cmds.clone(),
+            |c| &c.cwd,
+            |_| false,
+            &[
+                "crates/dashboard/src/api.rs".into(),
+                "infra/compose/docker-compose.yml".into(),
+                "docs/reports/MAMBO-8163-02-verified-facts.md".into(),
+                ".mambo/deletion-declarations.toml".into(),
+            ],
+        );
+        assert_eq!(crates_with_metadata.len(), 1);
+        assert_eq!(crates_with_metadata[0].cwd, "crates");
+
+        // Product diff with .mambo/ and docs/ metadata still scopes to that product.
+        let v4_with_metadata = super::scope_commands_to_touched_products(
+            cmds.clone(),
+            |c| &c.cwd,
+            |_| false,
+            &[
+                "products/v4/lib/a.ts".into(),
+                ".mambo/deletion-declarations.toml".into(),
+                "docs/reports/fact.md".into(),
+            ],
+        );
+        assert_eq!(v4_with_metadata.len(), 1);
+        assert_eq!(v4_with_metadata[0].cwd, "products/v4");
+        assert_eq!(
+            super::product_only_roots(&[
+                "products/v4/lib/a.ts".into(),
+                ".mambo/deletion-declarations.toml".into(),
+                "docs/reports/fact.md".into(),
+            ]),
+            Some(BTreeSet::from(["products/v4".to_owned()]))
+        );
+        assert_eq!(
+            super::product_only_roots(&["docs/reports/fact.md".into()]),
+            None
+        );
+
+        // Mixed crates + v4 runs crates and v4, skipping unrelated v1.
+        let mixed = super::scope_commands_to_touched_products(
+            cmds,
+            |c| &c.cwd,
+            |_| false,
+            &[
+                "crates/dashboard/src/api.rs".into(),
+                "products/v4/lib/a.ts".into(),
+            ],
+        );
+        let mixed_cwds: Vec<&str> = mixed.iter().map(|c| c.cwd.as_str()).collect();
+        assert_eq!(mixed_cwds, vec!["crates", "products/v4"]);
     }
 
     #[test]
