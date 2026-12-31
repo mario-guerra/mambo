@@ -7392,7 +7392,7 @@ mod tests {
             Some("pass"),
             test_now() - chrono::Duration::seconds(500),
             Some(test_now() - chrono::Duration::seconds(400)),
-            Some(12.5),
+            Some(0.75),
         )];
         let mut working = ActionBanner {
             family: "working",
@@ -7403,7 +7403,7 @@ mod tests {
         attach_next_step(&mut working, Some(&progress), &fix_history);
         assert_eq!(
             working.next,
-            "next: on go → test gate; on hold → fix (attempt 2, $27.50 remaining)"
+            "next: on go → test gate; on hold → fix (attempt 2, $1.25 remaining)"
         );
         let mut ended = ActionBanner {
             family: "ended",

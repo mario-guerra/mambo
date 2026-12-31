@@ -1531,21 +1531,21 @@ mod tests {
     }
 
     /// AC5 fixture 1 — a running review names both next transitions with
-    /// the real remaining fix budget (the frozen contract's $40.00 minus
-    /// recorded fix spend) and the upcoming fix attempt number.
+    /// the real remaining fix budget (the contract's $2.00 minus recorded
+    /// fix spend) and the upcoming fix attempt number.
     #[test]
     fn next_step_for_a_running_review_names_both_transitions() {
         assert_eq!(
             next_step_note("review", 0, 0.0),
-            "next: on go → test gate; on hold → fix (attempt 1, $40.00 remaining)"
+            "next: on go → test gate; on hold → fix (attempt 1, $2.00 remaining)"
         );
         assert_eq!(
-            next_step_note("review", 1, 12.5),
-            "next: on go → test gate; on hold → fix (attempt 2, $27.50 remaining)"
+            next_step_note("review", 1, 1.25),
+            "next: on go → test gate; on hold → fix (attempt 2, $0.75 remaining)"
         );
         // Overspend floors at zero — never a negative claim.
         assert_eq!(
-            next_step_note("review", 3, 45.0),
+            next_step_note("review", 3, 3.0),
             "next: on go → test gate; on hold → fix (attempt 4, $0.00 remaining)"
         );
     }

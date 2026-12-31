@@ -37,9 +37,9 @@
     "kind": "report-only"
   },
   "budgets": {
-    "wall_time_seconds": 3600,
-    "cost_usd": 20.0,
-    "max_agent_turns": 10000
+    "wall_time_seconds": 2700,
+    "cost_usd": 3.0,
+    "max_agent_turns": 250
   },
   "retry": {
     "class": "transport-only",

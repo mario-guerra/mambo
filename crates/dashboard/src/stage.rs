@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn fix_budget_comes_from_the_frozen_contract() {
-        assert!((fix_cost_budget() - 40.0).abs() < f64::EPSILON);
+        assert!((fix_cost_budget() - 2.0).abs() < f64::EPSILON);
     }
 
     #[test]

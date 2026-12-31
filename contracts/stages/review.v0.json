@@ -48,9 +48,9 @@
     "max_loops": 3
   },
   "budgets": {
-    "wall_time_seconds": 2700,
-    "cost_usd": 10.0,
-    "max_agent_turns": 10000
+    "wall_time_seconds": 900,
+    "cost_usd": 0.75,
+    "max_agent_turns": 80
   },
   "retry": {
     "class": "transport-only",
