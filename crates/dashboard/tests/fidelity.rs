@@ -2322,3 +2322,315 @@ async fn every_projection_route_rejects_mutation_methods() {
         assert_eq!(status, StatusCode::OK, "GET {path} must stay routed");
     }
 }
+
+// ---------------------------------------------------------------------------
+// MAMBO-8163-03-FIDELITY — asset-route, sink-ban, and mount/copy contracts
+//
+// The workbench UI is served entirely from the binary: the ES-module entry
+// and its seven modules are embedded GET-only asset routes, the renderers
+// build DOM through text-safe APIs, and the shell carries the stable mounts
+// and copy those modules render into. These tests hold the served contract
+// to the module graph the COREMODULES/SURFACES slices introduced.
+// ---------------------------------------------------------------------------
+
+/// Every `/assets/...` route registered in the production router, extracted
+/// from the router source so a newly added asset route is covered without a
+/// hand-maintained list drifting. Sorted and deduplicated.
+fn registered_asset_routes() -> Vec<String> {
+    let source = read("src/lib.rs");
+    let router = source
+        .split_once("pub fn router(")
+        .expect("router builder")
+        .1;
+    let router = router.split_once("\n}\n").expect("router body").0;
+    let mut routes = Vec::new();
+    let mut rest = router;
+    while let Some(index) = rest.find(".route(") {
+        let after = &rest[index + ".route(".len()..];
+        let trimmed = after.trim_start();
+        if let Some(literal) = trimmed.strip_prefix('"')
+            && literal.starts_with("/assets/")
+        {
+            let end = literal.find('"').expect("asset route literal closes");
+            routes.push(literal[..end].to_owned());
+        }
+        rest = after;
+    }
+    routes.sort();
+    routes.dedup();
+    routes
+}
+
+/// Sends a request through the production router and returns the status and
+/// raw body bytes (binary assets such as fonts are not UTF-8).
+async fn send_bytes(request: Request<Body>) -> (StatusCode, Vec<u8>) {
+    let response = offline_router()
+        .oneshot(request)
+        .await
+        .expect("router answers");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("response body reads");
+    (status, body.to_vec())
+}
+
+/// MAMBO-8163-03-FIDELITY (asset-route-test): every asset route the router
+/// registers answers GET with HTTP 200 and rejects every write method.
+#[tokio::test]
+async fn every_asset_route_serves_http_200_and_rejects_write_methods() {
+    let routes = registered_asset_routes();
+    for expected in [
+        "/assets/workbench.css",
+        "/assets/workbench.js",
+        "/assets/js/format.js",
+        "/assets/js/components.js",
+        "/assets/js/api.js",
+        "/assets/js/app.js",
+        "/assets/js/containers.js",
+        "/assets/js/dag.js",
+        "/assets/js/detail.js",
+        "/assets/live.js",
+        "/assets/board.js",
+        "/assets/app.css",
+        "/assets/floor.js",
+        "/assets/fonts/inter.woff2",
+        "/assets/fonts/jetbrains-mono.woff2",
+        "/assets/fonts/space-grotesk.woff2",
+    ] {
+        assert!(
+            routes.iter().any(|route| route.as_str() == expected),
+            "asset route {expected} must be registered in the router"
+        );
+    }
+    // Every JavaScript asset on disk must have a route, so a new module
+    // cannot join the graph without being served.
+    let mut js_assets = vec!["/assets/workbench.js".to_owned()];
+    let mut modules: Vec<_> = fs::read_dir(crate_dir().join("assets/js"))
+        .expect("read assets/js")
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("js"))
+        .collect();
+    modules.sort();
+    for path in modules {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("module file name");
+        js_assets.push(format!("/assets/js/{name}"));
+    }
+    for path in &js_assets {
+        assert!(
+            routes.iter().any(|route| route.as_str() == path.as_str()),
+            "JavaScript asset {path} must have a GET route"
+        );
+    }
+
+    for route in &routes {
+        let (status, body) = send_bytes(
+            Request::get(route)
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "GET {route} must return 200");
+        assert!(
+            !body.is_empty(),
+            "GET {route} must serve its embedded bytes"
+        );
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let request = Request::builder()
+                .method(method)
+                .uri(route)
+                .body(Body::empty())
+                .expect("request builds");
+            let (status, _) = send_bytes(request).await;
+            assert_eq!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {route} must return a non-2xx rejection"
+            );
+        }
+    }
+}
+
+/// Markup-string sinks banned from every API-driven renderer.
+const FORBIDDEN_MARKUP_SINKS: [&str; 4] = [
+    "innerHTML",
+    "outerHTML",
+    "insertAdjacentHTML",
+    "document.write",
+];
+
+/// Returns the first banned markup-string sink present in `contents`.
+fn forbidden_markup_sink(contents: &str) -> Option<&'static str> {
+    FORBIDDEN_MARKUP_SINKS
+        .iter()
+        .copied()
+        .find(|sink| contents.contains(*sink))
+}
+
+/// The API-driven renderers: the workbench ES-module entry plus every
+/// module under `assets/js/`. The legacy scripts are outside this set for
+/// a reason: `floor.js` is a server-rendered progressive-enhancement layer
+/// with no network calls, and `live.js`/`board.js` re-fetch and swap
+/// server-rendered pages rather than rendering API payloads into the DOM.
+fn api_driven_renderers() -> Vec<PathBuf> {
+    let mut renderers = vec![crate_dir().join("assets/workbench.js")];
+    let mut modules: Vec<_> = fs::read_dir(crate_dir().join("assets/js"))
+        .expect("read assets/js")
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("js"))
+        .collect();
+    modules.sort();
+    renderers.extend(modules);
+    renderers
+}
+
+/// MAMBO-8163-03-FIDELITY (sink-ban-test): no API-driven renderer may
+/// contain a markup-string sink; every DOM node is built with
+/// `createElement`/`textContent`.
+#[test]
+fn api_driven_renderers_contain_no_markup_string_sinks() {
+    let renderers = api_driven_renderers();
+    assert!(
+        renderers.len() >= 8,
+        "the scan must cover the entry and seven modules, found {}",
+        renderers.len()
+    );
+    for required in [
+        "workbench.js",
+        "api.js",
+        "format.js",
+        "components.js",
+        "app.js",
+        "containers.js",
+        "dag.js",
+        "detail.js",
+    ] {
+        assert!(
+            renderers
+                .iter()
+                .any(|path| { path.file_name().and_then(|name| name.to_str()) == Some(required) }),
+            "the sink scan must cover {required}"
+        );
+    }
+    let mut offences = Vec::new();
+    for path in &renderers {
+        let contents = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        if let Some(sink) = forbidden_markup_sink(&contents) {
+            offences.push(format!("{}: contains `{sink}`", path.display()));
+        }
+    }
+    assert!(
+        offences.is_empty(),
+        "markup-string sinks in API-driven renderers:\n{}",
+        offences.join("\n")
+    );
+}
+
+/// The sink scanner flags each banned token and admits the text-safe API.
+#[test]
+fn markup_sink_scan_flags_each_forbidden_sink() {
+    for sink in FORBIDDEN_MARKUP_SINKS {
+        let fixture = format!("node.{sink} = value;");
+        assert_eq!(
+            forbidden_markup_sink(&fixture),
+            Some(sink),
+            "the scan must flag `{sink}`"
+        );
+    }
+    assert_eq!(
+        forbidden_markup_sink("node.textContent = value;"),
+        None,
+        "textContent is the safe API and must not be flagged"
+    );
+}
+
+/// MAMBO-8163-03-FIDELITY (mount-and-copy-test): the workbench shell loads
+/// the ES-module entry and carries the stable mounts and required copy the
+/// module graph renders into.
+#[test]
+fn workbench_module_mount_and_required_copy_reflect_the_module_entry() {
+    let html = read("templates/workbench.html");
+    assert!(
+        html.contains("<script type=\"module\" src=\"/assets/workbench.js\"></script>"),
+        "workbench.html must load /assets/workbench.js as an ES module"
+    );
+    assert!(
+        !html.contains("<script src=\"/assets/workbench.js\""),
+        "the legacy non-module script tag must be gone"
+    );
+    assert!(
+        html.contains("<link rel=\"stylesheet\" href=\"/assets/workbench.css\">"),
+        "workbench.html must keep the Cleanroom stylesheet link"
+    );
+    for mount in [
+        "app",
+        "brand-home",
+        "breadcrumbs",
+        "live-pill",
+        "live-label",
+        "theme-toggle",
+        "running-now",
+        "running-now-count",
+        "running-now-empty",
+        "running-now-list",
+        "paused-items",
+        "paused-toggle",
+        "paused-list",
+        "inspector-dialog",
+        "inspector-body",
+        "inspector-rollup",
+        "inspector-slices",
+        "inspector-detail",
+        "toast",
+    ] {
+        assert!(
+            html.contains(&format!("id=\"{mount}\"")),
+            "workbench.html must provide the stable `{mount}` mount"
+        );
+    }
+    for copy in [
+        "MAMBO · Pipeline Workbench",
+        "Running now",
+        "No active executions right now",
+        "Loading pipeline hierarchy…",
+        "Show paused (0)",
+        "Loading run details…",
+    ] {
+        assert!(
+            html.contains(copy),
+            "workbench.html must carry the required copy `{copy}`"
+        );
+    }
+
+    let entry = read("assets/workbench.js");
+    assert!(
+        entry.contains("import { bootstrap } from './js/app.js'"),
+        "workbench.js must be the thin ES-module entry importing ./js/app.js"
+    );
+    assert!(
+        entry.contains("bootstrap()") && entry.contains("DOMContentLoaded"),
+        "workbench.js must call bootstrap() after DOM readiness"
+    );
+    assert!(
+        !entry.contains("document.createElement"),
+        "no monolithic renderer may remain in workbench.js"
+    );
+    for module in [
+        "api.js",
+        "format.js",
+        "components.js",
+        "app.js",
+        "containers.js",
+        "dag.js",
+        "detail.js",
+    ] {
+        assert!(
+            crate_dir().join("assets/js").join(module).is_file(),
+            "the module entry graph must include assets/js/{module}"
+        );
+    }
+}
