@@ -52,10 +52,22 @@ confirm = false
 min_tier = "agent"
 confirm = false
 
-# publish_run with dry_run = false: irreversible, two-key.
+# publish_run with dry_run = false: irreversible. MAMBO-4757-01 opens it
+# to agent tier WITHOUT a confirm token, bounded in Rust code to the
+# local publication target and recorded risk tiers T0-T2 only (github
+# targets and T3 runs refuse server-side for agents regardless of this
+# file; allow_real_publish below is still enforced).
 [verbs.publish_run_real]
-min_tier = "human"
-confirm = true
+min_tier = "agent"
+confirm = false
+
+# merge_run (MAMBO-4757-01): the governed merge verb. The merge engine's
+# frozen config/merge-bars.v1.toml still owns every verdict: an agent
+# call merges only on an autonomous/sampled permit, and any HoldForHuman
+# or T3 verdict parks without merging. No agent-reachable merge approve.
+[verbs.merge_run]
+min_tier = "agent"
+confirm = false
 
 [verbs.kill_run]
 min_tier = "human"
@@ -76,5 +88,6 @@ max_review_loop_grants = 2
 # have accepted per UTC day (counted from the operator action audit).
 max_accepted_escalations_per_utc_day = 5
 # Whether operator-agent/* principals may execute publish_run with
-# dry_run = false at all (the confirm token is still required).
+# dry_run = false at all (bounded in Rust code to local T0-T2; github
+# and T3 refuse server-side regardless).
 allow_real_publish = true

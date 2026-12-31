@@ -1759,7 +1759,39 @@ async fn confirm_token_gates_real_publication_and_never_leaks() {
             let fixture = seed_escalated_execution(&db.writer, &base_sha).await;
             let request_id = fixture.request_id.to_string();
 
+            // MAMBO-4757-01 relaxed the shipped `publish_run_real` rule to
+            // agent tier without a token (bounded in code to local T0-T2;
+            // covered in `merge_run_and_publish_guardrails.rs`). This
+            // suite still pins the two-key mechanism itself: a policy
+            // that marks real publication `confirm = true` must demand the
+            // single-use token and never leak it.
+            let two_key_policy = work.join("two-key-publish.toml");
+            std::fs::write(
+                &two_key_policy,
+                r#"schema_version = "operator-verbs.v1"
+
+[verbs.resolve_escalation]
+min_tier = "agent"
+confirm = false
+
+[verbs.publish_run]
+min_tier = "agent"
+confirm = false
+
+[verbs.publish_run_real]
+min_tier = "human"
+confirm = true
+
+[agent_ceilings]
+max_review_loop_grants = 2
+max_accepted_escalations_per_utc_day = 5
+allow_real_publish = true
+"#,
+            )
+            .unwrap();
+
             let mut config = write_config(&db, &work, AGENT);
+            config.verb_policy_path = two_key_policy;
             config.local_publish_repository =
                 Some(bare.to_str().expect("utf-8 bare path").to_owned());
             let operator = write_operator(&db, config);

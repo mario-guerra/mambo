@@ -863,11 +863,15 @@ human back in the polling loop. Conversely, letting an agent lift budget
 ceilings or force-kill runs weakens governance. The clean split: declare the
 Foreman principal (`operator-agent/antigravity`) in `config/identity.v1.toml`
 with a scoped `foreman` role (`approve`, `resolve-escalation`; no `revoke`,
-no `open-pr`), expose `ratify_prd` and `ratify_dag` at `min_tier = "agent"`
-in `config/operator-verbs.v1.toml`, and keep `submit_work_budget`,
-`publish_run_real`, and `kill_run` human-tier / two-keyed. *Principle: give
-the Foreman the authority to review and advance reversible planning gates,
-and reserve human keys for budget envelopes, T3 locked surfaces, and
+no `open-pr`), expose `ratify_prd`, `ratify_dag`, and `merge_run` at
+`min_tier = "agent"` in `config/operator-verbs.v1.toml`, and keep
+`submit_work_budget` and `kill_run` human-tier (with `kill_run` two-keyed).
+`publish_run_real` was later opened to agent tier without a confirm token
+(MAMBO-4757-01), but the server's own guardrail bounds it to the local
+target and recorded risk tiers `T0`-`T2`: `github` targets and `T3` runs
+still refuse for agents regardless of the verb policy. *Principle: give the
+Foreman the authority to review and advance reversible planning gates, and
+reserve human keys for budget envelopes, T3 locked surfaces, and
 irreversible actions.*
 
 **Check merge predicates against how intake actually classifies tickets.**

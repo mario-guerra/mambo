@@ -31,6 +31,9 @@ pub const VERB_POLICY_SCHEMA_VERSION: &str = "operator-verbs.v1";
 /// irreversible form carries its own rule.
 pub const PUBLISH_RUN_REAL_VERB: &str = "publish_run_real";
 
+/// The policy-verb key for the governed `merge_run` tool (MAMBO-4757-01).
+pub const MERGE_RUN_VERB: &str = "merge_run";
+
 // ---------------------------------------------------------------------
 // Typed principal.
 // ---------------------------------------------------------------------
@@ -61,6 +64,67 @@ impl Tier {
             (self, required),
             (Self::Human, _) | (Self::Agent, Self::Agent)
         )
+    }
+}
+
+/// The publication target an agent principal's real (`dry_run = false`)
+/// publication addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentPublishTarget {
+    /// The zero-credential local publication target (ADR-0010).
+    Local,
+    /// The GitHub target, which opens a draft PR / mints credentials.
+    Github,
+}
+
+impl AgentPublishTarget {
+    /// The target as its CLI/policy spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Github => "github",
+        }
+    }
+}
+
+/// Server-side authorization guard for `Tier::Agent` real publications
+/// (MAMBO-4757-01): an agent may execute `publish_run(dry_run = false)`
+/// without a confirm token only for `target = "local"` and a run whose
+/// recorded risk tier is `T0`, `T1`, or `T2`. `github` targets, `T3`
+/// runs, and any other/absent recorded tier refuse regardless of what
+/// `config/operator-verbs.v1.toml` permits, so a policy edit cannot widen
+/// the agent's reach past the bounded local golden path.
+///
+/// # Errors
+/// Returns the refusal diagnostic naming why the agent is not authorized.
+pub fn authorize_agent_real_publish(
+    target: AgentPublishTarget,
+    recorded_risk_tier: Option<&str>,
+) -> Result<(), String> {
+    if target != AgentPublishTarget::Local {
+        return Err(format!(
+            "publish_run with dry_run = false for an agent principal is permitted only for \
+             target = \"local\"; target = {:?} requires human tier",
+            target.as_str()
+        ));
+    }
+    match recorded_risk_tier {
+        Some("T0" | "T1" | "T2") => Ok(()),
+        Some("T3") => Err(
+            "publish_run with dry_run = false for an agent principal is refused \
+                           for a T3 run (recorded risk tier T3); T3 requires human tier"
+                .to_owned(),
+        ),
+        Some(other) => Err(format!(
+            "publish_run with dry_run = false for an agent principal requires a recorded \
+             risk tier in T0-T2; recorded risk tier {other:?} is not permitted"
+        )),
+        None => Err(
+            "publish_run with dry_run = false for an agent principal requires a \
+                     run with a recorded risk tier in T0-T2; none is recorded"
+                .to_owned(),
+        ),
     }
 }
 
@@ -516,6 +580,18 @@ allow_real_publish = true
             assert_eq!(rule.min_tier, Tier::Agent, "{verb} is agent-reachable");
             assert!(!rule.confirm, "{verb} needs no token");
         }
+        // MAMBO-4757-01: Foreman's governed merge and the bounded local
+        // real publish are agent-reachable without a token; the Rust
+        // guardrails (not this file) own the local/T0-T2 bounds.
+        for verb in [MERGE_RUN_VERB, PUBLISH_RUN_REAL_VERB] {
+            let rule = policy.rule(verb).expect("rule exists");
+            assert_eq!(rule.min_tier, Tier::Agent, "{verb} is agent-reachable");
+            assert!(!rule.confirm, "{verb} needs no token");
+        }
+        assert!(
+            policy.agent_ceilings.allow_real_publish,
+            "real publication stays permitted by the agent ceiling"
+        );
         let budget = policy
             .rule("submit_work_budget")
             .expect("budgeted submit rule exists");
@@ -524,11 +600,35 @@ allow_real_publish = true
             !budget.confirm,
             "budget authorization is audited and reversible before dispatch"
         );
-        for verb in [PUBLISH_RUN_REAL_VERB, "kill_run"] {
-            let rule = policy.rule(verb).expect("rule exists");
-            assert_eq!(rule.min_tier, Tier::Human, "{verb} is human-tier");
-            assert!(rule.confirm, "{verb} is two-keyed");
+        let kill = policy.rule("kill_run").expect("kill rule exists");
+        assert_eq!(kill.min_tier, Tier::Human, "kill_run is human-tier");
+        assert!(kill.confirm, "kill_run is two-keyed");
+    }
+
+    #[test]
+    fn agent_real_publish_guard_is_bounded_to_local_t0_t2() {
+        for tier in ["T0", "T1", "T2"] {
+            assert!(
+                authorize_agent_real_publish(AgentPublishTarget::Local, Some(tier)).is_ok(),
+                "{tier} local publication is permitted for agents"
+            );
         }
+        let t3 = authorize_agent_real_publish(AgentPublishTarget::Local, Some("T3"))
+            .expect_err("T3 must refuse for an agent");
+        assert!(t3.contains("T3"), "{t3}");
+        let unknown = authorize_agent_real_publish(AgentPublishTarget::Local, Some("unknown"))
+            .expect_err("an unrecognized tier must refuse");
+        assert!(unknown.contains("unknown"), "{unknown}");
+        authorize_agent_real_publish(AgentPublishTarget::Local, None)
+            .expect_err("a missing recorded tier must refuse");
+        for tier in ["T0", "T1", "T2", "T3"] {
+            let github = authorize_agent_real_publish(AgentPublishTarget::Github, Some(tier))
+                .expect_err("github must refuse for an agent at any tier");
+            assert!(github.contains("github"), "{github}");
+        }
+        let github_none = authorize_agent_real_publish(AgentPublishTarget::Github, None)
+            .expect_err("github must refuse before a tier is read");
+        assert!(github_none.contains("github"), "{github_none}");
     }
 
     #[test]
