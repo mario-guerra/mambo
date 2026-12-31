@@ -1,6 +1,6 @@
-base = "90eaa7b07724692f5f98ab6b1be037ef3c0b5ee8"
+base = "4f6b06421f9534555f1b1d2fddf9968b3048eca3"
 
 [[declarations]]
-path = "crates/dashboard/tests/source_guard.rs"
+path = "crates/dashboard/tests/dashboard_postgres.rs"
 categories = ["test-path"]
-justification = "Restore full SQL TRUNCATE mutation coverage in the read-only source guard with token-boundary matching while admitting the ticket-mandated truncate_summary identifier; this is a precision fix, not a relaxation."
+justification = "Extend the disposable-PostgreSQL overview conformance suite: fix the invalid plan-envelope fixture (execution stage name) so the duration seam executes, add spend/total-spend assertions for the consolidated attribution read, and add the cross-pool supersession coverage; no existing test was deleted or weakened."

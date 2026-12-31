@@ -2538,6 +2538,708 @@ async fn overview_never_supersedes_while_a_retry_is_in_flight() {
             assert_eq!(json["counts"]["needs_move"], needs_move.len());
             assert_eq!(json["counts"]["paused"], 0);
             assert_eq!(json["counts"]["running_now"], 0);
+
+            // scope=all exposes both attempts, and the non-terminal retry
+            // never marks the older escalation superseded.
+            let (status, body) = get(db.dashboard_router(), "/api/overview?scope=all").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let runs = json["runs"].as_array().expect("runs array");
+            let old = runs
+                .iter()
+                .find(|row| row["request_id"] == OLD_ESCALATED)
+                .expect("older escalated attempt visible in scope=all");
+            assert_eq!(old["superseded"], false);
+            let retry = runs
+                .iter()
+                .find(|row| row["request_id"] == RETRY_IN_FLIGHT)
+                .expect("in-flight retry visible");
+            assert_eq!(retry["superseded"], false);
+            assert_eq!(retry["prior_attempts"], 1);
+        })
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// MAMBO-8163-02-F2: overview assembly — pagination, dedupe, supersession,
+// spend wiring, ticket summaries, RunningNowDto fields, durations.
+// ---------------------------------------------------------------------
+
+/// Patches an envelope's outcome with explicit outcome measures.
+fn with_measures(envelope: Vec<u8>, measures: &[String]) -> Vec<u8> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&envelope).expect("envelope fixture parses");
+    value["outcome"]["measures"] = json!(measures);
+    serde_json::to_vec(&value).expect("serializable fixture")
+}
+
+/// One plan evidence record whose stage list carries explicit start/end
+/// instants, so `stage_duration` is exercised through the real overview.
+fn stage_with_window(name: &str, stage_id: &str, started: &str, ended: &str) -> serde_json::Value {
+    json!({
+        "stage_id": stage_id,
+        "name": name,
+        "kind": "deterministic",
+        "verdict_kind": "pass-fail",
+        "verdict": "pass",
+        "started_at": started,
+        "ended_at": ended,
+        "attempts": 1,
+    })
+}
+
+/// Applies the daily-spend ledger migration (absent by default in the
+/// disposable harness) so capability-gated spend can be exercised.
+async fn apply_daily_spend_migration(db: &ScratchDb) {
+    sqlx::raw_sql(include_str!(
+        "../../model-gateway/migrations/0002_daily_spend_ledger.sql"
+    ))
+    .execute(&db.migrate)
+    .await
+    .expect("apply daily spend ledger migration");
+}
+
+/// Inserts one daily-spend ledger row relative to today's UTC date.
+async fn seed_daily_spend(db: &ScratchDb, day_offset: i32, assigned: f64, reserved: f64) {
+    sqlx::query(
+        "INSERT INTO model_gateway_daily_spend (day, reserved_usd, attributed_usd) \
+         VALUES ((NOW() AT TIME ZONE 'UTC')::date + $1::int, $2, $3)",
+    )
+    .bind(day_offset)
+    .bind(reserved)
+    .bind(assigned)
+    .execute(&db.migrate)
+    .await
+    .expect("seed daily spend row");
+}
+
+/// One attribution heartbeat row pinned to an explicit instant, so the
+/// Running-now stage id and `last_signal` are deterministic in tests.
+async fn seed_heartbeat_at(db: &ScratchDb, request_id: &str, stage_id: &str, recorded_at: f64) {
+    sqlx::query(
+        "INSERT INTO model_gateway_attribution (request_id, stage_id, provider, model, \
+         input_tokens, cached_input_tokens, output_tokens, cost_usd, accounting_class, \
+         routing_table_version, recorded_at) \
+         VALUES ($1, $2, 'test-provider', 'test-model', 10, NULL, 5, 0.01, \
+                 'gateway-metered', 'v0', to_timestamp($3))",
+    )
+    .bind(request_id)
+    .bind(stage_id)
+    .bind(recorded_at)
+    .execute(&db.migrate)
+    .await
+    .expect("seed: heartbeat attribution row");
+}
+
+fn rfc3339_secs(epoch_seconds: f64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp(epoch_seconds as i64, 0)
+        .expect("fixture timestamp in range")
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// F2: `?scope=recent|all`, default limit 50 (clamped 1..=200), offset,
+/// `total_matching`, `has_more`, and the total order
+/// `(created_at DESC, request_id DESC)`.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_pagination_scope_window_and_order() {
+    const RECENT_A: &str = "c1000000-0000-7000-8000-000000000001";
+    const RECENT_B: &str = "c1000000-0000-7000-8000-000000000002";
+    const OLD: &str = "c1000000-0000-7000-8000-000000000003";
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            seed_plan_intake_at(
+                &db,
+                RECENT_A,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9101.md",
+                now_ago(60),
+            )
+            .await;
+            seed_plan_intake_at(
+                &db,
+                RECENT_B,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9102.md",
+                now_ago(120),
+            )
+            .await;
+            seed_plan_intake_at(
+                &db,
+                OLD,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9103.md",
+                now_ago(25 * 3600),
+            )
+            .await;
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            // Existing keys preserved, new keys additive.
+            for key in [
+                "generated_at",
+                "counts",
+                "total_spend_usd",
+                "spend",
+                "running_now",
+                "needs_move",
+                "paused_items",
+                "paused",
+                "runs",
+                "total_matching",
+                "has_more",
+                "programs",
+                "standalone",
+            ] {
+                assert!(json.get(key).is_some(), "missing payload key {key}: {body}");
+            }
+            let runs = json["runs"].as_array().expect("runs array");
+            let ids: Vec<&str> = runs
+                .iter()
+                .map(|row| row["request_id"].as_str().expect("request id"))
+                .collect();
+            assert_eq!(ids, vec![RECENT_A, RECENT_B], "recent window newest first");
+            assert_eq!(json["total_matching"], 2);
+            assert_eq!(json["has_more"], false);
+            assert_eq!(
+                json["counts"]["paused"],
+                json["paused"].as_array().unwrap().len()
+            );
+            assert_eq!(
+                json["counts"]["needs_move"],
+                json["needs_move"].as_array().unwrap().len()
+            );
+            assert_eq!(
+                json["counts"]["running_now"],
+                json["running_now"].as_array().unwrap().len()
+            );
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview?scope=all").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let all_ids: Vec<&str> = json["runs"]
+                .as_array()
+                .expect("runs")
+                .iter()
+                .map(|row| row["request_id"].as_str().expect("id"))
+                .collect();
+            assert_eq!(all_ids, vec![RECENT_A, RECENT_B, OLD]);
+            assert_eq!(json["total_matching"], 3);
+
+            let (status, body) = get(
+                db.dashboard_router(),
+                "/api/overview?scope=recent&limit=1&offset=0",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert_eq!(json["runs"].as_array().unwrap().len(), 1);
+            assert_eq!(json["runs"][0]["request_id"], RECENT_A);
+            assert_eq!(json["total_matching"], 2);
+            assert_eq!(json["has_more"], true);
+
+            let (status, body) = get(
+                db.dashboard_router(),
+                "/api/overview?scope=recent&limit=1&offset=1",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert_eq!(json["runs"][0]["request_id"], RECENT_B);
+            assert_eq!(json["total_matching"], 2);
+            assert_eq!(json["has_more"], false);
+
+            let (status, body) = get(
+                db.dashboard_router(),
+                "/api/overview?scope=all&limit=50&offset=99",
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert_eq!(json["runs"].as_array().unwrap().len(), 0);
+            assert_eq!(json["total_matching"], 3);
+            assert_eq!(json["has_more"], false);
+
+            // Malformed/unknown query values fail closed before any DB work.
+            for uri in [
+                "/api/overview?scope=bogus",
+                "/api/overview?limit=many",
+                "/api/overview?offset=later",
+            ] {
+                let (status, _) = get(db.dashboard_router(), uri).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            }
+        })
+    })
+    .await;
+}
+
+/// F2: default limit 50, `limit=999` clamps to 200, `limit=0` clamps to 1
+/// (Step-1 D-5 convention).
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_limit_clamps_default_and_bounds() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+            for index in 0..201 {
+                let id = Uuid::now_v7().to_string();
+                seed_plan_intake_at(
+                    &db,
+                    &id,
+                    "T2",
+                    &format!("docs/tickets/phase-5/MAMBO-92{index:02}.md"),
+                    now_ago(120 + index),
+                )
+                .await;
+            }
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert_eq!(
+                json["runs"].as_array().unwrap().len(),
+                50,
+                "default limit 50"
+            );
+            assert_eq!(json["total_matching"], 201);
+            assert_eq!(json["has_more"], true);
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview?limit=999").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert_eq!(
+                json["runs"].as_array().unwrap().len(),
+                200,
+                "limit clamps to 200"
+            );
+            assert_eq!(json["total_matching"], 201);
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview?limit=0").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert_eq!(
+                json["runs"].as_array().unwrap().len(),
+                1,
+                "limit=0 clamps to 1"
+            );
+        })
+    })
+    .await;
+}
+
+/// F2: `scope=recent` dedupes to the latest attempt per ticket; `scope=all`
+/// shows both attempts with the older marked superseded; prior_attempts is
+/// `total_attempts - 1`.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_scope_all_shows_superseded_attempts_while_recent_dedupes() {
+    const OLD_ESCALATED: &str = "c2000000-0000-7000-8000-000000000001";
+    const NEW_COMPLETED: &str = "c2000000-0000-7000-8000-000000000002";
+    const CHILD: &str = "c2000000-0000-7000-8000-000000000003";
+    const TICKET_PATH: &str = "docs/tickets/phase-5/MAMBO-9201.md";
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            seed_plan_intake_at(&db, OLD_ESCALATED, "T2", TICKET_PATH, now_ago(2000)).await;
+            seed_evidence_at(
+                &db,
+                &with_escalation(
+                    v1_envelope(OLD_ESCALATED, "plan", "escalated", json!([])),
+                    "review",
+                ),
+                now_ago(1500),
+            )
+            .await;
+
+            seed_plan_intake_at(&db, NEW_COMPLETED, "T2", TICKET_PATH, now_ago(1200)).await;
+            seed_evidence_at(
+                &db,
+                &v2_plan_dispatched_envelope(NEW_COMPLETED),
+                now_ago(1100),
+            )
+            .await;
+            seed_dispatch_at(&db, CHILD, NEW_COMPLETED, TICKET_PATH, now_ago(1000)).await;
+            seed_evidence_at(
+                &db,
+                &v1_envelope(CHILD, "execute", "accepted", json!([])),
+                now_ago(600),
+            )
+            .await;
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let runs = json["runs"].as_array().expect("runs");
+            let recent_ids: Vec<&str> = runs
+                .iter()
+                .map(|row| row["request_id"].as_str().expect("id"))
+                .collect();
+            assert!(
+                recent_ids.contains(&NEW_COMPLETED),
+                "recent keeps the latest attempt: {body}"
+            );
+            assert!(
+                !recent_ids.contains(&OLD_ESCALATED),
+                "recent dedupes the superseded attempt: {body}"
+            );
+            assert_eq!(recent_ids.len(), 2, "plan attempt + its child run: {body}");
+            let kept = runs
+                .iter()
+                .find(|row| row["request_id"] == NEW_COMPLETED)
+                .expect("latest attempt kept");
+            assert_eq!(kept["prior_attempts"], 1);
+            assert_eq!(kept["superseded"], false);
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview?scope=all").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let runs = json["runs"].as_array().expect("runs");
+            assert_eq!(runs.len(), 3, "scope=all shows every attempt: {body}");
+            let older = runs
+                .iter()
+                .find(|row| row["request_id"] == OLD_ESCALATED)
+                .expect("older attempt present in scope=all");
+            assert_eq!(older["superseded"], true);
+            assert_eq!(older["prior_attempts"], 0);
+            let newer = runs
+                .iter()
+                .find(|row| row["request_id"] == NEW_COMPLETED)
+                .expect("newer attempt present");
+            assert_eq!(newer["superseded"], false);
+            assert_eq!(newer["prior_attempts"], 1);
+            let child = runs
+                .iter()
+                .find(|row| row["request_id"] == CHILD)
+                .expect("child execution is a run row");
+            assert_eq!(child["superseded"], false);
+            assert_eq!(json["total_matching"], 3);
+        })
+    })
+    .await;
+}
+
+/// F2: `RunningNowDto` carries `stage_id`, `runtime`, `container_name`,
+/// `proxy_container_name`, and `latest_activity == last_signal`; engine and
+/// sandbox runtime identities are deterministic.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_running_now_carries_stage_identity_and_latest_activity() {
+    const PLAN_RUN: &str = "c3000000-0000-7000-8000-000000000001";
+    const PLAN_STAGE: &str = "019b0000-0000-7000-8000-000000000301";
+    const EXEC_RUN: &str = "c3000000-0000-7000-8000-000000000002";
+    const EXEC_STAGE: &str = "019b0000-0000-7000-8000-000000000302";
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            // Planning run: an open architect stage in the engine runtime.
+            seed_plan_intake_at(
+                &db,
+                PLAN_RUN,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9301.md",
+                now_ago(3600),
+            )
+            .await;
+            let plan_dispatched = now_ago(30);
+            seed_open_operation_at(&db, PLAN_RUN, "architect", PLAN_STAGE, plan_dispatched).await;
+            let plan_beat = now_ago(10);
+            seed_heartbeat_at(&db, PLAN_RUN, PLAN_STAGE, plan_beat).await;
+
+            // Execution run: a dispatched child with an open code stage in
+            // the sandbox runtime.
+            seed_plan_intake_at(
+                &db,
+                "c3000000-0000-7000-8000-000000000009",
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9302.md",
+                now_ago(3600),
+            )
+            .await;
+            seed_dispatch_at(
+                &db,
+                EXEC_RUN,
+                "c3000000-0000-7000-8000-000000000009",
+                "docs/tickets/phase-5/MAMBO-9303.md",
+                now_ago(600),
+            )
+            .await;
+            seed_open_operation_at(&db, EXEC_RUN, "code", EXEC_STAGE, now_ago(20)).await;
+            let exec_beat = now_ago(5);
+            seed_heartbeat_at(&db, EXEC_RUN, EXEC_STAGE, exec_beat).await;
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let running = json["running_now"].as_array().expect("running_now");
+
+            let plan = running
+                .iter()
+                .find(|item| item["request_id"] == PLAN_RUN)
+                .expect("planning run is running");
+            assert_eq!(plan["stage_id"], PLAN_STAGE);
+            assert_eq!(plan["runtime"], "engine");
+            assert_eq!(plan["container_name"], "mambo-engine (model-gateway)");
+            assert!(plan["proxy_container_name"].is_null());
+            assert_eq!(plan["latest_activity"], rfc3339_secs(plan_beat));
+
+            let exec = running
+                .iter()
+                .find(|item| item["request_id"] == EXEC_RUN)
+                .expect("execution run is running");
+            assert_eq!(exec["stage_id"], EXEC_STAGE);
+            assert_eq!(exec["runtime"], "sandbox");
+            assert_eq!(
+                exec["container_name"],
+                format!("mambo-plane-a-{EXEC_RUN}-{EXEC_STAGE}")
+            );
+            assert_eq!(
+                exec["proxy_container_name"],
+                format!("mambo-plane-a-proxy-{EXEC_RUN}-{EXEC_STAGE}")
+            );
+            assert_eq!(exec["latest_activity"], rfc3339_secs(exec_beat));
+
+            // The one batched attribution read wires each run's own spend
+            // and the legacy all-time total from the same heartbeat rows.
+            let runs = json["runs"].as_array().expect("runs");
+            let plan_row = runs
+                .iter()
+                .find(|row| row["request_id"] == PLAN_RUN)
+                .expect("plan run row");
+            assert_eq!(plan_row["spent_usd"], 0.01, "{body}");
+            let exec_row = runs
+                .iter()
+                .find(|row| row["request_id"] == EXEC_RUN)
+                .expect("exec run row");
+            assert_eq!(exec_row["spent_usd"], 0.01, "{body}");
+            assert_eq!(json["total_spend_usd"], 0.02, "{body}");
+        })
+    })
+    .await;
+}
+
+/// F2: `ticket_summary` priority across CAS documents: `**Summary:**` →
+/// H1 suffix → first non-boilerplate `## 1. Why` sentence; the CAS read is
+/// bounded at 256 KiB.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_ticket_summary_priority_and_bounded_cas_read() {
+    const SUMMARY_RUN: &str = "c4000000-0000-7000-8000-000000000001";
+    const H1_RUN: &str = "c4000000-0000-7000-8000-000000000002";
+    const WHY_RUN: &str = "c4000000-0000-7000-8000-000000000003";
+    const OVERSIZED_RUN: &str = "c4000000-0000-7000-8000-000000000004";
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            let docs: [(&str, String, Option<&str>); 4] = [
+                (
+                    SUMMARY_RUN,
+                    "# MAMBO-9401 — Heading title\n\n**Summary:** From the summary line.\n\n## 1. Why\n\nWhy text.\n".to_owned(),
+                    Some("From the summary line."),
+                ),
+                (
+                    H1_RUN,
+                    "# MAMBO-9402 — Heading title\n\n## 1. Why\n\nWhy text.\n".to_owned(),
+                    Some("Heading title"),
+                ),
+                (
+                    WHY_RUN,
+                    "## 1. Why\n\nBecause operators need truth. Second sentence.\n".to_owned(),
+                    Some("Because operators need truth."),
+                ),
+                (
+                    OVERSIZED_RUN,
+                    format!("{}\n**Summary:** hidden past the bound\n", "x".repeat(300 * 1024)),
+                    None,
+                ),
+            ];
+
+            for (index, (request_id, document, _expected)) in docs.iter().enumerate() {
+                seed_plan_intake_at(
+                    &db,
+                    request_id,
+                    "T2",
+                    &format!("docs/tickets/phase-5/MAMBO-94{index:02}.md"),
+                    now_ago(300 + index as i64),
+                )
+                .await;
+                let digest = artifact_store::digest(document.as_bytes());
+                seed_artifact(&db, &digest, document.as_bytes(), "text/markdown").await;
+                seed_evidence_at(
+                    &db,
+                    &with_measures(
+                        v1_envelope(request_id, "plan", "accepted", json!([])),
+                        &[format!("admission.ticket_digest={digest}")],
+                    ),
+                    now_ago(200 + index as i64),
+                )
+                .await;
+            }
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview?scope=all").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let runs = json["runs"].as_array().expect("runs");
+            for (request_id, _document, expected) in docs {
+                let row = runs
+                    .iter()
+                    .find(|row| row["request_id"] == request_id)
+                    .unwrap_or_else(|| panic!("run {request_id} present: {body}"));
+                assert_eq!(
+                    row["ticket_summary"].as_str(),
+                    expected,
+                    "ticket_summary for {request_id}: {body}"
+                );
+            }
+        })
+    })
+    .await;
+}
+
+/// F2: spend capability gating — absent ledger ⇒ three nulls and 200;
+/// present with zero rows ⇒ 0.0; UTC-day-only today sums while all-time
+/// sums every day.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_spend_absent_zero_and_utc_day_rollup() {
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            // Ledger table absent: three nulls, still 200.
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert!(json["spend"]["today_attributed_usd"].is_null(), "{body}");
+            assert!(json["spend"]["today_reserved_usd"].is_null(), "{body}");
+            assert!(json["spend"]["all_time_usd"].is_null(), "{body}");
+            assert!(json["spend"].get("daily_ceiling_usd").is_some());
+
+            apply_daily_spend_migration(&db).await;
+
+            // Present but empty: zero, not null.
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert_eq!(json["spend"]["today_attributed_usd"], 0.0, "{body}");
+            assert_eq!(json["spend"]["today_reserved_usd"], 0.0, "{body}");
+            assert_eq!(json["spend"]["all_time_usd"], 0.0, "{body}");
+
+            seed_daily_spend(&db, 0, 2.5, 1.0).await;
+            seed_daily_spend(&db, -1, 10.0, 0.5).await;
+            seed_daily_spend(&db, 1, 100.0, 0.0).await;
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            assert_eq!(json["spend"]["today_attributed_usd"], 2.5, "{body}");
+            assert_eq!(json["spend"]["today_reserved_usd"], 1.0, "{body}");
+            assert_eq!(json["spend"]["all_time_usd"], 112.5, "{body}");
+        })
+    })
+    .await;
+}
+
+/// F2: run-row duration uses F1's `stage_duration`; equal timestamps are
+/// null unless a strictly positive inter-stage delta exists.
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL (MAMBO_TEST_*_DATABASE_URL)"]
+async fn overview_run_duration_uses_stage_duration_fallback() {
+    const DELTA_RUN: &str = "c5000000-0000-7000-8000-000000000001";
+    const EQUAL_RUN: &str = "c5000000-0000-7000-8000-000000000002";
+
+    in_scratch_database(|db| {
+        Box::pin(async move {
+            apply_orchestration_migrations(&db).await;
+            apply_declared_ticket_path_migration(&db).await;
+
+            seed_plan_intake_at(
+                &db,
+                DELTA_RUN,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9501.md",
+                now_ago(400),
+            )
+            .await;
+            let delta_envelope = v1_envelope(
+                DELTA_RUN,
+                "plan",
+                "accepted",
+                json!([
+                    stage_with_window(
+                        "architect",
+                        "019b0000-0000-7000-8000-000000000501",
+                        "2025-12-29T07:20:00Z",
+                        "2025-12-29T07:20:00Z",
+                    ),
+                    stage_with_window(
+                        "tickets",
+                        "019b0000-0000-7000-8000-000000000502",
+                        "2025-12-29T07:20:30Z",
+                        "2025-12-29T07:20:50Z",
+                    ),
+                ]),
+            );
+            seed_evidence_at(&db, &delta_envelope, now_ago(300)).await;
+
+            seed_plan_intake_at(
+                &db,
+                EQUAL_RUN,
+                "T2",
+                "docs/tickets/phase-5/MAMBO-9502.md",
+                now_ago(400),
+            )
+            .await;
+            let equal_envelope = v1_envelope(
+                EQUAL_RUN,
+                "plan",
+                "accepted",
+                json!([stage_with_window(
+                    "architect",
+                    "019b0000-0000-7000-8000-000000000503",
+                    "2025-12-29T07:20:00Z",
+                    "2025-12-29T07:20:00Z",
+                )]),
+            );
+            seed_evidence_at(&db, &equal_envelope, now_ago(300)).await;
+
+            let (status, body) = get(db.dashboard_router(), "/api/overview?scope=all").await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_str(&body).expect("overview json");
+            let runs = json["runs"].as_array().expect("runs");
+            let delta = runs
+                .iter()
+                .find(|row| row["request_id"] == DELTA_RUN)
+                .expect("delta run present");
+            assert_eq!(
+                delta["duration"], 50,
+                "30s inter-stage delta + 20s direct stage = 50s: {body}"
+            );
+            let equal = runs
+                .iter()
+                .find(|row| row["request_id"] == EQUAL_RUN)
+                .expect("equal run present");
+            assert!(
+                equal["duration"].is_null(),
+                "equal timestamps ⇒ null: {body}"
+            );
         })
     })
     .await;
