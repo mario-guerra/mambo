@@ -149,6 +149,53 @@ pub fn merge_outcome_from_report(report: MergeReport) -> MergeRunOutcome {
     })
 }
 
+/// The resolved inputs every blocking merge call needs.
+struct MergePrerequisites {
+    request: Uuid,
+    database_url: String,
+    root: std::path::PathBuf,
+    repository: std::path::PathBuf,
+}
+
+/// Resolves the shared merge prerequisites with the CLI's exact refusal
+/// diagnostics: the request id, the writer URL, the repository root, and
+/// the validated local publication target. `None` keeps the CLI's exact
+/// missing-variable diagnostic; `local_repository_raw` stays unvalidated
+/// until here so both operator surfaces refuse identically.
+fn resolve_merge_prerequisites(
+    request_id: &str,
+    database_url: Option<&str>,
+    local_repository_raw: Option<&str>,
+) -> Result<MergePrerequisites, MergeRunRefusal> {
+    let refused = |detail: String| MergeRunRefusal::Engine {
+        message: format!("merge refused: {detail}"),
+        not_found: false,
+    };
+    let request = request_uuid(request_id).map_err(refused)?;
+    let database_url = database_url
+        .map(str::to_owned)
+        .ok_or_else(|| refused(format!("{DATABASE_URL_ENV} is not set")))?;
+    let root = std::env::current_dir()
+        .map_err(|error| format!("cannot resolve current directory: {error}"))
+        .and_then(|cwd| identity_check::repository_root(&cwd))
+        .map_err(refused)?;
+    let repository = validate_local_repository(local_repository_raw).map_err(refused)?;
+    Ok(MergePrerequisites {
+        request,
+        database_url,
+        root,
+        repository,
+    })
+}
+
+/// The runtime failure shape shared by the blocking merge entry points.
+fn merge_runtime_failure(error: std::io::Error) -> MergeRunRefusal {
+    MergeRunRefusal::Engine {
+        message: format!("merge failed: {error}"),
+        not_found: false,
+    }
+}
+
 /// The merge verb both operator surfaces run (MAMBO-4757-01 extraction
 /// of the `mambo merge` decide path): it resolves the same prerequisites
 /// the CLI always enforced, evaluates `config/merge-bars.v1.toml` through
@@ -172,40 +219,29 @@ pub fn merge_run_blocking(
     database_url: Option<&str>,
     local_repository_raw: Option<&str>,
 ) -> MergeRunOutcome {
-    let refused_engine = |message: String, not_found: bool| {
-        MergeRunOutcome::Refused(MergeRunRefusal::Engine { message, not_found })
-    };
-    let refused = |detail: String| refused_engine(format!("merge refused: {detail}"), false);
-    let request = match request_uuid(request_id) {
-        Ok(request) => request,
-        Err(detail) => return refused(detail),
-    };
-    let Some(database_url) = database_url else {
-        return refused(format!("{DATABASE_URL_ENV} is not set"));
-    };
-    let root = match std::env::current_dir()
-        .map_err(|error| format!("cannot resolve current directory: {error}"))
-        .and_then(|cwd| identity_check::repository_root(&cwd))
-    {
-        Ok(root) => root,
-        Err(detail) => return refused(detail),
-    };
-    let repository = match validate_local_repository(local_repository_raw) {
-        Ok(repository) => repository,
-        Err(detail) => return refused(detail),
-    };
+    let prerequisites =
+        match resolve_merge_prerequisites(request_id, database_url, local_repository_raw) {
+            Ok(prerequisites) => prerequisites,
+            Err(refusal) => return MergeRunOutcome::Refused(refusal),
+        };
+    let MergePrerequisites {
+        request,
+        database_url,
+        root,
+        repository,
+    } = prerequisites;
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
-        Err(error) => return refused_engine(format!("merge failed: {error}"), false),
+        Err(error) => return MergeRunOutcome::Refused(merge_runtime_failure(error)),
     };
     runtime.block_on(async {
-        let pool = match sqlx::PgPool::connect(database_url).await {
+        let pool = match sqlx::PgPool::connect(&database_url).await {
             Ok(pool) => pool,
             Err(error) => {
-                return refused_engine(
-                    format!("merge failed: database connection failed: {error}"),
-                    false,
-                );
+                return MergeRunOutcome::Refused(MergeRunRefusal::Engine {
+                    message: format!("merge failed: database connection failed: {error}"),
+                    not_found: false,
+                });
             }
         };
         let result = delivery::decide_merge(&pool, &root, &repository, request, Utc::now()).await;
@@ -214,8 +250,72 @@ pub fn merge_run_blocking(
             Ok(report) => merge_outcome_from_report(report),
             Err(error) => {
                 let not_found = matches!(error, EngineError::NotFound(_));
-                refused_engine(error.to_string(), not_found)
+                MergeRunOutcome::Refused(MergeRunRefusal::Engine {
+                    message: error.to_string(),
+                    not_found,
+                })
             }
+        }
+    })
+}
+
+/// The structured dry-run document one `mambo merge --dry-run --json`
+/// evaluation renders, reused by the MCP `merge_run(dry_run = true)`
+/// surface so both read the same verdict facts.
+fn dry_run_json(decided: &Decided) -> Value {
+    json!({
+        "dry_run": true,
+        "verdict": verdict_json(&decided.verdict),
+        "target_branch_head": decided.target_head,
+        "publication_head": decided.publication_head,
+        "publication_base": decided.pinned_base,
+        "base_current": decided.pinned_base == decided.target_head,
+        "changed_paths": decided.changed_paths,
+    })
+}
+
+/// Evaluation-only companion to [`merge_run_blocking`] for the MCP
+/// `merge_run(dry_run = true)` surface (MAMBO-4757-01): resolves the same
+/// prerequisites, builds the merge engine through
+/// [`delivery::decide_merge_engine`] (default-on disjoint queue), and
+/// calls [`Engine::evaluate`]. It records no verdict, merges nothing,
+/// enqueues nothing, and never exposes `merge approve`.
+///
+/// # Errors
+/// Returns the shared [`MergeRunRefusal::Engine`] shape for a refused
+/// prerequisite or engine read; an evaluation itself is always `Ok`.
+pub fn merge_evaluate_blocking(
+    request_id: &str,
+    database_url: Option<&str>,
+    local_repository_raw: Option<&str>,
+) -> Result<Value, MergeRunRefusal> {
+    let prerequisite_failure = |error: sqlx::Error| MergeRunRefusal::Engine {
+        message: format!("merge failed: database connection failed: {error}"),
+        not_found: false,
+    };
+    let MergePrerequisites {
+        request,
+        database_url,
+        root,
+        repository,
+    } = resolve_merge_prerequisites(request_id, database_url, local_repository_raw)?;
+    let runtime = tokio::runtime::Runtime::new().map_err(merge_runtime_failure)?;
+    runtime.block_on(async {
+        let pool = sqlx::PgPool::connect(&database_url)
+            .await
+            .map_err(prerequisite_failure)?;
+        let result = async {
+            let engine = delivery::decide_merge_engine(pool.clone(), &root, &repository)?;
+            engine.evaluate(request, Utc::now()).await
+        }
+        .await;
+        pool.close().await;
+        match result {
+            Ok(decided) => Ok(dry_run_json(&decided)),
+            Err(error) => Err(MergeRunRefusal::Engine {
+                not_found: matches!(error, EngineError::NotFound(_)),
+                message: error.to_string(),
+            }),
         }
     })
 }
@@ -586,18 +686,7 @@ fn verdict_json(verdict: &merge::MergeVerdict) -> Value {
 
 fn emit_dry_run(json_output: bool, decided: &Decided) {
     if json_output {
-        println!(
-            "{}",
-            json!({
-                "dry_run": true,
-                "verdict": verdict_json(&decided.verdict),
-                "target_branch_head": decided.target_head,
-                "publication_head": decided.publication_head,
-                "publication_base": decided.pinned_base,
-                "base_current": decided.pinned_base == decided.target_head,
-                "changed_paths": decided.changed_paths,
-            })
-        );
+        println!("{}", dry_run_json(decided));
         return;
     }
     print_verdict(&decided.verdict);

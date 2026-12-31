@@ -289,6 +289,7 @@ impl Operator {
             "retry_execution" => self.retry_execution(args).await,
             "resolve_escalation" => self.resolve_escalation(args).await,
             "publish_run" => self.publish_run(args).await,
+            "merge_run" => self.merge_run(args).await,
             "kill_run" => self.kill_run(args).await,
             _ => return None,
         };
@@ -700,9 +701,11 @@ pub fn catalog() -> Vec<Tool> {
             true,
             "Publishes an accepted run, exactly as `mambo publish`. dry_run defaults to \
              TRUE and renders the publication intent without writing anything; a real \
-             publication (dry_run=false) is a separate policy verb (publish_run_real), \
-             two-keyed by default: a human principal, or an agent holding the single-use \
-             confirm token from the server's stderr. Governed and audit-recorded.",
+             publication (dry_run=false) is a separate policy verb (publish_run_real). \
+             An agent principal may publish for real without a confirm token only for \
+             target = local and a run whose recorded risk tier is T0, T1, or T2; target = \
+             github and T3 runs refuse server-side for agents and require human tier. \
+             Governed and audit-recorded.",
             object_schema(
                 json!({
                     "request_id": { "type": "string",
@@ -711,6 +714,28 @@ pub fn catalog() -> Vec<Tool> {
                                  "description": "Default TRUE. Set false to execute the real publication pipeline." },
                     "target": { "type": "string", "enum": ["local", "github"],
                                 "description": "Publication target (default local, ADR-0010's golden path)." },
+                    "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
+                }),
+                &["request_id"],
+            ),
+        ),
+        write_tool(
+            "merge_run",
+            true,
+            "Decides and, when the frozen `config/merge-bars.v1.toml` permits, merges a \
+             published run exactly as `mambo merge`. dry_run defaults to FALSE; with \
+             dry_run=true the engine evaluates and renders the verdict without recording, \
+             merging, or enqueueing anything. Returns structured merged / held-for-human / \
+             refused facts: a HoldForHuman verdict or T3 tier returns held without \
+             merging, and this tool never exposes or invokes `merge approve`. Governed by \
+             operator-verbs.v1 (merge_run) and audit-recorded on every call; an audit-write \
+             failure refuses instead of reporting success.",
+            object_schema(
+                json!({
+                    "request_id": { "type": "string",
+                                    "description": "Canonical UUID text of the published run." },
+                    "dry_run": { "type": "boolean",
+                                 "description": "Default FALSE. Set true to evaluate and render the verdict without recording or merging." },
                     "confirm_token": { "type": "string", "description": CONFIRM_TOKEN_SCHEMA },
                 }),
                 &["request_id"],
@@ -757,7 +782,7 @@ impl ServerHandler for Operator {
                  get_costs) are bounded, mark truncation explicitly, and refuse unknown \
                  identifiers as typed not-found errors. Writes (submit_work, \
                  retry_program_rework, dispatch_execution, retry_execution, \
-                 resolve_escalation, publish_run, \
+                 resolve_escalation, publish_run, merge_run, \
                  kill_run) run the same shared library as the mambo CLI under tiered \
                  governance: a typed principal, the fail-closed operator-verbs.v1 \
                  policy, and a single-use confirm token (printed to the server's own \
@@ -815,8 +840,9 @@ mod tests {
         "get_costs",
     ];
 
-    /// The nine governed write verbs (MAMBO-5-09 + Gate D foreman ratification).
-    const WRITE_TOOLS: [&str; 9] = [
+    /// The governed write verbs (MAMBO-5-09 + Gate D foreman ratification
+    /// + MAMBO-4757-01 merge_run).
+    const WRITE_TOOLS: [&str; 10] = [
         "submit_work",
         "ratify_prd",
         "ratify_dag",
@@ -825,6 +851,7 @@ mod tests {
         "retry_execution",
         "resolve_escalation",
         "publish_run",
+        "merge_run",
         "kill_run",
     ];
 
@@ -874,7 +901,7 @@ mod tests {
     #[test]
     fn irreversible_write_verbs_are_annotated_destructive_and_token_gated() {
         let tools = catalog();
-        for name in ["publish_run", "kill_run"] {
+        for name in ["publish_run", "merge_run", "kill_run"] {
             let tool = tools
                 .iter()
                 .find(|tool| tool.name == name)

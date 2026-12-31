@@ -21,9 +21,14 @@ use mambo_cli::{EscalationDecision, PublishRunError, PublishRunOutcome, PublishT
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
+use mambo_cli::merge::{
+    MergeRunOutcome, MergeRunRefusal, merge_evaluate_blocking, merge_run_blocking,
+    merge_run_outcome_json,
+};
+
 use crate::governance::{
-    ConfirmToken, OperatorPrincipal, PUBLISH_RUN_REAL_VERB, Tier, VerbPolicy, parse_principal,
-    validate_rationale,
+    AgentPublishTarget, ConfirmToken, MERGE_RUN_VERB, OperatorPrincipal, PUBLISH_RUN_REAL_VERB,
+    Tier, VerbPolicy, parse_principal, validate_rationale,
 };
 use crate::{JsonObject, Operator, ToolFailure};
 
@@ -166,6 +171,32 @@ impl Governed<'_> {
         }
         response
     }
+
+    /// Records the attempt outcome and returns the decorated response
+    /// ONLY when the audit row was written (MAMBO-4757-01): `merge_run`
+    /// must never report success when its audit record is missing, so a
+    /// recording failure is surfaced as a refusal carrying the outcome
+    /// it could not record.
+    async fn finish_audited(
+        &self,
+        outcome: ActionOutcome,
+        mut response: Value,
+        reason: &str,
+    ) -> Result<Value, ToolFailure> {
+        if let Some(error) = self.record(outcome, reason).await {
+            return Err(ToolFailure::Refused {
+                detail: format!(
+                    "{reason}; the operator action audit record could not be written: {error}"
+                ),
+            });
+        }
+        if let Some(object) = response.as_object_mut() {
+            object.insert("verb".to_owned(), json!(self.verb));
+            object.insert("principal".to_owned(), json!(self.surface.principal.id));
+            object.insert("audit_recorded".to_owned(), json!(true));
+        }
+        Ok(response)
+    }
 }
 
 /// The audit digest of a call's arguments with any `confirm_token`
@@ -228,6 +259,16 @@ fn optional_u32(args: &JsonObject, name: &str) -> Result<Option<u32>, ToolFailur
             .ok_or_else(|| ToolFailure::InvalidParams {
                 detail: format!("`{name}` must be a non-negative integer"),
             }),
+    }
+}
+
+/// The diagnostic carried by one shared merge refusal.
+fn refusal_detail(refusal: &MergeRunRefusal) -> String {
+    match refusal {
+        MergeRunRefusal::Engine { message, .. } => message.clone(),
+        MergeRunRefusal::Parked { report, reason } => {
+            format!("{} ({reason})", report.verdict.request_id)
+        }
     }
 }
 
@@ -979,7 +1020,10 @@ impl Operator {
 
     /// `publish_run(request_id, dry_run?, target?)` — `mambo publish`.
     /// `dry_run` defaults to TRUE; the real pipeline is a separate
-    /// policy verb (`publish_run_real`), two-keyed by default.
+    /// policy verb (`publish_run_real`). For `Tier::Agent` principals
+    /// the real pipeline is bounded server-side (MAMBO-4757-01) to the
+    /// local target and recorded risk tiers T0-T2; `github` targets and
+    /// T3 runs refuse regardless of the verb policy.
     pub(crate) async fn publish_run(&self, args: &JsonObject) -> Result<Value, ToolFailure> {
         let dry_run = optional_bool(args, "dry_run")?.unwrap_or(true);
         let policy_verb = if dry_run {
@@ -1011,6 +1055,45 @@ impl Operator {
                         .to_owned(),
                 )
                 .await);
+        }
+        if !dry_run && surface.principal.tier == Tier::Agent {
+            // MAMBO-4757-01: the code-level guardrail is authoritative
+            // even when operator-verbs.v1 permits agent tier. `github`
+            // refuses before any read; a local target needs the run's
+            // recorded risk tier to be T0-T2.
+            let agent_target = match target {
+                PublishTargetArg::Local => AgentPublishTarget::Local,
+                PublishTargetArg::Github => AgentPublishTarget::Github,
+            };
+            let recorded_tier = match agent_target {
+                AgentPublishTarget::Github => None,
+                AgentPublishTarget::Local => match self.store.show(&request_id).await {
+                    Ok(Some(detail)) => Some(detail.summary.risk_tier),
+                    Ok(None) => {
+                        return Err(governed
+                            .refuse(format!(
+                                "publish_run with dry_run = false for an agent principal \
+                                 requires a run with a recorded risk tier in T0-T2; no run \
+                                 is recorded for {request_id}"
+                            ))
+                            .await);
+                    }
+                    Err(error) => {
+                        return Err(governed
+                            .refuse(format!(
+                                "publish_run could not read the recorded risk tier for \
+                                 {request_id}: {error}"
+                            ))
+                            .await);
+                    }
+                },
+            };
+            if let Err(reason) = crate::governance::authorize_agent_real_publish(
+                agent_target,
+                recorded_tier.as_deref(),
+            ) {
+                return Err(governed.refuse(reason).await);
+            }
         }
         let writer_url = surface.config.writer_url.clone();
         let local_repository = surface.config.local_publish_repository.clone();
@@ -1064,6 +1147,129 @@ impl Operator {
             }
             Err((message, _not_found)) => Err(governed.refuse(message).await),
         }
+    }
+
+    /// `merge_run(request_id, dry_run?)` — the governed merge verb
+    /// (MAMBO-4757-01). `dry_run` defaults to FALSE; with `dry_run = true`
+    /// the merge engine evaluates and renders the verdict without
+    /// recording, merging, or enqueueing anything. Real merges run the
+    /// shared blocking helper (which calls `delivery::decide_merge` over
+    /// the frozen `config/merge-bars.v1.toml`), so a HoldForHuman or T3
+    /// verdict returns structured held facts without merging and the
+    /// tool never exposes or invokes `merge approve`. Every call is
+    /// governed by `operator-verbs.v1` and audit-recorded; an audit-write
+    /// failure refuses instead of reporting success.
+    pub(crate) async fn merge_run(&self, args: &JsonObject) -> Result<Value, ToolFailure> {
+        let governed = self.govern(MERGE_RUN_VERB, MERGE_RUN_VERB, args).await?;
+        let dry_run = match optional_bool(args, "dry_run") {
+            Ok(value) => value.unwrap_or(false),
+            Err(ToolFailure::InvalidParams { detail }) => {
+                return Err(governed.refuse(detail).await);
+            }
+            Err(other) => return Err(other),
+        };
+        let request_id = match required_str(args, "request_id") {
+            Ok(value) => value.to_owned(),
+            Err(ToolFailure::InvalidParams { detail }) => {
+                return Err(governed.refuse(detail).await);
+            }
+            Err(other) => return Err(other),
+        };
+        if let Err(failure) = crate::tools::validate_uuid(&request_id) {
+            let detail = match failure {
+                ToolFailure::InvalidParams { detail } => detail,
+                other => return Err(other),
+            };
+            return Err(governed.refuse(detail).await);
+        }
+        let surface = governed.surface;
+        let writer_url = surface.config.writer_url.clone();
+        let local_repository = surface.config.local_publish_repository.clone();
+        // The shared merge helpers build their own runtime (CLI parity),
+        // so they must leave this async thread.
+        if dry_run {
+            let helper_request_id = request_id.clone();
+            let evaluated = tokio::task::spawn_blocking(move || {
+                merge_evaluate_blocking(
+                    &helper_request_id,
+                    Some(&writer_url),
+                    local_repository.as_deref(),
+                )
+            })
+            .await;
+            let facts = match evaluated {
+                Ok(Ok(facts)) => facts,
+                Ok(Err(failure)) => {
+                    let detail = refusal_detail(&failure);
+                    return Err(governed
+                        .refuse(format!(
+                            "merge_run outcome=refused dry_run=true for request {request_id}: \
+                             {detail}"
+                        ))
+                        .await);
+                }
+                Err(join_error) => {
+                    return Err(governed
+                        .refuse(format!("merge_run task failed: {join_error}"))
+                        .await);
+                }
+            };
+            let mut response = facts;
+            if let Some(object) = response.as_object_mut() {
+                object.insert("outcome".to_owned(), json!("dry-run"));
+                object.insert("dry_run".to_owned(), json!(true));
+            }
+            let reason = format!("merge_run outcome=dry-run dry_run=true for request {request_id}");
+            return governed
+                .finish_audited(ActionOutcome::Accepted, response, &reason)
+                .await;
+        }
+        let helper_request_id = request_id.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            merge_run_blocking(
+                &helper_request_id,
+                Some(&writer_url),
+                local_repository.as_deref(),
+            )
+        })
+        .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(join_error) => {
+                return Err(governed
+                    .refuse(format!("merge_run task failed: {join_error}"))
+                    .await);
+            }
+        };
+        // One audit row per call: the outcome category and dry_run flag
+        // ride in the reason (the audit table's `outcome` column stays
+        // the accepted/refused vocabulary), and an audit-write failure
+        // refuses instead of reporting success.
+        let (audit_outcome, category, detail) = match &outcome {
+            MergeRunOutcome::Merged(_) => (ActionOutcome::Accepted, "merged", None),
+            // A hold is a structured result, but the merge itself did not
+            // happen: the audit row records the non-merge outcome.
+            MergeRunOutcome::HeldForHuman(_) => (ActionOutcome::Refused, "held-for-human", None),
+            MergeRunOutcome::Refused(MergeRunRefusal::Engine { message, .. }) => {
+                (ActionOutcome::Refused, "refused", Some(message.clone()))
+            }
+            MergeRunOutcome::Refused(MergeRunRefusal::Parked { reason, .. }) => {
+                (ActionOutcome::Refused, "refused", Some(reason.clone()))
+            }
+        };
+        let reason = match detail {
+            Some(detail) => format!(
+                "merge_run outcome={category} dry_run=false for request {request_id}: {detail}"
+            ),
+            None => format!("merge_run outcome={category} dry_run=false for request {request_id}"),
+        };
+        let mut response = merge_run_outcome_json(&outcome);
+        if let Some(object) = response.as_object_mut() {
+            object.insert("dry_run".to_owned(), json!(false));
+        }
+        governed
+            .finish_audited(audit_outcome, response, &reason)
+            .await
     }
 
     /// `kill_run(request_id, rationale_markdown)` — the kill switch:

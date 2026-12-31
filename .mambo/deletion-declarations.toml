@@ -1,0 +1,6 @@
+base = "e7e4aae3e0649a9dc4e97b238e5e38ed5a251b43"
+
+[[declarations]]
+path = "crates/mcp-operator/tests/mcp_writes_postgres.rs"
+categories = ["test-path"]
+justification = "Adapt the existing publish_run_real confirm-token test to a policy that keeps confirm=true, so the two-key token mechanism stays covered after MAMBO-4757-01 relaxed the shipped operator-verbs policy."
