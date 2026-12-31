@@ -1487,3 +1487,67 @@ outage fails over automatically without abandoning runs.
 
 **Enterprise lesson:** an aggregator like OpenRouter only gives you high
 availability if the pinned model ID actually has multiple upstream providers.
+
+## Gap #128 — Monorepo `test-commands.v2.toml` bloat and `.mambo/`/`docs/`/`infra/` scope-bypass bug (2026-12-30)
+
+**Status:** Mitigated in `crates/stage-runner/src/verify_guards.rs` and `config/test-commands.v2.toml`; multi-repo product separation still open.
+
+**Observed:** `MAMBO-8163-02` Slice 1 (`d9880054`) touched only
+`crates/dashboard/`, `docs/reports/MAMBO-8163-02-verified-facts.md`, and
+`.mambo/deletion-declarations.toml`, yet `test` #2 ran all 20 sequential
+commands in `config/test-commands.v2.toml` and failed on Command 14
+(`pnpm run build` in the archived `products/video-call-evaluation-v4`), sending
+`fix` #2 into a 10+ minute spin on an out-of-scope product it could not edit.
+Two compounding bugs caused it:
+1. `scope_commands_to_touched_products` in `crates/stage-runner/src/verify_guards.rs`
+   checked `touched_paths.iter().all(|p| p.starts_with("crates/"))`, so any
+   commit carrying `.mambo/deletion-declarations.toml`, `docs/reports/*`, or
+   `infra/compose/*` bypassed path scoping and fell back to the full 20-command
+   matrix.
+2. `config/test-commands.v2.toml` accumulated append-only commands for five
+   iterations of the rehearsal app (`v1`–`v5`) in the same repo with no
+   retirement step.
+
+**Fix direction:**
+- **Landed now:** updated `scope_commands_to_touched_products` and
+  `product_only_roots` to treat `.mambo/` and `docs/` as scope-neutral metadata
+  and `crates/`/`infra/`/`scripts/` as factory-core paths (keeping gate-config
+  edits and unregistered products fail-closed to the full matrix), and pruned
+  archived `v1`–`v4` entries from `config/test-commands.v2.toml` (20 → 5
+  commands).
+- **Long-term:** target experimental and customer products in their own Git
+  repositories instead of committing them under `products/` in the factory repo,
+  and require a product-retirement checklist whenever a prototype is superseded.
+
+**Enterprise lesson:** a monorepo test gate that silently falls back to every
+archived subproject whenever a diff includes metadata files turns every old
+lockfile into a fleet-wide outage trigger.
+
+## Gap #129 — Provider outage resilience: ordered fallback chains, circuit breaker, and `paused-infra` checkpoints (2026-12-30)
+
+**Status:** Open (complements Gap #127).
+
+**Observed:** When an upstream LLM provider returns HTTP `404`/`502`/`503`
+during `critique` or `review`, `model-gateway` has no automatic fallback model
+and `mambo-engine` counts the transport outage against the run's quality/rework
+retry budget — abandoning valid in-flight work (`retry-exhausted`) and throwing
+away completed `code` stages.
+
+**Fix direction (two-layer standard SRE/workflow pattern):**
+1. **Gateway layer (`crates/model-gateway`):** support an ordered
+   `models = [primary, fallback_1, ...]` list per stage route (preserving
+   author-vs-evaluator vendor disjointness) with a 3-state in-memory circuit
+   breaker (`Closed → Open → Half-Open`, e.g., trip open for 5m after 3
+   consecutive `404`/`429`/`502`/`503` responses). Fail over only on definite
+   pre-execution errors — never on ambiguous mid-stream timeouts where billing
+   reconciliation is uncertain.
+2. **Engine layer (`crates/orchestration`):** separate *domain/quality failures*
+   (`hold`, test fail, lint fail → consume rework budget, invoke `fix`) from
+   *transient infrastructure failures* (all fallback models unavailable →
+   exponential backoff with jitter, then park in a resumable `paused-infra`
+   state at the exact failed stage without consuming retry budget or discarding
+   earlier stage artifacts).
+
+**Enterprise lesson:** never spend quality-retry budgets on upstream transport
+outages, and never throw away 15 minutes of verified code generation because a
+single model endpoint returned 404.
