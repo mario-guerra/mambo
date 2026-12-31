@@ -39,6 +39,7 @@ use contracts::{EvidenceConsumptionV2, PolicyDecisionValue, RiskTier};
 use evidence::EvidenceStore;
 use identity::{Action, IdentityPolicy};
 use policy::{POLICY_PRINCIPAL, plan_approval_decision};
+use run_state::{RunStateStore, WorkflowKind};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -833,6 +834,92 @@ pub enum AutonomyStep {
         member_id: String,
         ticket_index: u32,
     },
+}
+
+/// What the post-merge plan-advance step did. Only a fresh dispatch
+/// enqueues the next slice; every other disposition stops the plan
+/// fail-closed without enqueuing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAdvance {
+    /// The execution was not linked to a planning request (or no plan
+    /// member remains eligible).
+    NotApplicable,
+    /// The next eligible member's dispatch approval was reserved and its
+    /// execution request enqueued under its deterministic run key.
+    Enqueued {
+        request_id: Uuid,
+        member_id: String,
+        ticket_index: u32,
+    },
+    /// risk-tiers.v0 requires a human (T3); the plan parks pending and
+    /// nothing is enqueued.
+    AwaitingHuman { tier: RiskTier },
+    /// The sequencer found no further dispatch (complete, publication
+    /// parked, gate parked, escalation parked, or in-doubt); nothing is
+    /// enqueued.
+    Parked,
+}
+
+/// Applies one already-computed autonomy step: a fresh T0–T2 dispatch is
+/// enqueued onto run-state under the deterministic execution request id,
+/// and every human-required or parked disposition enqueues nothing.
+///
+/// # Errors
+///
+/// The execution request cannot be serialized or the run-state enqueue
+/// fails; the caller fails closed.
+pub async fn apply_autonomy_step(
+    run_state: &RunStateStore,
+    step: AutonomyStep,
+) -> Result<PlanAdvance, String> {
+    match step {
+        AutonomyStep::Dispatch {
+            request,
+            member_id,
+            ticket_index,
+            ..
+        } => {
+            let key = request.request_id.to_string();
+            let payload = serde_json::to_value(&request)
+                .map_err(|error| format!("execution request is not serializable: {error}"))?;
+            run_state
+                .enqueue(&key, WorkflowKind::Execution, &payload)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(PlanAdvance::Enqueued {
+                request_id: request.request_id,
+                member_id,
+                ticket_index,
+            })
+        }
+        AutonomyStep::AwaitingHuman { tier } => Ok(PlanAdvance::AwaitingHuman { tier }),
+        AutonomyStep::Parked { .. } => Ok(PlanAdvance::Parked),
+    }
+}
+
+/// Advances a converged plan after one member's standalone slice merged
+/// and the checkout mirrors refreshed: applies the existing
+/// `policy/risk-tiers-v0` plan-approval path (`plan_autonomy_step`, which
+/// reserves the next digest-bound dispatch approval and prepares the next
+/// eligible member) and enqueues the prepared execution request on
+/// run-state. A T3 plan returns [`PlanAdvance::AwaitingHuman`] and no
+/// member is enqueued.
+///
+/// # Errors
+///
+/// The identity policy cannot be loaded, the plan facts cannot be
+/// assembled, or the run-state enqueue fails.
+pub async fn advance_plan_after_merge(
+    pool: &sqlx::PgPool,
+    repository_root: &Path,
+    planning_request_id: Uuid,
+    run_state: &RunStateStore,
+) -> Result<PlanAdvance, String> {
+    let identity = delivery::load_identity_policy(repository_root)?;
+    let step = plan_autonomy_step(pool, &identity, &planning_request_id.to_string())
+        .await
+        .map_err(|failure| failure.message)?;
+    apply_autonomy_step(run_state, step).await
 }
 
 /// The advisory-lock key serializing concurrent drivers of one plan.
