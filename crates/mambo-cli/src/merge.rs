@@ -84,14 +84,255 @@ fn report_failure(error: &EngineError) -> ExitCode {
     }
 }
 
+/// The structured outcome of one shared blocking merge evaluation
+/// (MAMBO-4757-01): both the CLI and the MCP server consume the same
+/// three-way result.
+#[derive(Debug, Clone)]
+pub enum MergeRunOutcome {
+    /// The bar permitted the merge (possibly sampled) and it landed.
+    Merged(MergeReport),
+    /// The bar parked the request for a human. This helper never releases
+    /// a hold and exposes no `merge approve` behavior.
+    HeldForHuman(MergeReport),
+    /// The merge did not happen: the engine refused or failed before a
+    /// verdict, or a recorded verdict could not be executed.
+    Refused(MergeRunRefusal),
+}
+
+/// Why [`MergeRunOutcome::Refused`] did not merge.
+#[derive(Debug, Clone)]
+pub enum MergeRunRefusal {
+    /// Nothing was recorded: a prerequisite refused, the request has no
+    /// evidence, or infrastructure failed.
+    Engine {
+        /// The rendered diagnostic (`merge refused: …` / `merge failed: …`).
+        message: String,
+        /// `true` for the no-evidence refusal (CLI exit code 2).
+        not_found: bool,
+    },
+    /// A verdict was recorded, but the merge itself was refused and the
+    /// request parked (a stale publication base, for instance).
+    Parked {
+        /// The report the engine returned.
+        report: Box<MergeReport>,
+        /// The reason the merge did not happen.
+        reason: String,
+    },
+}
+
+/// Classifies one engine report into the three shared merge outcomes. A
+/// report carrying merge facts is `Merged`; a post-verdict execution
+/// refusal (or a merging verdict with no merge facts) is `Refused`
+/// (parked); a `hold-for-human` verdict is `HeldForHuman`. No branch
+/// releases a hold.
+#[must_use]
+pub fn merge_outcome_from_report(report: MergeReport) -> MergeRunOutcome {
+    if report.merged.is_some() {
+        return MergeRunOutcome::Merged(report);
+    }
+    if let Some(reason) = report.execution_refusal.clone() {
+        return MergeRunOutcome::Refused(MergeRunRefusal::Parked {
+            report: Box::new(report),
+            reason,
+        });
+    }
+    if report.verdict.decision == merge::MergeDecision::HoldForHuman {
+        return MergeRunOutcome::HeldForHuman(report);
+    }
+    let reason = format!(
+        "the merge engine returned no merge for {} verdict",
+        report.verdict.decision.as_str()
+    );
+    MergeRunOutcome::Refused(MergeRunRefusal::Parked {
+        report: Box::new(report),
+        reason,
+    })
+}
+
+/// The merge verb both operator surfaces run (MAMBO-4757-01 extraction
+/// of the `mambo merge` decide path): it resolves the same prerequisites
+/// the CLI always enforced, evaluates `config/merge-bars.v1.toml` through
+/// [`delivery::decide_merge`] (with the default disjoint merge queue),
+/// and returns structured [`MergeRunOutcome`] facts. Blocking: it builds
+/// its own Tokio runtime exactly as the CLI does, so the async MCP server
+/// wraps it in `spawn_blocking`.
+///
+/// `database_url` is the writer connection string ([`DATABASE_URL_ENV`]
+/// on the CLI; the MCP server's configured writer URL) — `None` keeps the
+/// CLI's exact missing-variable diagnostic. `local_repository_raw` is the
+/// unvalidated local publication target ([`LOCAL_PUBLISH_REPO_ENV`] on
+/// the CLI); validation stays here so both surfaces refuse identically.
+///
+/// This helper deliberately has no approval parameter and never calls
+/// `Engine::approve_and_merge`: a held verdict is reported, never
+/// released.
+#[must_use]
+pub fn merge_run_blocking(
+    request_id: &str,
+    database_url: Option<&str>,
+    local_repository_raw: Option<&str>,
+) -> MergeRunOutcome {
+    let refused_engine = |message: String, not_found: bool| {
+        MergeRunOutcome::Refused(MergeRunRefusal::Engine { message, not_found })
+    };
+    let refused = |detail: String| refused_engine(format!("merge refused: {detail}"), false);
+    let request = match request_uuid(request_id) {
+        Ok(request) => request,
+        Err(detail) => return refused(detail),
+    };
+    let Some(database_url) = database_url else {
+        return refused(format!("{DATABASE_URL_ENV} is not set"));
+    };
+    let root = match std::env::current_dir()
+        .map_err(|error| format!("cannot resolve current directory: {error}"))
+        .and_then(|cwd| identity_check::repository_root(&cwd))
+    {
+        Ok(root) => root,
+        Err(detail) => return refused(detail),
+    };
+    let repository = match validate_local_repository(local_repository_raw) {
+        Ok(repository) => repository,
+        Err(detail) => return refused(detail),
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => return refused_engine(format!("merge failed: {error}"), false),
+    };
+    runtime.block_on(async {
+        let pool = match sqlx::PgPool::connect(database_url).await {
+            Ok(pool) => pool,
+            Err(error) => {
+                return refused_engine(
+                    format!("merge failed: database connection failed: {error}"),
+                    false,
+                );
+            }
+        };
+        let result = delivery::decide_merge(&pool, &root, &repository, request, Utc::now()).await;
+        pool.close().await;
+        match result {
+            Ok(report) => merge_outcome_from_report(report),
+            Err(error) => {
+                let not_found = matches!(error, EngineError::NotFound(_));
+                refused_engine(error.to_string(), not_found)
+            }
+        }
+    })
+}
+
+/// Stable JSON facts for the shared blocking merge helper (MAMBO-4757-01):
+/// `merged`, `held-for-human` (verdict digest and unmet predicates
+/// included), or `refused`. Carries no `RESULT:` summary text.
+#[must_use]
+pub fn merge_run_outcome_json(outcome: &MergeRunOutcome) -> Value {
+    match outcome {
+        MergeRunOutcome::Merged(report) => json!({
+            "outcome": "merged",
+            "request_id": report.verdict.request_id.to_string(),
+            "verdict_digest": report.verdict.verdict_digest,
+            "workflow": report.verdict.workflow,
+            "effective_tier": report.verdict.effective_tier.as_str(),
+            "sampled": report.verdict.sampled,
+            "verdict_seq": report.verdict_seq,
+            "merge_seq": report.merge_seq,
+            "merged": report.merged.as_ref().map(|facts| json!({
+                "merge_commit": facts.merge_commit,
+                "publication_head": facts.publication_head,
+                "target_branch": facts.target_branch,
+                "merged_tree": facts.merged_tree,
+                "result_tree_digest": facts.result_tree_digest,
+                "changed_paths": facts.changed_paths,
+                "redeploy_obligations": facts.redeploy_obligations,
+            })),
+        }),
+        MergeRunOutcome::HeldForHuman(report) => json!({
+            "outcome": "held-for-human",
+            "request_id": report.verdict.request_id.to_string(),
+            "verdict_digest": report.verdict.verdict_digest,
+            "unmet": report.verdict.unmet.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+            "reasons": report.verdict.reasons,
+            "effective_tier": report.verdict.effective_tier.as_str(),
+            "sampled": report.verdict.sampled,
+            "verdict_seq": report.verdict_seq,
+        }),
+        MergeRunOutcome::Refused(MergeRunRefusal::Engine { message, not_found }) => json!({
+            "outcome": "refused",
+            "kind": "engine",
+            "message": message,
+            "not_found": not_found,
+        }),
+        MergeRunOutcome::Refused(MergeRunRefusal::Parked { report, reason }) => json!({
+            "outcome": "refused",
+            "kind": "parked",
+            "request_id": report.verdict.request_id.to_string(),
+            "verdict_digest": report.verdict.verdict_digest,
+            "unmet": report.verdict.unmet.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+            "reasons": report.verdict.reasons,
+            "reason": reason,
+        }),
+    }
+}
+
+/// The single terminal `RESULT:` summary line for one merge report:
+/// `MERGED`, `HELD FOR HUMAN APPROVAL`, or `NOT MERGED` (a post-verdict
+/// execution refusal or a non-merging verdict without a hold).
+#[must_use]
+pub fn merge_result_line(report: &MergeReport) -> String {
+    if let Some(facts) = &report.merged {
+        return format!(
+            "RESULT: MERGED into {} ({})",
+            single_line(&facts.target_branch),
+            short_sha(&facts.merge_commit)
+        );
+    }
+    if let Some(refusal) = &report.execution_refusal {
+        return merge_refusal_line(refusal);
+    }
+    if report.verdict.decision == merge::MergeDecision::HoldForHuman {
+        return format!(
+            "RESULT: HELD FOR HUMAN APPROVAL — run `mambo merge approve {} --approver <principal> --digest {}`",
+            report.verdict.request_id, report.verdict.verdict_digest
+        );
+    }
+    merge_refusal_line(&format!(
+        "the merge engine returned no merge for {} verdict",
+        report.verdict.decision.as_str()
+    ))
+}
+
+/// The single terminal `RESULT: NOT MERGED (<reason>)` summary line for a
+/// refusal that produced no report. Control whitespace is collapsed so
+/// the summary is always exactly one line.
+#[must_use]
+pub fn merge_refusal_line(reason: &str) -> String {
+    let reason = single_line(reason);
+    let reason = if reason.is_empty() {
+        "no reason given".to_owned()
+    } else {
+        reason
+    };
+    format!("RESULT: NOT MERGED ({reason})")
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Git's conventional 7-character short form; tolerant of short or
+/// non-UTF-8-boundary input so a malformed commit id never panics.
+fn short_sha(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
 /// `mambo merge <request-id>` — evaluate and act.
 pub fn merge_command(request_id: &str, dry_run: bool, json_output: bool) -> ExitCode {
-    let Ok(request) = request_uuid(request_id).map_err(|error| eprintln!("merge refused: {error}"))
-    else {
-        return ExitCode::FAILURE;
-    };
-    let now = Utc::now();
     if dry_run {
+        let Ok(request) =
+            request_uuid(request_id).map_err(|error| eprintln!("merge refused: {error}"))
+        else {
+            return ExitCode::FAILURE;
+        };
+        let now = Utc::now();
         return match with_engine(async |engine: &Engine| engine.evaluate(request, now).await) {
             Ok(decided) => {
                 emit_dry_run(json_output, &decided);
@@ -100,12 +341,32 @@ pub fn merge_command(request_id: &str, dry_run: bool, json_output: bool) -> Exit
             Err(error) => report_failure(&error),
         };
     }
-    match with_engine(async |engine: &Engine| engine.decide(request, now).await) {
-        Ok(report) => {
+    let database_url = std::env::var(DATABASE_URL_ENV).ok();
+    let local_repository = std::env::var(crate::LOCAL_PUBLISH_REPO_ENV).ok();
+    match merge_run_blocking(
+        request_id,
+        database_url.as_deref(),
+        local_repository.as_deref(),
+    ) {
+        MergeRunOutcome::Merged(report) | MergeRunOutcome::HeldForHuman(report) => {
             emit_report(json_output, &report);
             ExitCode::SUCCESS
         }
-        Err(error) => report_failure(&error),
+        MergeRunOutcome::Refused(MergeRunRefusal::Parked { report, .. }) => {
+            emit_report(json_output, &report);
+            ExitCode::SUCCESS
+        }
+        MergeRunOutcome::Refused(MergeRunRefusal::Engine { message, not_found }) => {
+            eprintln!("{message}");
+            if !json_output {
+                println!("{}", merge_refusal_line(&message));
+            }
+            if not_found {
+                ExitCode::from(NOT_FOUND_EXIT_CODE)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
     }
 }
 
@@ -354,101 +615,125 @@ fn emit_dry_run(json_output: bool, decided: &Decided) {
     println!("nothing was recorded and nothing was merged (--dry-run)");
 }
 
-fn print_verdict(verdict: &merge::MergeVerdict) {
-    println!(
+fn verdict_lines(verdict: &merge::MergeVerdict, lines: &mut Vec<String>) {
+    lines.push(format!(
         "verdict for {}: {} (autonomy granted={} effective={})",
         verdict.request_id,
         verdict.decision.as_str(),
         verdict.declared_autonomy.as_str(),
         verdict.effective_autonomy.as_str()
-    );
-    println!(
+    ));
+    lines.push(format!(
         "  tier: declared={} actual={} effective={}",
         verdict.declared_tier.as_str(),
         verdict.actual_tier.as_str(),
         verdict.effective_tier.as_str()
-    );
+    ));
     if !verdict.unmet.is_empty() {
-        println!("  unmet predicates:");
+        lines.push("  unmet predicates:".to_owned());
         for predicate in &verdict.unmet {
-            println!("    - {}", predicate.as_str());
+            lines.push(format!("    - {}", predicate.as_str()));
         }
     }
     for reason in &verdict.reasons {
-        println!("  reason: {reason}");
+        lines.push(format!("  reason: {reason}"));
     }
-    println!(
+    lines.push(format!(
         "  bars:    {} ({})",
         verdict.bars_version, verdict.bars_digest
-    );
-    println!("  verdict digest: {}", verdict.verdict_digest);
+    ));
+    lines.push(format!("  verdict digest: {}", verdict.verdict_digest));
 }
 
-fn emit_report(json_output: bool, report: &MergeReport) {
-    if json_output {
-        println!(
-            "{}",
-            json!({
-                "verdict": verdict_json(&report.verdict),
-                "verdict_seq": report.verdict_seq,
-                "merge_seq": report.merge_seq,
-                "execution_refusal": report.execution_refusal,
-                "merged": report.merged.as_ref().map(|facts| json!({
-                    "merge_commit": facts.merge_commit,
-                    "publication_head": facts.publication_head,
-                    "target_branch": facts.target_branch,
-                    "merged_tree": facts.merged_tree,
-                    "result_tree_digest": facts.result_tree_digest,
-                    "changed_paths": facts.changed_paths,
-                    "redeploy_obligations": facts.redeploy_obligations,
-                })),
-                "track_record": {
-                    "considered": report.track_record.considered,
-                    "accepted": report.track_record.accepted,
-                    "soaking": report.track_record.soaking,
-                    "reverts": report.track_record.reverts,
-                    "demoted": report.track_record.demoted,
-                },
-            })
-        );
-        return;
-    }
-    print_verdict(&report.verdict);
-    println!("  recorded at evidence seq {}", report.verdict_seq);
+fn print_verdict(verdict: &merge::MergeVerdict) {
+    let mut lines = Vec::new();
+    verdict_lines(verdict, &mut lines);
+    println!("{}", lines.join("\n"));
+}
+
+/// Stable JSON for one merge report — the `--json` document of
+/// `mambo merge`, unchanged by the plain-text `RESULT:` summary.
+#[must_use]
+pub fn merge_report_json(report: &MergeReport) -> Value {
+    json!({
+        "verdict": verdict_json(&report.verdict),
+        "verdict_seq": report.verdict_seq,
+        "merge_seq": report.merge_seq,
+        "execution_refusal": report.execution_refusal,
+        "merged": report.merged.as_ref().map(|facts| json!({
+            "merge_commit": facts.merge_commit,
+            "publication_head": facts.publication_head,
+            "target_branch": facts.target_branch,
+            "merged_tree": facts.merged_tree,
+            "result_tree_digest": facts.result_tree_digest,
+            "changed_paths": facts.changed_paths,
+            "redeploy_obligations": facts.redeploy_obligations,
+        })),
+        "track_record": {
+            "considered": report.track_record.considered,
+            "accepted": report.track_record.accepted,
+            "soaking": report.track_record.soaking,
+            "reverts": report.track_record.reverts,
+            "demoted": report.track_record.demoted,
+        },
+    })
+}
+
+/// Human-readable `mambo merge` report text: the verdict detail, then a
+/// blank line, then exactly one terminal `RESULT:` summary line and
+/// nothing after it.
+#[must_use]
+pub fn merge_report_text(report: &MergeReport) -> String {
+    let mut lines = Vec::new();
+    verdict_lines(&report.verdict, &mut lines);
+    lines.push(format!("  recorded at evidence seq {}", report.verdict_seq));
     match (&report.merged, &report.execution_refusal) {
         (Some(facts), _) => {
-            println!(
+            lines.push(format!(
                 "merged {} into {} as {}",
                 facts.publication_head, facts.target_branch, facts.merge_commit
-            );
-            println!(
+            ));
+            lines.push(format!(
                 "  merge record at evidence seq {}",
                 report.merge_seq.unwrap_or_default()
-            );
+            ));
             if report.verdict.sampled {
-                println!(
+                lines.push(format!(
                     "  selected for human review: run `mambo merge review {} --reviewer … \
                      --accept|--reject`",
                     report.verdict.request_id
-                );
+                ));
             }
             if !facts.redeploy_obligations.is_empty() {
-                println!("  redeploy obligations raised by this merge:");
+                lines.push("  redeploy obligations raised by this merge:".to_owned());
                 for service in &facts.redeploy_obligations {
-                    println!("    - {service}");
+                    lines.push(format!("    - {service}"));
                 }
             }
         }
         (None, Some(refusal)) => {
-            println!("the merge did not happen: {refusal}");
-            println!("the request is parked; it appears in `mambo escalation list`");
+            lines.push(format!("the merge did not happen: {refusal}"));
+            lines.push("the request is parked; it appears in `mambo escalation list`".to_owned());
         }
         (None, None) => {
-            println!("parked for a human; it appears in `mambo escalation list`");
-            println!(
+            lines.push("parked for a human; it appears in `mambo escalation list`".to_owned());
+            lines.push(format!(
                 "  release it with `mambo merge approve {} --approver … --digest {}`",
                 report.verdict.request_id, report.verdict.verdict_digest
-            );
+            ));
         }
     }
+    lines.push(String::new());
+    lines.push(merge_result_line(report));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+fn emit_report(json_output: bool, report: &MergeReport) {
+    if json_output {
+        println!("{}", merge_report_json(report));
+        return;
+    }
+    print!("{}", merge_report_text(report));
 }

@@ -183,8 +183,10 @@ pub async fn publish_execution(
 /// [`merge::Engine::decide`]: verdict recorded before acting, bars
 /// (frozen `config/merge-bars.v1.toml`) govern, a `hold-for-human`
 /// verdict parks rather than merges, and a sampled merge stays
-/// reviewable. The caller narrates the report; this function writes only
-/// the records the engine has always written.
+/// reviewable. The serial disjoint merge queue is enabled by default
+/// (`MAMBO_MERGE_QUEUE_DISJOINT=0` disables it), matching the autonomous
+/// delivery path. The caller narrates the report; this function writes
+/// only the records the engine has always written.
 ///
 /// # Errors
 /// As [`merge::Engine::decide`]. A hold is a success, not an error.
@@ -195,8 +197,24 @@ pub async fn decide_merge(
     request_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<MergeReport, EngineError> {
-    let engine = Engine::new(pool.clone(), repository_root, publish_repository)?;
+    let engine = decide_merge_engine(pool.clone(), repository_root, publish_repository)?;
     engine.decide(request_id, now).await
+}
+
+/// Builds the merge engine [`decide_merge`] drives: the bar file loaded
+/// from `repository_root`, merging into `publish_repository`, with the
+/// serial disjoint merge queue enabled by default
+/// (`MAMBO_MERGE_QUEUE_DISJOINT=0` disables it).
+///
+/// # Errors
+/// As [`merge::Engine::new`].
+pub fn decide_merge_engine(
+    pool: PgPool,
+    repository_root: &Path,
+    publish_repository: &Path,
+) -> Result<Engine, EngineError> {
+    Engine::new(pool, repository_root, publish_repository)
+        .map(|engine| engine.with_disjoint_merge_queue(disjoint_merge_queue_enabled()))
 }
 
 /// The digest of the newest recorded merge verdict of a request, when

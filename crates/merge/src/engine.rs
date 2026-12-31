@@ -142,6 +142,12 @@ impl Engine {
         &self.bars
     }
 
+    /// Whether the serial disjoint merge queue is enabled on this engine.
+    #[must_use]
+    pub const fn disjoint_merge_queue(&self) -> bool {
+        self.allow_disjoint_base_drift
+    }
+
     /// Every merge observation the chain holds, for ratchet reporting.
     ///
     /// # Errors
