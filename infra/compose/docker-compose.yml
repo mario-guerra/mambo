@@ -192,6 +192,7 @@ services:
     environment:
       FACTORY_WRITER_DATABASE_URL: postgresql://factory_writer:${FACTORY_WRITER_PASSWORD}@postgres:5432/factory
       MAMBO_DASHBOARD_CONFIG_ROOT: /srv/repo
+      MAMBO_ROUTING_TABLE_PATH: ${MAMBO_ROUTING_TABLE_PATH:-}
       MAMBO_HARNESS_PATH: ${MAMBO_HARNESS_PATH:-}
       # Bind all interfaces inside the container; the host publication
       # below is what stays loopback-only.

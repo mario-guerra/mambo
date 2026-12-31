@@ -361,3 +361,75 @@ cargo test --workspace
 
 See the commit message for the exact pass counts and the acceptance-criteria
 self-audit.
+
+## 10. MAMBO-8163-02-F3 — transcript tailing, source guards, compose env, final verification
+
+**Scope of this section:** the F3 member's committed tree (the F1/F2
+sections above are unchanged). Citations are to the committed F3 tree.
+
+### 10.1 Modified files
+
+- `crates/dashboard/src/transcript.rs` — cursor page read, runtime and
+  container identity, `after_seq` parsing, pre-classified lines, plus unit
+  tests.
+- `crates/dashboard/src/api.rs` — the `…/transcript/{stage_id}.json`
+  handler extended with `?after_seq=` and the new response keys; the
+  overview's `stage_runtime` delegates to the transcript module's single
+  runtime vocabulary (no DTO or payload change).
+- `crates/dashboard/tests/source_guard.rs` — guards (c), (d), (f), (g),
+  (h) plus the round-trip guard, and `Method::PATCH` added to the
+  write-route pattern list; helper self-tests.
+- `crates/dashboard/tests/dashboard_postgres.rs` — three disposable-PG
+  tests for the cursor route (`transcript_json_route_*`).
+- `infra/compose/docker-compose.yml` — exactly one added line
+  (`MAMBO_ROUTING_TABLE_PATH: ${MAMBO_ROUTING_TABLE_PATH:-}` in the
+  `dashboard` service).
+- `docs/reports/MAMBO-8163-02-verified-facts.md` — this section.
+
+No other path changed: no `Cargo.toml`/`Cargo.lock`, no contracts/schemas,
+no `.lockedfiles` glob, no `fidelity.rs` fixture regeneration.
+
+### 10.2 Seams and locations
+
+| Seam | Location | Behavior |
+| --- | --- | --- |
+| `transcript_tail` (route) | `api.rs:4681` | `GET /api/runs/{request_id}/transcript/{stage_id}.json` with optional `?after_seq=<i64>`; both the documented `.json` form and the suffix-less client form address the same stage (`api.rs:4700` — axum's matcher has no dynamic suffixes, so the suffix is stripped from the captured stage id) |
+| `transcript_lines` | `transcript.rs:453` (`classified_lines`) | `lines[{seq, kind, text}]` via the existing `classify_line` display classifier, per non-empty source line, tagged with its chunk's `seq`; `chunks` and every pre-existing response key preserved |
+| `after_seq_parse` | `transcript.rs:359` (`parse_after_seq`), `:350` (`BadRequest`) | absent ⇒ `Ok(None)`; any present non-`i64` (including `""`) ⇒ `Err(BadRequest)` ⇒ HTTP 400 before any SQL (`api.rs:4686`) |
+| `runtime_classifier` | `transcript.rs:280` (`StageRuntime`), `:312` (`runtime_for_stage`) | `"engine"` for planning stages, `"sandbox"` for the eight execution stages; `api.rs:1179` delegates to it |
+| `container_names_helper` | `transcript.rs:330` (`container_names`), `:322` (`ENGINE_CONTAINER_NAME`) | `mambo-plane-a-{request_id}-{stage_id}` + `mambo-plane-a-proxy-…` for sandbox, `mambo-engine (model-gateway)` + `None` for engine — mirroring `crates/sandbox/src/names.rs` (the dashboard has no dependency on `sandbox`; the names are derived, never discovered) |
+| cursor SQL | `transcript.rs:85` (`PAGE_SQL`) | `… WHERE request_id = $1 AND stage_id = $2 AND seq > $3 ORDER BY seq ASC LIMIT 200`, one SQL text for both cases, `i64::MIN` sentinel bound when `after_seq` is absent (`transcript.rs:410`) |
+| stage state | `transcript.rs:94` (`PAGE_STATE_SQL`) | one anchored row: label, attempt, `(state <> 'completed') AS open` (the terminal marker), and the stage's total chunk count — so closure never follows page fullness and a cursor page past the end still answers |
+| `next_seq` | `transcript.rs:419` | highest `seq` on the page, else the echoed cursor |
+
+### 10.3 Bar-intent trace
+
+| Bar intent | Implementation | Test |
+| --- | --- | --- |
+| 250 rows ⇒ page 1 = 200 with `next_seq` = row 200's seq | `transcript.rs:388-437` | `dashboard_postgres.rs` `transcript_json_route_pages_250_chunks_by_cursor` |
+| `after_seq` = row 200's seq ⇒ 50 rows | `transcript.rs:85` | same test |
+| tail page echoes cursor in `next_seq` | `transcript.rs:419` | same test (and the planning-stage test) |
+| `stage_closed` true/false in both states | `transcript.rs:94-103`, `:433` | same test (dispatched ⇒ false, completed ⇒ true, a full page never implies closed) |
+| engine vs sandbox runtime and container/proxy names | `transcript.rs:280-341` | `transcript.rs` unit tests + `transcript_json_route_reports_the_engine_runtime_for_planning_stages` |
+| malformed `after_seq=abc` ⇒ 400 | `transcript.rs:359`, `api.rs:4686` | `transcript_json_route_rejects_a_malformed_cursor_before_any_read` |
+| every existing response key preserved | `api.rs:579-600` | `transcript_json_route_pages_250_chunks_by_cursor` (request_id, stage_id, stage_name, attempt, open, total_chunks, chunks, full_url) |
+| ≤ 3 SQL round trips | `transcript.rs:388-437` (probe + state + page) | `source_guard.rs:592` `transcript_page_read_issues_at_most_three_round_trips` |
+| source guards (a)–(h) | `source_guard.rs:63, 92, 109, 324, 391, 437, 513, 529` | all run green; helper self-tests `:355`, `:463`, `:549` |
+| compose delta is the single env line | `docker-compose.yml:195` | `git diff` (one `+` line) + `compose_dashboard_service_carries_the_routing_table_path` |
+
+### 10.4 Commands executed on the committed tree
+
+From `crates/`:
+
+```
+rustfmt --edition 2024 --check <touched files>   # clean
+cargo fmt --check                                 # clean
+cargo clippy --workspace --all-targets -- -D warnings   # clean
+cargo test --workspace                            # 2077 passed, 0 failed
+```
+
+Disposable-PostgreSQL suite (throwaway server, `MAMBO_TEST_*` env):
+
+```
+cargo test -p dashboard --test dashboard_postgres -- --ignored   # 38 passed, 0 failed
+```
