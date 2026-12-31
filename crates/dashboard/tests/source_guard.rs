@@ -22,6 +22,26 @@ const FORBIDDEN: [&str; 8] = [
     "create table",
 ];
 
+/// Whether lowercased `contents` contains the forbidden `fragment`.
+///
+/// The bare `"truncate"` keyword is matched on a SQL token boundary: the
+/// keyword must be followed by whitespace, `;`, or end of input. That keeps
+/// full mutation-statement coverage (`TRUNCATE TABLE`, `TRUNCATE\nTABLE`,
+/// `TRUNCATE;`, a trailing `TRUNCATE`) while not misclassifying the
+/// ticket-mandated helper identifier `truncate_summary` or prose such as
+/// `truncated` (MAMBO-8163-02-F1).
+fn contains_forbidden(contents: &str, fragment: &str) -> bool {
+    if fragment != "truncate" {
+        return contents.contains(fragment);
+    }
+    contents.match_indices(fragment).any(|(index, _)| {
+        let rest = &contents[index + fragment.len()..];
+        rest.chars()
+            .next()
+            .is_none_or(|next| next.is_whitespace() || next == ';')
+    })
+}
+
 fn scan(path: &Path, offences: &mut Vec<String>) {
     if path.is_dir() {
         for entry in fs::read_dir(path).expect("read production source directory") {
@@ -33,7 +53,7 @@ fn scan(path: &Path, offences: &mut Vec<String>) {
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
         .to_lowercase();
     for fragment in FORBIDDEN {
-        if contents.contains(fragment) {
+        if contains_forbidden(&contents, fragment) {
             offences.push(format!("{}: contains {fragment:?}", path.display()));
         }
     }
@@ -138,4 +158,77 @@ fn visit_path(path: &Path, offences: &mut Vec<String>, patterns: &[&str]) {
             offences.push(format!("{}: contains {pattern:?}", path.display()));
         }
     }
+}
+
+/// MAMBO-8163-02-F1 regression guard: `"truncate"` must keep flagging every
+/// mutation-statement form (space, tab, CR, LF, `;`, end of input) while
+/// admitting the mandated `truncate_summary` identifier and prose
+/// `truncated`. The earlier `"truncate "` narrowing missed tab/newline/
+/// semicolon/end-of-input forms.
+#[test]
+fn forbidden_truncate_matches_mutation_forms_and_admits_identifiers() {
+    for statement in [
+        "truncate table stage_transcripts",
+        "truncate\ttable stage_transcripts",
+        "truncate\ntable stage_transcripts",
+        "truncate\r\ntable stage_transcripts",
+        "truncate;",
+        "truncate",
+    ] {
+        assert!(
+            contains_forbidden(statement, "truncate"),
+            "{statement:?} must be flagged as TRUNCATE mutation SQL"
+        );
+    }
+    for benign in [
+        "fn truncate_summary",
+        "truncate_summary(&purpose)",
+        "// truncated on a character boundary",
+    ] {
+        assert!(
+            !contains_forbidden(benign, "truncate"),
+            "{benign:?} must not be classified as TRUNCATE mutation SQL"
+        );
+    }
+}
+
+/// End-to-end through [`scan`]: a file containing a newline-separated
+/// `TRUNCATE` mutation is reported, and a file using `truncate_summary`
+/// is not, even though `scan` lowercases the contents first.
+#[test]
+fn scan_flags_truncate_mutations_but_not_truncate_summary() {
+    let dir = std::env::temp_dir().join(format!(
+        "mambo-source-guard-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let flagged = dir.join("flagged.rs");
+    fs::write(&flagged, "TRUNCATE\nTABLE stage_transcripts;\n").expect("write flagged fixture");
+    let benign = dir.join("benign.rs");
+    fs::write(
+        &benign,
+        "fn truncate_summary(value: &str) -> String { value.to_owned() }\n",
+    )
+    .expect("write benign fixture");
+
+    let mut flagged_offences = Vec::new();
+    scan(&flagged, &mut flagged_offences);
+    assert!(
+        flagged_offences
+            .iter()
+            .any(|offence| offence.contains("\"truncate\"")),
+        "TRUNCATE followed by a newline must be flagged: {flagged_offences:?}"
+    );
+
+    let mut benign_offences = Vec::new();
+    scan(&benign, &mut benign_offences);
+    assert!(
+        benign_offences.is_empty(),
+        "truncate_summary must not be flagged: {benign_offences:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

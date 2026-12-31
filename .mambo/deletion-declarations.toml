@@ -1,0 +1,6 @@
+base = "90eaa7b07724692f5f98ab6b1be037ef3c0b5ee8"
+
+[[declarations]]
+path = "crates/dashboard/tests/source_guard.rs"
+categories = ["test-path"]
+justification = "Restore full SQL TRUNCATE mutation coverage in the read-only source guard with token-boundary matching while admitting the ticket-mandated truncate_summary identifier; this is a precision fix, not a relaxation."
