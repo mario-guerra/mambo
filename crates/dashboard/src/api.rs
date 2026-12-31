@@ -20,7 +20,7 @@ use std::path::{Component, Path as StdPath, PathBuf};
 
 use artifact_store::ArtifactStore;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -32,7 +32,7 @@ use runs::{
     EnvelopeFacts, Queue, RunDetail, RunSummary, RunsFilter, StageFact, StageOperation, SubStatus,
     TimelineEvent, program_generation_label,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -61,18 +61,85 @@ const ROUTING_TABLE_PATH_ENV: &str = "MAMBO_ROUTING_TABLE_PATH";
 /// Maximum character width of one operator-facing summary line.
 const SUMMARY_MAX_CHARS: usize = 140;
 
-/// Capability probe for the model-gateway daily spend ledger, issued
-/// before the daily-spend query so a missing table never fails the rest
-/// of `/api/overview` (MAMBO-8163-02).
-const DAILY_SPEND_CAPABILITY_SQL: &str = "SELECT (pg_catalog.to_regclass('public.model_gateway_daily_spend') IS NOT NULL) AS has_daily_spend";
+/// UTC-midnight-safe daily spend roll-up (MAMBO-8163-02). The date
+/// predicate stays in SQL so application-side clock arithmetic can never
+/// misattribute spend across midnight; the all-time column sums every
+/// day in the ledger.
+const DAILY_SPEND_ROLLUP_SQL: &str = "SELECT \
+     COALESCE(SUM(attributed_usd) FILTER (WHERE day = (NOW() AT TIME ZONE 'UTC')::date), 0)::float8 AS today_attributed_usd, \
+     COALESCE(SUM(reserved_usd) FILTER (WHERE day = (NOW() AT TIME ZONE 'UTC')::date), 0)::float8 AS today_reserved_usd, \
+     COALESCE(SUM(attributed_usd), 0)::float8 AS all_time_usd \
+     FROM model_gateway_daily_spend";
 
-/// Today's UTC-midnight-safe daily spend roll-up (MAMBO-8163-02). The
-/// date predicate stays in SQL so application-side clock arithmetic can
-/// never misattribute spend across midnight.
-const DAILY_SPEND_TODAY_SQL: &str = "SELECT COALESCE(SUM(attributed_usd), 0)::float8 AS attributed_usd, \
-     COALESCE(SUM(reserved_usd), 0)::float8 AS reserved_usd \
-     FROM model_gateway_daily_spend \
-     WHERE day = (NOW() AT TIME ZONE 'UTC')::date";
+/// Bounded ticket-document reads from the artifact CAS (MAMBO-8163-02-F2):
+/// at most 256 KiB per document leaves the read path when only the
+/// operator-facing summary line is ever derived from it.
+const MAX_TICKET_SUMMARY_BYTES: i32 = 256 * 1024;
+
+/// Evidence envelopes for a bound run set, newest record first per run:
+/// the same batched read harvests stage timestamps (for run durations) and
+/// the admission / authority measures that point at CAS ticket documents,
+/// so the overview pays one round trip for both.
+const OVERVIEW_ENVELOPES_SQL: &str = "SELECT request_id::text AS request_id, envelope \
+     FROM evidence_records WHERE request_id = ANY($1::uuid[]) \
+     ORDER BY request_id ASC, seq DESC";
+
+/// One batched attribution read for `/api/overview` (NFR-3): per-stage
+/// heartbeat roll-ups (with the per-request spend total beside them), the
+/// legacy all-time spend total, and the `execution_operations` capability
+/// flag, all in a single statement. The `totals` row survives an empty
+/// bind set (LEFT JOIN ON TRUE), so the legacy total and capability flag
+/// are always known.
+const OVERVIEW_ATTRIBUTION_SQL: &str = "WITH stage_rollups AS ( \
+     SELECT request_id, stage_id, \
+     COUNT(*)::bigint AS calls, \
+     SUM(cost_usd)::double precision AS cost_usd, \
+     (SUM(SUM(cost_usd)) OVER (PARTITION BY request_id))::double precision AS request_cost_usd, \
+     (ARRAY_AGG(model ORDER BY recorded_at DESC, invocation_id DESC))[1] AS model, \
+     SUM(input_tokens)::bigint AS input_tokens, \
+     SUM(output_tokens)::bigint AS output_tokens, \
+     (EXTRACT(epoch FROM MAX(recorded_at)) * 1000000)::bigint AS last_recorded_at_us \
+     FROM model_gateway_attribution WHERE request_id = ANY($1) \
+     GROUP BY request_id, stage_id), \
+     totals AS ( \
+     SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total_cost_usd, \
+     (pg_catalog.to_regclass('public.execution_operations') IS NOT NULL) AS has_execution_operations \
+     FROM model_gateway_attribution) \
+     SELECT g.request_id, g.stage_id, g.calls, g.cost_usd, g.request_cost_usd, \
+     g.model, g.input_tokens, g.output_tokens, g.last_recorded_at_us, \
+     t.total_cost_usd, t.has_execution_operations \
+     FROM totals AS t LEFT JOIN stage_rollups AS g ON TRUE \
+     ORDER BY g.request_id ASC, g.stage_id ASC";
+
+/// Durable per-stage operation rows for the live id set (SALSA-2-11), the
+/// same batched projection `RunsStore::stage_operations` issues. Bound only
+/// after [`OVERVIEW_ATTRIBUTION_SQL`] confirmed `execution_operations`
+/// exists, so old schemas never parse-fail and the handler pays no second
+/// capability probe.
+const STAGE_OPERATIONS_SQL: &str = "SELECT request_id::text AS request_id, \
+     stage_name, attempt::bigint AS attempt, state, stage_verdict, \
+     (extract(epoch FROM created_at) * 1000000)::bigint AS dispatched_at_us, \
+     (extract(epoch FROM completed_at) * 1000000)::bigint AS completed_at_us \
+     FROM execution_operations WHERE request_id = ANY($1::uuid[]) \
+     ORDER BY created_at ASC, request_id ASC, stage_name ASC, attempt ASC";
+
+/// Bounded CAS document read: `substr` caps every returned document at
+/// the bound; rows are fetched in one batched query, never per run.
+const BOUNDED_ARTIFACTS_SQL: &str = "SELECT digest, substr(content, 1, $2) AS content \
+     FROM artifacts WHERE digest = ANY($1)";
+
+/// Default and ceiling for the `/api/overview` page size (Step-1 D-5
+/// convention: default 50, clamp 1..=200).
+const OVERVIEW_DEFAULT_LIMIT: usize = 50;
+const OVERVIEW_MAX_LIMIT: usize = 200;
+
+/// `scope=recent` is the default 24-hour window.
+const OVERVIEW_RECENT_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+/// Transcript/container runtime for planning (engine) stages.
+const ENGINE_RUNTIME: &str = "engine";
+const ENGINE_CONTAINER_NAME: &str = "mambo-engine (model-gateway)";
+const SANDBOX_RUNTIME: &str = "sandbox";
 
 /// Batched newest evidence instant per chain.
 const EVIDENCE_NEWEST_SQL: &str = "SELECT request_id::text AS request_id, \
@@ -104,8 +171,53 @@ pub(crate) struct OverviewResponse {
     running_now: Vec<RunningNowDto>,
     needs_move: Vec<ActionItemDto>,
     paused_items: Vec<ActionItemDto>,
+    /// Additive alias of `paused_items` (MAMBO-8163-02-F2 payload shape).
+    paused: Vec<ActionItemDto>,
+    /// Additive paginated run rows (programs + standalone attempts).
+    runs: Vec<RunRowDto>,
+    /// Pre-pagination, post-dedupe count of the rows matching the query.
+    total_matching: usize,
+    /// `offset + runs.len() < total_matching`.
+    has_more: bool,
     programs: Vec<ProgramEntryDto>,
     standalone: Vec<StandaloneEntryDto>,
+}
+
+/// `?scope=recent|all` (MAMBO-8163-02-F2): `recent` is the default
+/// 24-hour window; `all` covers full history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverviewScope {
+    Recent,
+    All,
+}
+
+/// Parsed `/api/overview` query bounds (MAMBO-8163-02-F2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OverviewQuery {
+    pub(crate) scope: OverviewScope,
+    pub(crate) limit: usize,
+    pub(crate) offset: usize,
+}
+
+/// One paginated run row in the additive `runs` array. Supersession and
+/// duration are computed from the read model, never stored.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct RunRowDto {
+    request_id: String,
+    workflow_type: String,
+    ticket_name: String,
+    ticket_path: String,
+    epic: Option<String>,
+    program_id: Option<String>,
+    status: String,
+    status_label: String,
+    superseded: bool,
+    prior_attempts: usize,
+    ticket_summary: Option<String>,
+    duration: Option<i64>,
+    created_at: String,
+    last_activity_at: String,
+    spent_usd: f64,
 }
 
 /// The daily-spend fields of `/api/overview` (MAMBO-8163-02). Database
@@ -132,7 +244,7 @@ struct OverviewCounts {
     active_lanes: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct ActionItemDto {
     kind: String,
     title: String,
@@ -144,7 +256,7 @@ struct ActionItemDto {
     age: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct ActiveMemberPillDto {
     member_id: String,
     position: String,
@@ -167,6 +279,11 @@ pub(crate) struct RunningNowDto {
     slice_index: Option<usize>,
     slice_total: Option<usize>,
     stage_name: Option<String>,
+    stage_id: Option<String>,
+    runtime: String,
+    container_name: Option<String>,
+    proxy_container_name: Option<String>,
+    latest_activity: Option<String>,
     attempt: Option<i64>,
     duration: String,
     heartbeat_state: Option<String>,
@@ -177,13 +294,15 @@ pub(crate) struct RunningNowDto {
     detail_url: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct ProgramEntryDto {
     program_id: String,
     ticket_name: String,
     ticket_path: String,
     superseded: bool,
     prior_attempts: usize,
+    ticket_summary: Option<String>,
+    duration: Option<i64>,
     purpose: String,
     status: String,
     status_label: String,
@@ -203,7 +322,7 @@ struct ProgramEntryDto {
     board_error: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct StandaloneEntryDto {
     request_id: String,
     short_id: String,
@@ -211,6 +330,8 @@ struct StandaloneEntryDto {
     ticket_path: String,
     superseded: bool,
     prior_attempts: usize,
+    ticket_summary: Option<String>,
+    duration: Option<i64>,
     risk_tier: String,
     queue: String,
     sub_status: String,
@@ -770,6 +891,20 @@ fn open_stage_liveness(
         .map(|op| classify_open_stage(op, newest_heartbeat(beats), now, orphan_threshold_secs))
 }
 
+/// The newest liveness signal for a run: `max(dispatched_at, newest
+/// heartbeat)` when a stage operation is open, else the newest heartbeat
+/// instant, else `None` (never a fabricated signal).
+fn live_last_signal(
+    ops: Option<&Vec<StageOperation>>,
+    beats: Option<&Vec<StageHeartbeat>>,
+) -> Option<DateTime<Utc>> {
+    let newest_beat = newest_heartbeat(beats).map(|beat| beat.last_recorded_at);
+    match unclosed_operation(ops) {
+        Some(op) => heartbeat::compute_last_signal(Some(op.dispatched_at), newest_beat),
+        None => newest_beat,
+    }
+}
+
 fn build_live_stage(
     ops: Option<&Vec<StageOperation>>,
     beats: Option<&Vec<StageHeartbeat>>,
@@ -845,6 +980,457 @@ fn truncate_summary(s: &str) -> String {
     let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let truncated: String = collapsed.chars().take(SUMMARY_MAX_CHARS).collect();
     truncated.trim_end().to_owned()
+}
+
+/// The four fixed raw-prompt boilerplate prefixes that may precede an
+/// operator-facing title (MAMBO-8163-02-F2). Longest-first so the
+/// `for epic` variants win over their shorter ancestors.
+const BOILERPLATE_PREFIXES: [&str; 4] = [
+    "Produce a Product Requirements Document for epic",
+    "Produce a Product Requirements Document",
+    "Produce a PRD for epic",
+    "Produce a PRD",
+];
+
+/// Strips one of the four fixed boilerplate prefixes ONLY when it is
+/// immediately followed by `:` or an em dash (`—`), returning the remainder;
+/// a prefix not followed by one of those separators is left intact.
+fn strip_boilerplate_prefix(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    for prefix in BOILERPLATE_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('—')) {
+                return after.trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
+/// The first `**Summary:** <text>` line's text, when present and non-empty.
+fn summary_marker_line(doc: &str) -> Option<&str> {
+    for line in doc.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("**Summary:**") {
+            let candidate = rest.trim();
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// The title suffix of an H1 `# <ID> — <title>` line, when present.
+fn h1_title_suffix(doc: &str) -> Option<&str> {
+    for line in doc.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("# ") {
+            return rest
+                .split_once('—')
+                .map(|(_, title)| title.trim())
+                .filter(|title| !title.is_empty());
+        }
+    }
+    None
+}
+
+/// Splits a paragraph into sentences on `.`/`!`/`?` followed by whitespace
+/// or end of text; the terminal punctuation stays on the sentence.
+fn split_sentences(text: &str) -> Vec<&str> {
+    let trimmed = text.trim();
+    let mut sentences = Vec::new();
+    let mut start = 0usize;
+    let mut chars = trimmed.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if matches!(ch, '.' | '!' | '?') {
+            let next = chars.peek().map(|(_, next)| *next);
+            if next.is_none_or(char::is_whitespace) {
+                let end = index + ch.len_utf8();
+                let sentence = trimmed[start..end].trim();
+                if !sentence.is_empty() {
+                    sentences.push(sentence);
+                }
+                start = end;
+            }
+        }
+    }
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences
+}
+
+/// The first sentence of the `## 1. Why` section that still carries text
+/// after stripping a boilerplate prefix.
+fn first_why_sentence(doc: &str) -> Option<String> {
+    let mut lines = doc.lines();
+    let mut found = false;
+    let mut paragraph = String::new();
+    for line in lines.by_ref() {
+        let trimmed = line.trim();
+        let is_why_heading = trimmed.strip_prefix("## 1. Why").is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with(':')
+                || rest.starts_with('—')
+        });
+        if is_why_heading {
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            break;
+        }
+        if !trimmed.is_empty() {
+            if !paragraph.is_empty() {
+                paragraph.push(' ');
+            }
+            paragraph.push_str(trimmed);
+        }
+    }
+    for sentence in split_sentences(&paragraph) {
+        let stripped = strip_boilerplate_prefix(sentence).trim();
+        if !stripped.is_empty() {
+            return Some(stripped.to_owned());
+        }
+    }
+    None
+}
+
+/// Normalizes one candidate summary: strips only a followed boilerplate
+/// prefix, collapses to one line, and caps at 140 characters.
+fn finish_summary_candidate(text: &str) -> Option<String> {
+    let summary = truncate_summary(strip_boilerplate_prefix(text));
+    (!summary.is_empty()).then_some(summary)
+}
+
+/// Extracts an operator-facing ticket summary from CAS document text,
+/// with the ratified manifest title as the tier-2 fallback
+/// (MAMBO-8163-02-F2):
+/// `**Summary:**` → H1 suffix / manifest title → first non-boilerplate
+/// sentence of `## 1. Why` → `None`.
+fn ticket_summary_from_doc(doc: Option<&str>, manifest_title: Option<&str>) -> Option<String> {
+    if let Some(doc) = doc {
+        if let Some(line) = summary_marker_line(doc)
+            && let Some(summary) = finish_summary_candidate(line)
+        {
+            return Some(summary);
+        }
+        if let Some(h1) = h1_title_suffix(doc)
+            && let Some(summary) = finish_summary_candidate(h1)
+        {
+            return Some(summary);
+        }
+    }
+    if let Some(title) = manifest_title
+        && let Some(summary) = finish_summary_candidate(title)
+    {
+        return Some(summary);
+    }
+    if let Some(doc) = doc
+        && let Some(sentence) = first_why_sentence(doc)
+        && let Some(summary) = finish_summary_candidate(&sentence)
+    {
+        return Some(summary);
+    }
+    None
+}
+
+/// The runtime vocabulary for a live stage: execution stages run in the
+/// sandbox (`sandbox`), every planning stage in the engine (`engine`).
+fn stage_runtime(workflow_type: &str, stage_name: &str) -> &'static str {
+    const EXECUTION_STAGES: [&str; 8] = [
+        "scaffold",
+        "code",
+        "verify",
+        "review",
+        "fix",
+        "test",
+        "security-review",
+        "package-pr",
+    ];
+    if workflow_type == "execute" || EXECUTION_STAGES.contains(&stage_name) {
+        SANDBOX_RUNTIME
+    } else {
+        ENGINE_RUNTIME
+    }
+}
+
+/// Deterministic container identity mirroring
+/// `crates/sandbox/src/names.rs` (MAMBO-8163-02-F2): sandbox stages carry
+/// `mambo-plane-a-{request_id}-{stage_id}` plus the proxy twin; engine
+/// stages report the model-gateway container and no proxy.
+fn container_identity(
+    request_id: &str,
+    stage_id: Option<&str>,
+    runtime: &str,
+) -> (Option<String>, Option<String>) {
+    if runtime == SANDBOX_RUNTIME {
+        match stage_id.filter(|stage_id| !stage_id.is_empty()) {
+            Some(stage_id) => {
+                let suffix = format!("{request_id}-{stage_id}");
+                (
+                    Some(format!("mambo-plane-a-{suffix}")),
+                    Some(format!("mambo-plane-a-proxy-{suffix}")),
+                )
+            }
+            None => (None, None),
+        }
+    } else {
+        (Some(ENGINE_CONTAINER_NAME.to_owned()), None)
+    }
+}
+
+/// Total run duration in whole seconds from its ordered stage facts,
+/// summing each stage's F1 [`stage_duration`]. No known positive interval
+/// (including all-equal timestamps with no positive successor) ⇒ `None`.
+fn run_duration(facts: &[StageFact]) -> Option<i64> {
+    let mut total = 0i64;
+    let mut known = false;
+    for (index, fact) in facts.iter().enumerate() {
+        let next_started_at = facts.get(index + 1).map(|next| next.started_at);
+        if let Some(seconds) = stage_duration(fact.started_at, fact.ended_at, next_started_at) {
+            total += seconds;
+            known = true;
+        }
+    }
+    known.then_some(total)
+}
+
+/// One overview attempt's identity inputs for the batched CAS summary read.
+#[derive(Debug, Clone)]
+struct SummaryTarget {
+    request_id: String,
+    ticket_path: String,
+    ticket_name: String,
+}
+
+/// The newest evidence envelope per run, for the whole listing in one
+/// batched query (never per run). Every record's bytes are kept newest
+/// first so the same rows feed run durations (newest envelope's stages)
+/// and the admission / authority measures that point at CAS documents.
+/// Any read failure degrades to no envelopes, never an overview failure.
+async fn load_overview_envelopes(
+    pool: &PgPool,
+    request_ids: &[String],
+) -> HashMap<String, Vec<Vec<u8>>> {
+    let mut envelopes: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+    if request_ids.is_empty() {
+        return envelopes;
+    }
+    let rows = match sqlx::query(OVERVIEW_ENVELOPES_SQL)
+        .bind(request_ids)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return envelopes,
+    };
+    for row in &rows {
+        let Ok(request_id) = row.try_get::<String, _>("request_id") else {
+            continue;
+        };
+        let Ok(envelope) = row.try_get::<Vec<u8>, _>("envelope") else {
+            continue;
+        };
+        envelopes.entry(request_id).or_default().push(envelope);
+    }
+    envelopes
+}
+
+/// One overview run's duration from its newest stored envelope (the first
+/// column of the batched envelope read). Runs with no envelope are absent
+/// here and render `null`.
+fn run_durations_from_envelopes(
+    envelopes: &HashMap<String, Vec<Vec<u8>>>,
+) -> HashMap<String, Option<i64>> {
+    envelopes
+        .iter()
+        .filter_map(|(request_id, records)| {
+            let newest = records.first()?;
+            Some((
+                request_id.clone(),
+                run_duration(&stage_facts_from_envelope(newest)),
+            ))
+        })
+        .collect()
+}
+
+/// Tolerant stage-fact decode mirroring the `runs` listing reader: a plain
+/// JSON walk over `stages[]` so every schema generation contributes facts,
+/// skipping entries missing a name, verdict, or timestamp pair. Lives here
+/// because the overview's single envelope read also harvests the
+/// admission / authority measures (one round trip instead of two).
+fn stage_facts_from_envelope(bytes: &[u8]) -> Vec<StageFact> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(stages) = value.get("stages").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    stages
+        .iter()
+        .filter_map(|stage| {
+            let name = stage.get("name")?.as_str()?.to_owned();
+            let verdict = stage.get("verdict")?.as_str()?.to_owned();
+            let attempts = stage
+                .get("attempts")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1);
+            let started_at = parse_stage_timestamp(stage.get("started_at")?)?;
+            let ended_at = parse_stage_timestamp(stage.get("ended_at")?)?;
+            Some(StageFact {
+                name,
+                verdict,
+                attempts,
+                started_at,
+                ended_at,
+            })
+        })
+        .collect()
+}
+
+/// RFC 3339 → UTC, or `None` on any malformation (tolerance, not error).
+fn parse_stage_timestamp(value: &serde_json::Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value.as_str()?)
+        .ok()
+        .map(|parsed| parsed.with_timezone(&Utc))
+}
+
+/// Batched ticket summaries from CAS documents (≤ 256 KiB per read) plus
+/// ratified program-authority manifest titles. The admission / authority
+/// measures are harvested from the already-fetched envelopes, so the only
+/// possible read here is the one batched, bounded artifact query. Never
+/// reads the ticket tree on container disk. Any read failure degrades to
+/// `None` summaries, never an overview failure.
+async fn load_ticket_summaries(
+    pool: &PgPool,
+    targets: &[SummaryTarget],
+    envelopes: &HashMap<String, Vec<Vec<u8>>>,
+) -> HashMap<String, Option<String>> {
+    let mut summaries = HashMap::new();
+    if targets.is_empty() {
+        return summaries;
+    }
+    let mut ticket_digests: HashMap<String, String> = HashMap::new();
+    let mut authority_digests: HashMap<String, String> = HashMap::new();
+    for target in targets {
+        let Some(records) = envelopes.get(&target.request_id) else {
+            continue;
+        };
+        for envelope in records {
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(envelope) else {
+                continue;
+            };
+            let Some(measures) = value
+                .get("outcome")
+                .and_then(|outcome| outcome.get("measures"))
+                .and_then(serde_json::Value::as_array)
+            else {
+                continue;
+            };
+            for measure in measures {
+                let Some(text) = measure.as_str() else {
+                    continue;
+                };
+                if let Some(digest) = text.strip_prefix("admission.ticket_digest=")
+                    && is_artifact_digest(digest)
+                {
+                    ticket_digests
+                        .entry(target.request_id.clone())
+                        .or_insert_with(|| digest.to_owned());
+                }
+                if let Some(digest) = text.strip_prefix(
+                    orchestration::program_authority::PROGRAM_AUTHORITY_MEASURE_PREFIX,
+                ) && is_artifact_digest(digest)
+                {
+                    authority_digests
+                        .entry(target.request_id.clone())
+                        .or_insert_with(|| digest.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut digests: Vec<String> = ticket_digests.values().cloned().collect();
+    digests.extend(authority_digests.values().cloned());
+    digests.sort();
+    digests.dedup();
+    let mut documents: HashMap<String, String> = HashMap::new();
+    if !digests.is_empty()
+        && let Ok(rows) = sqlx::query(BOUNDED_ARTIFACTS_SQL)
+            .bind(&digests)
+            .bind(MAX_TICKET_SUMMARY_BYTES)
+            .fetch_all(pool)
+            .await
+    {
+        for row in &rows {
+            let Ok(digest) = row.try_get::<String, _>("digest") else {
+                continue;
+            };
+            let Ok(content) = row.try_get::<Vec<u8>, _>("content") else {
+                continue;
+            };
+            if let Ok(text) = String::from_utf8(content) {
+                documents.insert(digest, text);
+            }
+        }
+    }
+
+    let mut manifest_titles: HashMap<String, String> = HashMap::new();
+    for digest in authority_digests.values() {
+        let Some(text) = documents.get(digest) else {
+            continue;
+        };
+        let Ok(authority) =
+            serde_json::from_str::<orchestration::program_authority::ProgramAuthority>(text)
+        else {
+            continue;
+        };
+        for member in &authority.members {
+            let title = truncate_summary(&member.title);
+            if title.is_empty() {
+                continue;
+            }
+            manifest_titles.insert(member.path.clone(), title.clone());
+            manifest_titles.insert(member.id.clone(), title.clone());
+            if let Some(stem) = StdPath::new(&member.path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+            {
+                manifest_titles.insert(stem.to_owned(), title);
+            }
+        }
+    }
+
+    for target in targets {
+        let doc = ticket_digests
+            .get(&target.request_id)
+            .and_then(|digest| documents.get(digest))
+            .map(String::as_str);
+        let stem = StdPath::new(&target.ticket_path)
+            .file_stem()
+            .and_then(|stem| stem.to_str());
+        let manifest_title = manifest_titles
+            .get(&target.ticket_path)
+            .or_else(|| manifest_titles.get(&target.ticket_name))
+            .or_else(|| stem.and_then(|stem| manifest_titles.get(stem)))
+            .map(String::as_str);
+        summaries.insert(
+            target.request_id.clone(),
+            ticket_summary_from_doc(doc, manifest_title),
+        );
+    }
+    summaries
 }
 
 /// Strips a TOML trailing `#` comment outside quoted strings.
@@ -996,35 +1582,189 @@ pub(crate) enum SpendProbe {
     Unavailable,
 }
 
-/// Capability-gated daily-spend probe. The capability check runs before
-/// the daily query; any failure degrades to `Unavailable` so the rest of
-/// `/api/overview` still serves.
-async fn probe_daily_spend(pool: &PgPool, all_time_usd: f64) -> SpendProbe {
-    let available = match sqlx::query(DAILY_SPEND_CAPABILITY_SQL)
-        .fetch_one(pool)
-        .await
-    {
-        Ok(row) => row.try_get::<bool, _>("has_daily_spend").unwrap_or(false),
-        Err(_) => return SpendProbe::Unavailable,
-    };
-    if !available {
-        return SpendProbe::Unavailable;
-    }
-    let row = match sqlx::query(DAILY_SPEND_TODAY_SQL).fetch_one(pool).await {
+/// Capability-gated daily-spend probe (MAMBO-8163-02-F2): one read-only
+/// statement over `model_gateway_daily_spend` reading today's UTC-day
+/// roll-up plus the all-time sum. A missing table (`42P01`), a privilege
+/// error (`42501`), or any other `sqlx::Error` degrades to
+/// [`SpendProbe::Unavailable`], never a 500. The pool already enforces
+/// `default_transaction_read_only = on`, so the probe needs no explicit
+/// transaction (one round trip instead of four).
+async fn probe_daily_spend(pool: &PgPool) -> SpendProbe {
+    let row = match sqlx::query(DAILY_SPEND_ROLLUP_SQL).fetch_one(pool).await {
         Ok(row) => row,
         Err(_) => return SpendProbe::Unavailable,
     };
-    match (
-        row.try_get::<f64, _>("attributed_usd"),
-        row.try_get::<f64, _>("reserved_usd"),
-    ) {
-        (Ok(today_attributed_usd), Ok(today_reserved_usd)) => SpendProbe::Available {
-            today_attributed_usd,
-            today_reserved_usd,
-            all_time_usd,
-        },
+    let decoded = (
+        row.try_get::<f64, _>("today_attributed_usd"),
+        row.try_get::<f64, _>("today_reserved_usd"),
+        row.try_get::<f64, _>("all_time_usd"),
+    );
+    match decoded {
+        (Ok(today_attributed_usd), Ok(today_reserved_usd), Ok(all_time_usd)) => {
+            SpendProbe::Available {
+                today_attributed_usd,
+                today_reserved_usd,
+                all_time_usd,
+            }
+        }
         _ => SpendProbe::Unavailable,
     }
+}
+
+/// The one batched attribution read behind the overview's per-request
+/// spend, live-stage heartbeats, legacy all-time spend, and the
+/// `execution_operations` capability flag.
+struct OverviewAttribution {
+    spend_by_request: HashMap<String, f64>,
+    total_spend_usd: f64,
+    heartbeats: HashMap<String, Vec<StageHeartbeat>>,
+    has_execution_operations: bool,
+}
+
+/// Loads [`OverviewAttribution`] in a single statement. Any query failure
+/// degrades to the previous per-read defaults (zero total, empty maps, no
+/// execution-plane reads), never an overview failure.
+async fn load_overview_attribution(
+    pool: &PgPool,
+    ids: &[String],
+    live_ids: &[String],
+) -> OverviewAttribution {
+    let mut out = OverviewAttribution {
+        spend_by_request: HashMap::new(),
+        total_spend_usd: 0.0,
+        heartbeats: HashMap::new(),
+        has_execution_operations: false,
+    };
+    let rows = match sqlx::query(OVERVIEW_ATTRIBUTION_SQL)
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return out,
+    };
+    let live: HashSet<&str> = live_ids.iter().map(String::as_str).collect();
+    for row in &rows {
+        if let Ok(total_cost_usd) = row.try_get::<f64, _>("total_cost_usd") {
+            out.total_spend_usd = total_cost_usd;
+        }
+        if let Ok(has_execution_operations) = row.try_get::<bool, _>("has_execution_operations") {
+            out.has_execution_operations = has_execution_operations;
+        }
+        // The totals row carries a NULL request id when no attribution
+        // row matched the bind set.
+        let Ok(request_id) = row.try_get::<String, _>("request_id") else {
+            continue;
+        };
+        if let Ok(request_cost_usd) = row.try_get::<f64, _>("request_cost_usd") {
+            out.spend_by_request
+                .entry(request_id.clone())
+                .or_insert(request_cost_usd);
+        }
+        if !live.contains(request_id.as_str()) {
+            continue;
+        }
+        let decoded = (
+            row.try_get::<String, _>("stage_id"),
+            row.try_get::<i64, _>("calls"),
+            row.try_get::<f64, _>("cost_usd"),
+            row.try_get::<String, _>("model"),
+            row.try_get::<i64, _>("input_tokens"),
+            row.try_get::<i64, _>("output_tokens"),
+            row.try_get::<i64, _>("last_recorded_at_us"),
+        );
+        let (
+            Ok(stage_id),
+            Ok(calls),
+            Ok(cost_usd),
+            Ok(model),
+            Ok(input_tokens),
+            Ok(output_tokens),
+            Ok(last_recorded_at_us),
+        ) = decoded
+        else {
+            continue;
+        };
+        let Some(last_recorded_at) = DateTime::from_timestamp_micros(last_recorded_at_us) else {
+            continue;
+        };
+        out.heartbeats
+            .entry(request_id)
+            .or_default()
+            .push(StageHeartbeat {
+                stage_id,
+                model,
+                calls,
+                cost_usd,
+                input_tokens,
+                output_tokens,
+                last_recorded_at,
+            });
+    }
+    out
+}
+
+/// Durable per-stage operation rows for the live id set, in one batched
+/// query, decoded like `RunsStore::stage_operations`. Any read failure
+/// degrades to an empty map, never an overview failure.
+async fn load_stage_operations(
+    pool: &PgPool,
+    ids: &[String],
+) -> HashMap<String, Vec<StageOperation>> {
+    let mut grouped: HashMap<String, Vec<StageOperation>> = HashMap::new();
+    if ids.is_empty() {
+        return grouped;
+    }
+    let rows = match sqlx::query(STAGE_OPERATIONS_SQL)
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return grouped,
+    };
+    for row in &rows {
+        let decoded = (
+            row.try_get::<String, _>("request_id"),
+            row.try_get::<String, _>("stage_name"),
+            row.try_get::<i64, _>("attempt"),
+            row.try_get::<String, _>("state"),
+            row.try_get::<Option<String>, _>("stage_verdict"),
+            row.try_get::<i64, _>("dispatched_at_us"),
+            row.try_get::<Option<i64>, _>("completed_at_us"),
+        );
+        let (
+            Ok(request_id),
+            Ok(stage_name),
+            Ok(attempt),
+            Ok(state),
+            Ok(stage_verdict),
+            Ok(dispatched_at_us),
+            Ok(completed_at_us),
+        ) = decoded
+        else {
+            continue;
+        };
+        let Some(dispatched_at) = DateTime::from_timestamp_micros(dispatched_at_us) else {
+            continue;
+        };
+        let completed_at = match completed_at_us {
+            Some(micros) => match DateTime::from_timestamp_micros(micros) {
+                Some(at) => Some(at),
+                None => continue,
+            },
+            None => None,
+        };
+        grouped.entry(request_id).or_default().push(StageOperation {
+            stage_name,
+            attempt,
+            completed: state == "completed",
+            stage_verdict,
+            dispatched_at,
+            completed_at,
+        });
+    }
+    grouped
 }
 
 /// Maps a [`SpendProbe`] onto the wire DTO; unavailable DB values stay
@@ -1108,60 +1848,157 @@ fn classify_run_status(
 struct AttemptMeta {
     request_id: String,
     ticket_path: String,
+    /// The epic this attempt belongs to: a program's own ticket path for
+    /// programs, the parent plan's ticket path for member executions,
+    /// `None` for standalone tickets.
+    epic: Option<String>,
     first_activity_at: DateTime<Utc>,
+    last_activity_at: DateTime<Utc>,
+    workflow_type: String,
+    ticket_name: String,
+    program_id: Option<String>,
+    status: String,
+    status_label: String,
+    spent_usd: f64,
     run_status: Option<RunStatus>,
+    duration: Option<i64>,
+    ticket_summary: Option<String>,
 }
 
 /// What post-processing decides for one attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AttemptResolution {
-    /// The latest attempt per ticket/epic is the one kept in the default lists.
+    /// The latest attempt per `(ticket_path, epic)` is the one kept in the
+    /// default lists.
     kept: bool,
     /// An older escalated/abandoned attempt superseded by a newer terminal
     /// success; excluded from `needs_move` and `paused_items`.
     superseded: bool,
-    /// Count of earlier attempts for the same ticket/epic.
+    /// `total_attempts - 1` for the kept attempt, zero otherwise.
     prior_attempts: usize,
 }
 
-/// Resolves supersession and deduplication per exact `ticket_path`.
-/// Attempts are ordered oldest-first by `(first_activity_at, request_id)`;
-/// only a newer `merged`/`completed` attempt supersedes an older
-/// `escalated`/`abandoned` one. An in-flight retry never supersedes.
-fn resolve_attempts(attempts: &[AttemptMeta]) -> HashMap<String, AttemptResolution> {
-    let mut groups: HashMap<String, Vec<&AttemptMeta>> = HashMap::new();
-    for attempt in attempts {
-        let key = if attempt.ticket_path.is_empty() || attempt.ticket_path == runs::UNKNOWN {
-            format!("unknown:{}", attempt.request_id)
-        } else {
-            attempt.ticket_path.clone()
-        };
-        groups.entry(key).or_default().push(attempt);
+/// The exact-ticket key an attempt is superseded under. Unknown paths
+/// isolate by request id so unrelated unknowns never supersede each other;
+/// `request_id` never participates in the `(ticket_path, epic)` dedupe key.
+fn attempt_path_key(ticket_path: &str, request_id: &str) -> String {
+    if ticket_path.is_empty() || ticket_path == runs::UNKNOWN {
+        format!("unknown:{request_id}")
+    } else {
+        ticket_path.to_owned()
     }
-    let mut resolutions = HashMap::new();
-    for mut group in groups.into_values() {
-        group.sort_by(|left, right| {
-            (left.first_activity_at, &left.request_id)
-                .cmp(&(right.first_activity_at, &right.request_id))
-        });
-        let len = group.len();
+}
+
+/// Resolves supersession and deduplication (MAMBO-8163-02-F2):
+/// deduplication groups by `(ticket_path, epic)` with `request_id` only
+/// as the in-group recency tiebreaker; supersession groups by exact
+/// `ticket_path`. Attempts are ordered oldest-first by
+/// `(first_activity_at, request_id)`; only a newer `merged`/`completed`
+/// attempt supersedes an older `escalated`/`abandoned` one, and only
+/// prior failures can be marked superseded. An in-flight retry never
+/// supersedes.
+fn resolve_attempts(attempts: &[AttemptMeta]) -> HashMap<String, AttemptResolution> {
+    let mut dedupe_groups: HashMap<(String, Option<String>), Vec<&AttemptMeta>> = HashMap::new();
+    let mut supersession_groups: HashMap<String, Vec<&AttemptMeta>> = HashMap::new();
+    for attempt in attempts {
+        let path_key = attempt_path_key(&attempt.ticket_path, &attempt.request_id);
+        let epic = attempt
+            .epic
+            .clone()
+            .filter(|epic| !epic.is_empty() && epic != runs::UNKNOWN);
+        dedupe_groups
+            .entry((path_key.clone(), epic))
+            .or_default()
+            .push(attempt);
+        supersession_groups
+            .entry(path_key)
+            .or_default()
+            .push(attempt);
+    }
+
+    let oldest_first = |left: &&AttemptMeta, right: &&AttemptMeta| {
+        (left.first_activity_at, &left.request_id)
+            .cmp(&(right.first_activity_at, &right.request_id))
+    };
+
+    let mut superseded_by_id: HashMap<String, bool> = HashMap::new();
+    for mut group in supersession_groups.into_values() {
+        group.sort_by(oldest_first);
         for (index, attempt) in group.iter().enumerate() {
             let newer_success = group[index + 1..]
                 .iter()
                 .any(|other| other.run_status.is_some_and(RunStatus::is_terminal_success));
             let superseded =
                 attempt.run_status.is_some_and(RunStatus::is_prior_failure) && newer_success;
+            superseded_by_id.insert(attempt.request_id.clone(), superseded);
+        }
+    }
+
+    let mut resolutions = HashMap::new();
+    for mut group in dedupe_groups.into_values() {
+        group.sort_by(oldest_first);
+        let len = group.len();
+        for (index, attempt) in group.iter().enumerate() {
+            let kept = index + 1 == len;
             resolutions.insert(
                 attempt.request_id.clone(),
                 AttemptResolution {
-                    kept: index + 1 == len,
-                    superseded,
-                    prior_attempts: if index + 1 == len { len - 1 } else { 0 },
+                    kept,
+                    superseded: superseded_by_id
+                        .get(&attempt.request_id)
+                        .copied()
+                        .unwrap_or(false),
+                    prior_attempts: if kept { len - 1 } else { 0 },
                 },
             );
         }
     }
     resolutions
+}
+
+/// Parses `/api/overview` query parameters (MAMBO-8163-02-F2): `scope`
+/// defaults to `recent` (`recent`/`all` only), `limit` defaults to 50 and
+/// clamps to `1..=200` (explicit `limit=0` clamps to 1, Step-1 D-5),
+/// `offset` defaults to 0. Malformed or unknown values fail before any
+/// database access (the `?queue=` precedent).
+fn parse_overview_query(
+    scope: Option<&str>,
+    limit: Option<&str>,
+    offset: Option<&str>,
+) -> Result<OverviewQuery, String> {
+    let scope = match scope.map(str::trim) {
+        None | Some("") | Some("recent") => OverviewScope::Recent,
+        Some("all") => OverviewScope::All,
+        Some(other) => {
+            return Err(format!(
+                "invalid overview scope {other:?}: expected recent or all"
+            ));
+        }
+    };
+    let limit = match limit.map(str::trim) {
+        None | Some("") => OVERVIEW_DEFAULT_LIMIT,
+        Some(raw) => raw
+            .parse::<i64>()
+            .map_err(|_| format!("invalid overview limit {raw:?}: expected an integer"))?
+            .clamp(
+                1,
+                i64::try_from(OVERVIEW_MAX_LIMIT).expect("limit bound fits i64"),
+            ) as usize,
+    };
+    let offset = match offset.map(str::trim) {
+        None | Some("") => 0,
+        Some(raw) => raw
+            .parse::<i64>()
+            .map_err(|_| format!("invalid overview offset {raw:?}: expected an integer"))?
+            .max(0)
+            .try_into()
+            .map_err(|_| format!("invalid overview offset {raw:?}: out of range"))?,
+    };
+    Ok(OverviewQuery {
+        scope,
+        limit,
+        offset,
+    })
 }
 
 fn build_stage_pills(
@@ -1962,6 +2799,9 @@ pub(crate) struct OverviewReadModel {
     paused_items: Vec<ActionItemDto>,
     programs: Vec<ProgramEntryDto>,
     standalone: Vec<StandaloneEntryDto>,
+    runs: Vec<RunRowDto>,
+    total_matching: usize,
+    has_more: bool,
     counts: OverviewCounts,
 }
 
@@ -1970,18 +2810,19 @@ impl OverviewReadModel {
         running_now: Vec<RunningNowDto>,
         programs: Vec<(ProgramEntryDto, AttemptMeta)>,
         standalone: Vec<(StandaloneEntryDto, AttemptMeta)>,
+        run_metas: Vec<AttemptMeta>,
         action_candidates: Vec<ActionCandidate>,
+        query: OverviewQuery,
+        now: DateTime<Utc>,
     ) -> Self {
-        let program_metas: Vec<AttemptMeta> =
+        let mut all_metas: Vec<AttemptMeta> =
             programs.iter().map(|(_, meta)| meta.clone()).collect();
-        let standalone_metas: Vec<AttemptMeta> =
-            standalone.iter().map(|(_, meta)| meta.clone()).collect();
-        let program_resolutions = resolve_attempts(&program_metas);
-        let standalone_resolutions = resolve_attempts(&standalone_metas);
+        all_metas.extend(standalone.iter().map(|(_, meta)| meta.clone()));
+        let resolutions = resolve_attempts(&all_metas);
 
         let mut resolved_programs = Vec::with_capacity(programs.len());
         for (mut dto, meta) in programs {
-            let Some(resolution) = program_resolutions.get(&meta.request_id) else {
+            let Some(resolution) = resolutions.get(&meta.request_id) else {
                 continue;
             };
             if !resolution.kept {
@@ -1989,12 +2830,14 @@ impl OverviewReadModel {
             }
             dto.superseded = resolution.superseded;
             dto.prior_attempts = resolution.prior_attempts;
+            dto.ticket_summary = meta.ticket_summary.clone();
+            dto.duration = meta.duration;
             resolved_programs.push(dto);
         }
 
         let mut resolved_standalone = Vec::with_capacity(standalone.len());
         for (mut dto, meta) in standalone {
-            let Some(resolution) = standalone_resolutions.get(&meta.request_id) else {
+            let Some(resolution) = resolutions.get(&meta.request_id) else {
                 continue;
             };
             if !resolution.kept {
@@ -2002,17 +2845,13 @@ impl OverviewReadModel {
             }
             dto.superseded = resolution.superseded;
             dto.prior_attempts = resolution.prior_attempts;
+            dto.ticket_summary = meta.ticket_summary.clone();
+            dto.duration = meta.duration;
             resolved_standalone.push(dto);
         }
 
-        let is_superseded = |request_id: &str| {
-            program_resolutions
-                .get(request_id)
-                .is_some_and(|resolution| resolution.superseded)
-                || standalone_resolutions
-                    .get(request_id)
-                    .is_some_and(|resolution| resolution.superseded)
-        };
+        let is_superseded =
+            |request_id: &str| resolutions.get(request_id).is_some_and(|r| r.superseded);
         let live_candidates: Vec<ActionCandidate> = action_candidates
             .into_iter()
             .filter(|candidate| !is_superseded(&candidate.source_entry_id))
@@ -2044,6 +2883,62 @@ impl OverviewReadModel {
             }
         }
 
+        let running_ids: HashSet<String> = running_now
+            .iter()
+            .map(|item| item.request_id.clone())
+            .collect();
+        let recent_cutoff = now - chrono::Duration::seconds(OVERVIEW_RECENT_WINDOW_SECS);
+        let run_resolutions = resolve_attempts(&run_metas);
+        let mut run_rows: Vec<(DateTime<Utc>, String, RunRowDto)> = Vec::new();
+        for meta in &run_metas {
+            let Some(resolution) = run_resolutions.get(&meta.request_id) else {
+                continue;
+            };
+            if query.scope == OverviewScope::Recent {
+                let recent = meta.first_activity_at >= recent_cutoff
+                    || meta.last_activity_at >= recent_cutoff
+                    || running_ids.contains(&meta.request_id);
+                if !recent || !resolution.kept {
+                    continue;
+                }
+            }
+            run_rows.push((
+                meta.first_activity_at,
+                meta.request_id.clone(),
+                RunRowDto {
+                    request_id: meta.request_id.clone(),
+                    workflow_type: meta.workflow_type.clone(),
+                    ticket_name: meta.ticket_name.clone(),
+                    ticket_path: meta.ticket_path.clone(),
+                    epic: meta.epic.clone(),
+                    program_id: meta.program_id.clone(),
+                    status: meta.status.clone(),
+                    status_label: meta.status_label.clone(),
+                    superseded: resolution.superseded,
+                    prior_attempts: resolution.prior_attempts,
+                    ticket_summary: meta.ticket_summary.clone(),
+                    duration: meta.duration,
+                    created_at: meta
+                        .first_activity_at
+                        .to_rfc3339_opts(SecondsFormat::Secs, true),
+                    last_activity_at: meta
+                        .last_activity_at
+                        .to_rfc3339_opts(SecondsFormat::Secs, true),
+                    spent_usd: meta.spent_usd,
+                },
+            ));
+        }
+        // Total order: `(created_at DESC, request_id DESC)`.
+        run_rows.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+        let total_matching = run_rows.len();
+        let runs: Vec<RunRowDto> = run_rows
+            .into_iter()
+            .skip(query.offset)
+            .take(query.limit)
+            .map(|(_, _, dto)| dto)
+            .collect();
+        let has_more = query.offset + runs.len() < total_matching;
+
         let counts = OverviewCounts {
             total_entry_points: resolved_programs.len() + resolved_standalone.len(),
             active,
@@ -2060,6 +2955,9 @@ impl OverviewReadModel {
             paused_items,
             programs: resolved_programs,
             standalone: resolved_standalone,
+            runs,
+            total_matching,
+            has_more,
             counts,
         }
     }
@@ -2152,7 +3050,25 @@ fn ordered_children<'a>(
 // Route 1: GET /api/overview.json
 // ---------------------------------------------------------------------------
 
-pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Response {
+#[derive(Debug, Deserialize)]
+pub(crate) struct OverviewParams {
+    scope: Option<String>,
+    limit: Option<String>,
+    offset: Option<String>,
+}
+
+pub(crate) async fn overview_json(
+    State(state): State<DashboardState>,
+    Query(params): Query<OverviewParams>,
+) -> Response {
+    let query = match parse_overview_query(
+        params.scope.as_deref(),
+        params.limit.as_deref(),
+        params.offset.as_deref(),
+    ) {
+        Ok(query) => query,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
     let summaries = match state.store.list(&RunsFilter::default()).await {
         Ok(list) => list,
         Err(error) => {
@@ -2255,6 +3171,12 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         standalone_children.insert(s.request_id.clone(), children);
     }
 
+    // Every run row carries its own spend, so the batched spend read binds
+    // every summary id once.
+    for s in &summaries {
+        spend_query_ids.push(s.request_id.clone());
+    }
+
     // Every in-flight run may carry a live stage signal; the program member
     // rows add the plan/exec ids they point at (deduplicated: each id is
     // bound once).
@@ -2271,14 +3193,26 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         }
     }
 
-    let heartbeats = heartbeat::stage_heartbeats(&state.pool, &live_ids)
-        .await
-        .unwrap_or_default();
-    let stage_ops = state
-        .store
-        .stage_operations(&live_ids)
-        .await
-        .unwrap_or_default();
+    // One batched attribution read serves per-request spend, live-stage
+    // heartbeats, the legacy all-time total, and the execution-plane
+    // capability flag; one batched envelope read serves run durations and
+    // ticket summaries (NFR-3: at most 8 SQL round trips per request).
+    let mut attribution_ids: Vec<String> = Vec::new();
+    let mut seen_attribution: HashSet<String> = HashSet::new();
+    for id in spend_query_ids.iter().chain(live_ids.iter()) {
+        if seen_attribution.insert(id.clone()) {
+            attribution_ids.push(id.clone());
+        }
+    }
+    let attribution = load_overview_attribution(&state.pool, &attribution_ids, &live_ids).await;
+    let heartbeats = attribution.heartbeats;
+    let spend_map = attribution.spend_by_request;
+    let total_spend_usd = attribution.total_spend_usd;
+    let stage_ops = if attribution.has_execution_operations {
+        load_stage_operations(&state.pool, &live_ids).await
+    } else {
+        HashMap::new()
+    };
     let mut orphaned_ids: HashSet<String> = HashSet::new();
     for (id, ops) in &stage_ops {
         if open_stage_liveness(Some(ops), heartbeats.get(id), now, orphan_threshold)
@@ -2287,16 +3221,24 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             orphaned_ids.insert(id.clone());
         }
     }
-    let spend_map = fetch_spend(&state.pool, &spend_query_ids)
-        .await
-        .unwrap_or_default();
-    let total_spend_usd = state
-        .store
-        .spend()
-        .await
-        .map_or(0.0, |report| report.total.cost_usd);
     let daily_ceiling_usd = configured_daily_ceiling();
-    let spend_probe = probe_daily_spend(&state.pool, total_spend_usd).await;
+    let spend_probe = probe_daily_spend(&state.pool).await;
+
+    // Batched per-run durations (the newest envelope's stage facts) and
+    // ticket summaries (CAS documents + ratified manifest titles) from the
+    // one envelope read; never per-run queries.
+    let attempt_ids: Vec<String> = summaries.iter().map(|s| s.request_id.clone()).collect();
+    let envelopes = load_overview_envelopes(&state.pool, &attempt_ids).await;
+    let run_durations = run_durations_from_envelopes(&envelopes);
+    let summary_targets: Vec<SummaryTarget> = summaries
+        .iter()
+        .map(|s| SummaryTarget {
+            request_id: s.request_id.clone(),
+            ticket_path: s.ticket_path.clone(),
+            ticket_name: ticket_display_name(&s.ticket_path),
+        })
+        .collect();
+    let ticket_summaries = load_ticket_summaries(&state.pool, &summary_targets, &envelopes).await;
 
     // MAMBO-4755-01: each standalone plan's ordered slices, read once from
     // its `tickets` stage artifact through the existing read-only CAS path
@@ -2380,6 +3322,13 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             .stage_id
             .as_deref()
             .map(|stage_id| format!("/runs/{}/stages/{stage_id}/transcript", s.request_id));
+        let stage_id = live.stage_id.clone();
+        let runtime = stage_runtime(&s.workflow_type, &live.stage_name);
+        let (container_name, proxy_container_name) =
+            container_identity(&s.request_id, stage_id.as_deref(), runtime);
+        let latest_activity =
+            live_last_signal(stage_ops.get(&s.request_id), heartbeats.get(&s.request_id))
+                .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true));
         running_candidates.push(RunningNowCandidate {
             last_activity: s.last_activity_at,
             item: RunningNowDto {
@@ -2391,6 +3340,11 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                 slice_index,
                 slice_total,
                 stage_name: Some(live.stage_name),
+                stage_id,
+                runtime: runtime.to_owned(),
+                container_name,
+                proxy_container_name,
+                latest_activity,
                 attempt: Some(live.attempt),
                 duration: live.elapsed,
                 heartbeat_state: Some(live.state),
@@ -2557,16 +3511,21 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
                     .all(|row| matches!(row.position, BoardPosition::Merged { .. }))
         });
         let run_status = classify_run_status(prog, &status, all_members_merged);
+        let ticket_name = ticket_display_name(&prog.ticket_path);
+        let ticket_summary = ticket_summaries.get(&prog.request_id).cloned().flatten();
+        let duration = run_durations.get(&prog.request_id).copied().flatten();
         program_attempts.push((
             ProgramEntryDto {
                 program_id: prog.request_id.clone(),
-                ticket_name: ticket_display_name(&prog.ticket_path),
+                ticket_name: ticket_name.clone(),
                 ticket_path: prog.ticket_path.clone(),
                 superseded: false,
                 prior_attempts: 0,
+                ticket_summary: ticket_summary.clone(),
+                duration,
                 purpose,
-                status,
-                status_label,
+                status: status.clone(),
+                status_label: status_label.clone(),
                 member_total: total,
                 member_merged: merged,
                 member_active: active,
@@ -2587,8 +3546,18 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             AttemptMeta {
                 request_id: prog.request_id.clone(),
                 ticket_path: prog.ticket_path.clone(),
+                epic: Some(prog.ticket_path.clone()),
                 first_activity_at: prog.first_activity_at,
+                last_activity_at: prog.last_activity_at,
+                workflow_type: prog.workflow_type.clone(),
+                ticket_name,
+                program_id: Some(prog.request_id.clone()),
+                status,
+                status_label,
+                spent_usd: prog_spent,
                 run_status,
+                duration,
+                ticket_summary,
             },
         ));
     }
@@ -2710,19 +3679,24 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         }
 
         let run_status = classify_run_status(s, &status, false);
+        let ticket_name = ticket_display_name(&s.ticket_path);
+        let ticket_summary = ticket_summaries.get(&s.request_id).cloned().flatten();
+        let duration = run_durations.get(&s.request_id).copied().flatten();
         standalone_attempts.push((
             StandaloneEntryDto {
                 short_id: short_request_id(&s.request_id),
                 request_id: s.request_id.clone(),
-                ticket_name: ticket_display_name(&s.ticket_path),
+                ticket_name: ticket_name.clone(),
                 ticket_path: s.ticket_path.clone(),
                 superseded: false,
                 prior_attempts: 0,
+                ticket_summary: ticket_summary.clone(),
+                duration,
                 risk_tier: s.risk_tier.clone(),
                 queue: s.queue.to_string(),
                 sub_status: s.sub_status.label().to_owned(),
                 status: status.clone(),
-                status_label,
+                status_label: status_label.clone(),
                 live_stage: live_stage.as_ref().map(|l| l.stage_name.clone()),
                 live_calls: live_stage.as_ref().map_or(0, |l| l.calls),
                 live: live_stage,
@@ -2739,17 +3713,72 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
             AttemptMeta {
                 request_id: s.request_id.clone(),
                 ticket_path: s.ticket_path.clone(),
+                epic: None,
                 first_activity_at: s.first_activity_at,
+                last_activity_at: s.last_activity_at,
+                workflow_type: s.workflow_type.clone(),
+                ticket_name,
+                program_id: None,
+                status,
+                status_label,
+                spent_usd: spent,
                 run_status,
+                duration,
+                ticket_summary,
             },
         ));
     }
 
+    let mut entry_metas: HashMap<String, AttemptMeta> = program_attempts
+        .iter()
+        .map(|(_, meta)| meta)
+        .chain(standalone_attempts.iter().map(|(_, meta)| meta))
+        .map(|meta| (meta.request_id.clone(), meta.clone()))
+        .collect();
+    let run_metas: Vec<AttemptMeta> = summaries
+        .iter()
+        .map(|s| {
+            if let Some(meta) = entry_metas.remove(&s.request_id) {
+                return meta;
+            }
+            let epic = s
+                .parent_request_id
+                .as_deref()
+                .and_then(|parent| summary_by_id.get(parent))
+                .map(|parent| parent.ticket_path.clone());
+            let (status, status_label) = if orphaned_ids.contains(&s.request_id) {
+                ("failed".to_owned(), "Orphaned".to_owned())
+            } else {
+                let (status, label) = classify_standalone_status(s);
+                (status.to_owned(), label)
+            };
+            let run_status = classify_run_status(s, &status, false);
+            AttemptMeta {
+                request_id: s.request_id.clone(),
+                ticket_path: s.ticket_path.clone(),
+                epic,
+                first_activity_at: s.first_activity_at,
+                last_activity_at: s.last_activity_at,
+                workflow_type: s.workflow_type.clone(),
+                ticket_name: ticket_display_name(&s.ticket_path),
+                program_id: None,
+                status,
+                status_label,
+                spent_usd: spend_map.get(&s.request_id).copied().unwrap_or(0.0),
+                run_status,
+                duration: run_durations.get(&s.request_id).copied().flatten(),
+                ticket_summary: ticket_summaries.get(&s.request_id).cloned().flatten(),
+            }
+        })
+        .collect();
     let model = OverviewReadModel::assemble(
         running_now,
         program_attempts,
         standalone_attempts,
+        run_metas,
         action_candidates,
+        query,
+        now,
     );
 
     Json(OverviewResponse {
@@ -2759,7 +3788,11 @@ pub(crate) async fn overview_json(State(state): State<DashboardState>) -> Respon
         spend: spend_dto(spend_probe, daily_ceiling_usd),
         running_now: model.running_now,
         needs_move: model.needs_move,
-        paused_items: model.paused_items,
+        paused_items: model.paused_items.clone(),
+        paused: model.paused_items,
+        runs: model.runs,
+        total_matching: model.total_matching,
+        has_more: model.has_more,
         programs: model.programs,
         standalone: model.standalone,
     })
@@ -3709,6 +4742,11 @@ mod tests {
             slice_index: None,
             slice_total: None,
             stage_name: Some("code".to_owned()),
+            stage_id: Some("stage-1".to_owned()),
+            runtime: "sandbox".to_owned(),
+            container_name: Some(format!("mambo-plane-a-{request_id}-stage-1")),
+            proxy_container_name: Some(format!("mambo-plane-a-proxy-{request_id}-stage-1")),
+            latest_activity: Some("2025-12-29T07:20:00Z".to_owned()),
             attempt: Some(1),
             duration: "1m 00s".to_owned(),
             heartbeat_state: Some("active".to_owned()),
@@ -4234,8 +5272,18 @@ mod tests {
         AttemptMeta {
             request_id: request_id.to_owned(),
             ticket_path: ticket_path.to_owned(),
+            epic: None,
             first_activity_at: at(first_activity),
+            last_activity_at: at(first_activity),
+            workflow_type: "plan".to_owned(),
+            ticket_name: ticket_path.to_owned(),
+            program_id: None,
+            status: "active".to_owned(),
+            status_label: "Active".to_owned(),
+            spent_usd: 0.0,
             run_status,
+            duration: None,
+            ticket_summary: None,
         }
     }
 
@@ -4260,6 +5308,8 @@ mod tests {
             ticket_path: ticket_path.to_owned(),
             superseded: false,
             prior_attempts: 0,
+            ticket_summary: None,
+            duration: None,
             risk_tier: "T2".to_owned(),
             queue: "in-flight".to_owned(),
             sub_status: "planning".to_owned(),
@@ -4290,6 +5340,8 @@ mod tests {
             ticket_path: ticket_path.to_owned(),
             superseded: false,
             prior_attempts: 0,
+            ticket_summary: None,
+            duration: None,
             purpose: String::new(),
             status: status.to_owned(),
             status_label: status.to_owned(),
@@ -4577,11 +5629,20 @@ mod tests {
                 item: action_item("prog-1"),
             },
         ];
+        let run_metas: Vec<AttemptMeta> = programs
+            .iter()
+            .map(|(_, meta)| meta)
+            .chain(standalone.iter().map(|(_, meta)| meta))
+            .cloned()
+            .collect();
         let model = OverviewReadModel::assemble(
             vec![running_item("running-1", "R")],
             programs,
             standalone,
+            run_metas,
             action_candidates,
+            parse_overview_query(None, None, None).expect("default query"),
+            at(100),
         );
 
         assert_eq!(
@@ -4882,9 +5943,574 @@ mod tests {
         let pool = crate::read_only_pool("postgres://factory_boot_probe@127.0.0.1:1/void")
             .expect("parseable URL");
         assert_eq!(
-            probe_daily_spend(&pool, 9.5).await,
+            probe_daily_spend(&pool).await,
             SpendProbe::Unavailable,
             "a failed capability probe degrades to Unavailable, never 0"
         );
+    }
+
+    // -- MAMBO-8163-02-F2 pure seams --------------------------------------
+
+    fn attempt_with_epic(
+        request_id: &str,
+        ticket_path: &str,
+        epic: Option<&str>,
+        first_activity: i64,
+        run_status: Option<RunStatus>,
+    ) -> AttemptMeta {
+        let mut meta = attempt(request_id, ticket_path, first_activity, run_status);
+        meta.epic = epic.map(str::to_owned);
+        meta
+    }
+
+    #[test]
+    fn overview_query_defaults_clamps_and_rejects_malformed_values() {
+        assert_eq!(
+            parse_overview_query(None, None, None).expect("defaults"),
+            OverviewQuery {
+                scope: OverviewScope::Recent,
+                limit: 50,
+                offset: 0,
+            }
+        );
+        assert_eq!(
+            parse_overview_query(Some("all"), Some("999"), Some("12")).expect("clamped"),
+            OverviewQuery {
+                scope: OverviewScope::All,
+                limit: 200,
+                offset: 12,
+            }
+        );
+        assert_eq!(
+            parse_overview_query(None, Some("0"), None)
+                .expect("zero clamps to one")
+                .limit,
+            1,
+            "Step-1 D-5: explicit limit=0 clamps to 1"
+        );
+        assert_eq!(
+            parse_overview_query(None, Some("-5"), None)
+                .expect("negative clamps to one")
+                .limit,
+            1
+        );
+        assert_eq!(
+            parse_overview_query(Some(" recent "), Some(" 25 "), Some(" -3 ")).expect("trimmed"),
+            OverviewQuery {
+                scope: OverviewScope::Recent,
+                limit: 25,
+                offset: 0,
+            }
+        );
+        assert!(parse_overview_query(Some("bogus"), None, None).is_err());
+        assert!(parse_overview_query(None, Some("many"), None).is_err());
+        assert!(parse_overview_query(None, None, Some("later")).is_err());
+    }
+
+    #[test]
+    fn resolve_attempts_keys_on_ticket_and_epic_not_request_id() {
+        // Same (ticket_path, epic): newest wins; request_id is only the
+        // in-group ordering tiebreaker, never part of the key.
+        let attempts = vec![
+            attempt_with_epic("attempt-a", "T", Some("E"), 10, Some(RunStatus::Escalated)),
+            attempt_with_epic("attempt-b", "T", Some("E"), 20, Some(RunStatus::Completed)),
+        ];
+        let resolved = resolve_attempts(&attempts);
+        assert!(!resolved["attempt-a"].kept);
+        assert!(resolved["attempt-a"].superseded);
+        assert!(resolved["attempt-b"].kept);
+        assert_eq!(resolved["attempt-b"].prior_attempts, 1);
+
+        // Equal timestamps: the request id breaks the tie deterministically.
+        let tied = vec![
+            attempt_with_epic("req-a", "T", Some("E"), 10, Some(RunStatus::Escalated)),
+            attempt_with_epic("req-b", "T", Some("E"), 10, Some(RunStatus::Completed)),
+        ];
+        let resolved = resolve_attempts(&tied);
+        assert!(resolved["req-b"].kept);
+        assert_eq!(resolved["req-b"].prior_attempts, 1);
+
+        // Same ticket, different epics: never collapsed.
+        let different_epic = vec![
+            attempt_with_epic("epic-1", "T", Some("E1"), 10, Some(RunStatus::Escalated)),
+            attempt_with_epic("epic-2", "T", Some("E2"), 20, Some(RunStatus::Completed)),
+        ];
+        let resolved = resolve_attempts(&different_epic);
+        assert!(resolved["epic-1"].kept);
+        assert!(resolved["epic-2"].kept);
+        assert!(
+            resolved["epic-1"].superseded,
+            "supersession keys on exact ticket_path, independent of epic"
+        );
+        assert_eq!(resolved["epic-1"].prior_attempts, 0);
+
+        // Distinct ticket paths under the same epic: never collapsed.
+        let distinct_paths = vec![
+            attempt_with_epic("one", "T/1", Some("E"), 10, Some(RunStatus::Completed)),
+            attempt_with_epic("two", "T/2", Some("E"), 20, Some(RunStatus::Completed)),
+        ];
+        let resolved = resolve_attempts(&distinct_paths);
+        assert!(resolved["one"].kept);
+        assert!(resolved["two"].kept);
+        assert_eq!(resolved["one"].prior_attempts, 0);
+
+        // Only escalated/abandoned can be marked superseded; a newer
+        // non-terminal retry never supersedes.
+        let in_flight_retry = vec![
+            attempt_with_epic("old", "T", None, 10, Some(RunStatus::Escalated)),
+            attempt_with_epic("retry", "T", None, 20, Some(RunStatus::InFlight)),
+        ];
+        let resolved = resolve_attempts(&in_flight_retry);
+        assert!(!resolved["old"].superseded);
+        assert!(resolved["retry"].kept);
+        let success_then_success = vec![
+            attempt_with_epic("first", "T", None, 10, Some(RunStatus::Completed)),
+            attempt_with_epic("second", "T", None, 20, Some(RunStatus::Merged)),
+        ];
+        let resolved = resolve_attempts(&success_then_success);
+        assert!(!resolved["first"].superseded);
+    }
+
+    #[test]
+    fn overview_model_scope_dedupe_order_and_pagination() {
+        let programs: Vec<(ProgramEntryDto, AttemptMeta)> = Vec::new();
+        let standalone = vec![
+            (
+                standalone_entry("old", "T", "failed"),
+                attempt_with_epic("old", "T", None, 10, Some(RunStatus::Escalated)),
+            ),
+            (
+                standalone_entry("new", "T", "completed"),
+                attempt_with_epic("new", "T", None, 20, Some(RunStatus::Completed)),
+            ),
+            (
+                standalone_entry("other", "U", "failed"),
+                attempt_with_epic("other", "U", None, 15, Some(RunStatus::Abandoned)),
+            ),
+        ];
+
+        let run_metas = |standalone: &[(StandaloneEntryDto, AttemptMeta)]| -> Vec<AttemptMeta> {
+            standalone.iter().map(|(_, meta)| meta.clone()).collect()
+        };
+        let recent = OverviewReadModel::assemble(
+            Vec::new(),
+            programs.clone(),
+            standalone.clone(),
+            run_metas(&standalone),
+            Vec::new(),
+            parse_overview_query(Some("recent"), None, None).expect("query"),
+            at(100),
+        );
+        let recent_ids: Vec<&str> = recent
+            .runs
+            .iter()
+            .map(|row| row.request_id.as_str())
+            .collect();
+        assert_eq!(recent_ids, vec!["new", "other"], "recent dedupes");
+        assert_eq!(recent.total_matching, 2);
+        assert!(!recent.has_more);
+
+        let all = OverviewReadModel::assemble(
+            Vec::new(),
+            programs.clone(),
+            standalone.clone(),
+            run_metas(&standalone),
+            Vec::new(),
+            parse_overview_query(Some("all"), None, None).expect("query"),
+            at(100),
+        );
+        let all_ids: Vec<&str> = all.runs.iter().map(|row| row.request_id.as_str()).collect();
+        assert_eq!(all_ids, vec!["new", "other", "old"], "newest first");
+        let older = all.runs.iter().find(|row| row.request_id == "old").unwrap();
+        assert!(
+            older.superseded,
+            "scope=all shows the older marked superseded"
+        );
+        assert_eq!(older.prior_attempts, 0);
+        let newest = all.runs.iter().find(|row| row.request_id == "new").unwrap();
+        assert_eq!(newest.prior_attempts, 1);
+        assert!(!newest.superseded);
+        assert_eq!(all.total_matching, 3);
+
+        let page_one = OverviewReadModel::assemble(
+            Vec::new(),
+            programs.clone(),
+            standalone.clone(),
+            run_metas(&standalone),
+            Vec::new(),
+            parse_overview_query(Some("all"), Some("1"), Some("0")).expect("query"),
+            at(100),
+        );
+        assert_eq!(page_one.runs.len(), 1);
+        assert_eq!(page_one.runs[0].request_id, "new");
+        assert_eq!(page_one.total_matching, 3);
+        assert!(page_one.has_more);
+
+        let beyond = OverviewReadModel::assemble(
+            Vec::new(),
+            programs,
+            standalone.clone(),
+            run_metas(&standalone),
+            Vec::new(),
+            parse_overview_query(Some("all"), Some("50"), Some("10")).expect("query"),
+            at(100),
+        );
+        assert!(beyond.runs.is_empty(), "offset beyond end is empty");
+        assert_eq!(beyond.total_matching, 3);
+        assert!(!beyond.has_more);
+
+        // Total order tiebreak: `(created_at DESC, request_id DESC)`.
+        let tied = vec![
+            (
+                standalone_entry("req-a", "A", "completed"),
+                attempt_with_epic("req-a", "A", None, 30, Some(RunStatus::Completed)),
+            ),
+            (
+                standalone_entry("req-b", "B", "completed"),
+                attempt_with_epic("req-b", "B", None, 30, Some(RunStatus::Completed)),
+            ),
+        ];
+        let tied_metas: Vec<AttemptMeta> = tied.iter().map(|(_, meta)| meta.clone()).collect();
+        let model = OverviewReadModel::assemble(
+            Vec::new(),
+            Vec::new(),
+            tied,
+            tied_metas,
+            Vec::new(),
+            parse_overview_query(Some("all"), None, None).expect("query"),
+            at(100),
+        );
+        let ids: Vec<&str> = model
+            .runs
+            .iter()
+            .map(|row| row.request_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["req-b", "req-a"]);
+    }
+
+    #[test]
+    fn overview_model_recent_window_excludes_old_attempts_unless_running() {
+        let old_standalone = vec![(
+            standalone_entry("old", "T", "completed"),
+            attempt_with_epic("old", "T", None, 0, Some(RunStatus::Completed)),
+        )];
+        // `at(100_000)` is well past 24h after the attempt.
+        let old_metas: Vec<AttemptMeta> = old_standalone
+            .iter()
+            .map(|(_, meta)| meta.clone())
+            .collect();
+        let recent = OverviewReadModel::assemble(
+            Vec::new(),
+            Vec::new(),
+            old_standalone.clone(),
+            old_metas.clone(),
+            Vec::new(),
+            parse_overview_query(Some("recent"), None, None).expect("query"),
+            at(100_000),
+        );
+        assert!(recent.runs.is_empty(), "25h+ old attempt is outside recent");
+        let all = OverviewReadModel::assemble(
+            Vec::new(),
+            Vec::new(),
+            old_standalone,
+            old_metas,
+            Vec::new(),
+            parse_overview_query(Some("all"), None, None).expect("query"),
+            at(100_000),
+        );
+        assert_eq!(all.runs.len(), 1, "scope=all includes old attempts");
+    }
+
+    #[test]
+    fn overview_model_runs_come_from_all_run_attempts_and_group_by_epic() {
+        let run_metas = vec![
+            attempt_with_epic("member-a", "T/A", Some("E"), 10, Some(RunStatus::Escalated)),
+            attempt_with_epic("member-b", "T/B", Some("E"), 20, Some(RunStatus::Completed)),
+            attempt_with_epic(
+                "member-a-retry",
+                "T/A",
+                Some("E"),
+                30,
+                Some(RunStatus::Completed),
+            ),
+        ];
+        let model = OverviewReadModel::assemble(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            run_metas,
+            Vec::new(),
+            parse_overview_query(Some("recent"), None, None).expect("query"),
+            at(100),
+        );
+        let ids: Vec<&str> = model
+            .runs
+            .iter()
+            .map(|row| row.request_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["member-a-retry", "member-b"],
+            "distinct ticket paths under one epic stay separate; same ticket dedupes"
+        );
+        let retry = model
+            .runs
+            .iter()
+            .find(|row| row.request_id == "member-a-retry")
+            .expect("retry kept");
+        assert_eq!(retry.prior_attempts, 1);
+        let member_b = model
+            .runs
+            .iter()
+            .find(|row| row.request_id == "member-b")
+            .expect("distinct path kept");
+        assert_eq!(member_b.prior_attempts, 0);
+        assert_eq!(member_b.epic.as_deref(), Some("E"));
+        assert_eq!(model.total_matching, 2);
+    }
+
+    #[test]
+    fn overview_model_supersession_unifies_program_and_standalone_attempts() {
+        // The supersession pool spans programs and standalone runs: a
+        // newer standalone completion for the same ticket_path supersedes
+        // an older escalated program attempt and removes it from
+        // needs_move.
+        let ticket_path = "phase-5/MAMBO-7777.md";
+        let mut program_meta = attempt_with_epic(
+            "prog-req",
+            ticket_path,
+            None,
+            10,
+            Some(RunStatus::Escalated),
+        );
+        program_meta.workflow_type = "program".to_owned();
+        let standalone_meta = attempt_with_epic(
+            "plan-req",
+            ticket_path,
+            None,
+            20,
+            Some(RunStatus::Completed),
+        );
+        let action_candidates = vec![ActionCandidate {
+            source_entry_id: "prog-req".to_owned(),
+            item: action_item("prog-req"),
+            bucket: ActionBucket::Live,
+        }];
+        let model = OverviewReadModel::assemble(
+            Vec::new(),
+            vec![(
+                program_entry("prog-req", ticket_path, "needs-move", 0),
+                program_meta.clone(),
+            )],
+            vec![(
+                standalone_entry("plan-req", ticket_path, "completed"),
+                standalone_meta.clone(),
+            )],
+            vec![program_meta, standalone_meta],
+            action_candidates,
+            parse_overview_query(Some("all"), None, None).expect("query"),
+            at(100),
+        );
+        assert!(
+            model.programs.is_empty(),
+            "a newer standalone completion supersedes the escalated program attempt"
+        );
+        assert_eq!(model.standalone.len(), 1);
+        assert_eq!(model.standalone[0].request_id, "plan-req");
+        assert_eq!(model.standalone[0].prior_attempts, 1);
+        assert!(
+            model.needs_move.is_empty(),
+            "the superseded attempt leaves needs_move"
+        );
+        let old_run = model
+            .runs
+            .iter()
+            .find(|row| row.request_id == "prog-req")
+            .expect("superseded attempt still visible under scope=all");
+        assert!(old_run.superseded);
+    }
+
+    #[test]
+    fn overview_reads_stay_within_the_nfr3_round_trip_budget() {
+        // NFR-3: `/api/overview` issues at most 8 SQL round trips per
+        // request. `RunsStore::list` accounts for 3 (capability probe,
+        // runs projection, approvals batch), so the overview's own batched
+        // reads may add at most 5 statements — one each here, with the
+        // artifact read skipped when no digest is referenced.
+        let source = include_str!("api.rs");
+        let mut reads = 0usize;
+        for signature in [
+            "async fn load_overview_attribution(",
+            "async fn load_stage_operations(",
+            "async fn probe_daily_spend(",
+            "async fn load_overview_envelopes(",
+            "async fn load_ticket_summaries(",
+        ] {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} is defined"));
+            let body = &source[start..];
+            let body = &body[..body.find("\n}\n").expect("function body ends")];
+            let count = body.matches("sqlx::query").count();
+            assert_eq!(count, 1, "{signature} must issue exactly one batched query");
+            reads += count;
+        }
+        assert!(
+            3 + reads <= 8,
+            "overview issues at most {} round trips (NFR-3 budget is 8)",
+            3 + reads
+        );
+    }
+
+    #[test]
+    fn running_stage_runtime_and_container_identity_follow_the_contract() {
+        assert_eq!(stage_runtime("plan", "architect"), "engine");
+        assert_eq!(stage_runtime("program", "product"), "engine");
+        assert_eq!(stage_runtime("execute", "code"), "sandbox");
+        assert_eq!(stage_runtime("plan", "test"), "sandbox");
+
+        assert_eq!(
+            container_identity("req-1", Some("stage-1"), "engine"),
+            (Some("mambo-engine (model-gateway)".to_owned()), None)
+        );
+        assert_eq!(
+            container_identity("req-1", Some("stage-1"), "sandbox"),
+            (
+                Some("mambo-plane-a-req-1-stage-1".to_owned()),
+                Some("mambo-plane-a-proxy-req-1-stage-1".to_owned())
+            )
+        );
+        assert_eq!(
+            container_identity("req-1", None, "sandbox"),
+            (None, None),
+            "a sandbox stage without a stage id cannot invent a container name"
+        );
+
+        // latest_activity = last_signal = max(dispatched_at, newest beat).
+        let now = at(1_000);
+        let op = vec![operation("code", at(100), false)];
+        let beats = vec![beat("stage-1", 2, at(200))];
+        assert_eq!(
+            live_last_signal(Some(&op), Some(&beats)),
+            Some(at(200)),
+            "a fresher heartbeat wins"
+        );
+        assert_eq!(
+            live_last_signal(Some(&op), None),
+            Some(at(100)),
+            "a zero-call starting stage keeps dispatched_at as its signal"
+        );
+        assert_eq!(live_last_signal(None, Some(&beats)), Some(at(200)));
+        assert_eq!(live_last_signal(None, None), None);
+        assert_eq!(
+            heartbeat::classify_liveness(
+                live_last_signal(None, None),
+                now,
+                heartbeat::DEFAULT_ORPHAN_THRESHOLD_SECS
+            ),
+            heartbeat::Liveness::Orphaned,
+            "a missing signal is orphaned"
+        );
+    }
+
+    #[test]
+    fn ticket_summary_priority_prefixes_and_manifest_fallback() {
+        // Priority 1: `**Summary:**` beats H1 and Why.
+        let doc =
+            "# MAMBO-1 — Heading title\n\n**Summary:** Summary line.\n\n## 1. Why\n\nWhy text.\n";
+        assert_eq!(
+            ticket_summary_from_doc(Some(doc), Some("Manifest title")),
+            Some("Summary line.".to_owned())
+        );
+        // Priority 2: H1 suffix beats manifest title.
+        let doc = "# MAMBO-1 — Heading title\n\n## 1. Why\n\nWhy text.\n";
+        assert_eq!(
+            ticket_summary_from_doc(Some(doc), Some("Manifest title")),
+            Some("Heading title".to_owned())
+        );
+        // Priority 2 fallback: ratified manifest title when no H1.
+        let doc = "## 1. Why\n\nWhy text.\n";
+        assert_eq!(
+            ticket_summary_from_doc(Some(doc), Some("Manifest title")),
+            Some("Manifest title".to_owned())
+        );
+        // Priority 3: first non-boilerplate sentence of `## 1. Why`.
+        let doc = "## 1. Why\n\nBecause operators need truth. Second sentence.\n";
+        assert_eq!(
+            ticket_summary_from_doc(Some(doc), None),
+            Some("Because operators need truth.".to_owned())
+        );
+        // Boilerplate-only first sentence is skipped for the next sentence.
+        let doc = "## 1. Why\n\nProduce a PRD: Real reason. Another.\n";
+        assert_eq!(
+            ticket_summary_from_doc(Some(doc), None),
+            Some("Real reason.".to_owned())
+        );
+        assert_eq!(ticket_summary_from_doc(None, None), None);
+        assert_eq!(ticket_summary_from_doc(Some("no cues here"), None), None);
+        assert_eq!(
+            ticket_summary_from_doc(Some("## 1. Whyever\n\nNot the section.\n"), None),
+            None
+        );
+
+        // Each of the four fixed prefixes strips with `:` and with `—`.
+        for prefix in [
+            "Produce a Product Requirements Document for epic",
+            "Produce a Product Requirements Document",
+            "Produce a PRD for epic",
+            "Produce a PRD",
+        ] {
+            let colon = format!("**Summary:** {prefix}: shipped");
+            assert_eq!(
+                ticket_summary_from_doc(Some(&colon), None),
+                Some("shipped".to_owned()),
+                "colon form for {prefix:?}"
+            );
+            let dash = format!("**Summary:** {prefix} — shipped");
+            assert_eq!(
+                ticket_summary_from_doc(Some(&dash), None),
+                Some("shipped".to_owned()),
+                "em-dash form for {prefix:?}"
+            );
+            let not_followed = format!("**Summary:** {prefix} shipped");
+            assert_eq!(
+                ticket_summary_from_doc(Some(&not_followed), None),
+                Some(format!("{prefix} shipped")),
+                "a prefix not followed by `:` or `—` stays intact"
+            );
+        }
+
+        // Truncation to 140 characters still applies.
+        let long = format!("**Summary:** {}", "a".repeat(300));
+        let summary = ticket_summary_from_doc(Some(&long), None).expect("summary");
+        assert_eq!(summary.chars().count(), 140);
+    }
+
+    #[test]
+    fn run_duration_sums_stage_duration_and_stays_null_for_equal_stamps() {
+        let fact = |started: i64, ended: i64| StageFact {
+            name: "code".to_owned(),
+            verdict: "pass".to_owned(),
+            attempts: 1,
+            started_at: at(started),
+            ended_at: at(ended),
+        };
+        assert_eq!(run_duration(&[]), None, "no stage facts means unknown");
+        assert_eq!(
+            run_duration(&[fact(0, 0)]),
+            None,
+            "equal timestamps with no successor are null"
+        );
+        assert_eq!(
+            run_duration(&[fact(0, 0), fact(0, 0)]),
+            None,
+            "all-equal timestamps with no positive delta stay null"
+        );
+        assert_eq!(
+            run_duration(&[fact(0, 0), fact(30, 50)]),
+            Some(50),
+            "equal first stage uses the positive inter-stage delta (30) + direct (20)"
+        );
+        assert_eq!(run_duration(&[fact(100, 160), fact(160, 190)]), Some(90));
     }
 }
