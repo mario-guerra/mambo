@@ -622,9 +622,10 @@ fn tool_line(name: &str, input: &serde_json::Value) -> TranscriptLine {
 }
 
 /// Classifies one source line (pure, infallible). Claude Code
-/// `stream-json` assistant messages and Codex CLI JSONL `msg` events get
-/// friendly lines; any other valid JSON object becomes a labeled `meta`
-/// line (raw behind `<details>`); anything unparseable renders raw.
+/// `stream-json` assistant messages, Codex CLI JSONL `msg` events, and
+/// `mambo-agent` typed JSONL events get friendly lines; any other valid
+/// JSON object becomes a labeled `meta` line (raw behind `<details>`);
+/// anything unparseable renders raw.
 pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return TranscriptEntry {
@@ -776,6 +777,15 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
             _ => {}
         }
     }
+    // mambo-agent typed JSONL events (MAMBO-40175-03-F4): all seven event
+    // kinds map onto the existing display categories. Only reached when
+    // the Claude/Codex branches claimed nothing, so their legacy
+    // classification is unchanged.
+    if lines.is_empty()
+        && let Some(agent_lines) = mambo_agent_lines(&value, &mut output_blocks)
+    {
+        lines = agent_lines;
+    }
     if lines.is_empty() {
         // A valid JSON object we do not summarize: a labeled meta line,
         // full line behind <details>.
@@ -803,6 +813,158 @@ pub(crate) fn classify_line(line: &str) -> TranscriptEntry {
         } else {
             Some(output_blocks.join("\n\n"))
         },
+    }
+}
+
+/// Renders the `mambo-agent` typed JSONL events (`crates/mambo-agent/src/events.rs`)
+/// into existing display categories (MAMBO-40175-03-F4):
+///
+/// - `session_start` -> `milestone`
+/// - `assistant` -> `text`
+/// - `tool_call` -> `tool`
+/// - `tool_result` -> `result`
+/// - `compaction` -> `meta`
+/// - `session_end` -> `milestone`
+/// - `error` -> `error`
+///
+/// Returns `None` for any other `type`, leaving the existing `meta`
+/// fallback. Missing or ill-typed payload fields degrade to safe defaults
+/// so malformed lines never panic.
+fn mambo_agent_lines(
+    value: &serde_json::Value,
+    output_blocks: &mut Vec<String>,
+) -> Option<Vec<TranscriptLine>> {
+    let kind = value.get("type").and_then(serde_json::Value::as_str)?;
+    let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+    let int = |key: &str| value.get(key).and_then(serde_json::Value::as_i64);
+    match kind {
+        "session_start" => {
+            let model = text("model")
+                .filter(|model| !model.is_empty())
+                .unwrap_or("unknown model");
+            let mut summary = format!("session start: {model}");
+            if let Some(max_turns) = int("max_turns") {
+                summary.push_str(&format!(" · max {max_turns} turns"));
+            }
+            if let Some(max_context) = int("max_context_tokens") {
+                summary.push_str(&format!(" · {max_context} context tokens"));
+            }
+            Some(vec![TranscriptLine {
+                kind: "milestone",
+                text: clip(&summary),
+            }])
+        }
+        "assistant" => {
+            // Claude Code's `assistant` record carries `message.content`
+            // and was claimed above; mambo-agent's is flat (`text`,
+            // `turn`). A `message` key means this is not the mambo shape.
+            if value.get("message").is_some() {
+                return None;
+            }
+            let mut lines = Vec::new();
+            if let Some(body) = text("text") {
+                text_lines("text", body, &mut lines);
+            }
+            if lines.is_empty() {
+                lines.push(TranscriptLine {
+                    kind: "text",
+                    text: "(no text)".to_owned(),
+                });
+            }
+            Some(lines)
+        }
+        "tool_call" => {
+            let tool = text("tool")
+                .filter(|name| !name.is_empty())
+                .unwrap_or("tool");
+            let arguments = text("arguments_preview")
+                .filter(|preview| !preview.trim().is_empty())
+                .unwrap_or("{}");
+            let first = arguments.lines().next().unwrap_or("");
+            Some(vec![TranscriptLine {
+                kind: "tool",
+                text: clip(&format!("{tool}: {first}")),
+            }])
+        }
+        "tool_result" => {
+            let ok = value
+                .get("ok")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let truncated = value
+                .get("truncated")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let preview = text("preview").unwrap_or("");
+            let first = preview
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("(no output)");
+            let mut summary = if ok {
+                format!("→ {first}")
+            } else {
+                format!("→ failed: {first}")
+            };
+            if truncated {
+                summary.push_str(" · truncated");
+            }
+            if preview
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+                > 1
+            {
+                output_blocks.push(clip_output(preview.trim_end()));
+            }
+            Some(vec![TranscriptLine {
+                kind: "result",
+                text: clip(&summary),
+            }])
+        }
+        "compaction" => {
+            let mut summary = String::from("compaction");
+            if let Some(epoch) = int("epoch") {
+                summary.push_str(&format!(": epoch {epoch}"));
+            }
+            if let (Some(before), Some(after)) = (int("before_tokens"), int("after_tokens")) {
+                summary.push_str(&format!(" · {before} → {after} tokens"));
+            }
+            if let Some(kept) = int("kept_turns") {
+                summary.push_str(&format!(" · {kept} turns kept"));
+            }
+            Some(vec![TranscriptLine {
+                kind: "meta",
+                text: clip(&summary),
+            }])
+        }
+        "session_end" => {
+            let reason = text("reason")
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or("completed");
+            let mut summary = format!("session end: {reason}");
+            if let Some(turn) = int("turn") {
+                summary.push_str(&format!(" · {turn} turns"));
+            }
+            Some(vec![TranscriptLine {
+                kind: "milestone",
+                text: clip(&summary),
+            }])
+        }
+        "error" => {
+            let code = text("code")
+                .filter(|code| !code.is_empty())
+                .unwrap_or("error");
+            let message = text("message").unwrap_or("");
+            let first = message
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("(no message)");
+            Some(vec![TranscriptLine {
+                kind: "error",
+                text: clip(&format!("{code}: {first}")),
+            }])
+        }
+        _ => None,
     }
 }
 
@@ -1342,5 +1504,157 @@ mod tests {
             PAGE_STATE_SQL.contains("(o.state <> 'completed') AS open"),
             "stage closure comes from the stage's terminal marker"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // mambo-agent typed JSONL event classification (MAMBO-40175-03-F4).
+    // The payloads mirror `crates/mambo-agent/src/events.rs` serialization.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mambo_agent_events_classify_to_the_recorded_categories() {
+        let chunk = [
+            r#"{"type":"session_start","ts":"2027-01-01T00:00:00Z","model":"test-model","max_turns":120,"max_context_tokens":100000,"turn":0}"#,
+            r#"{"type":"assistant","ts":"2027-01-01T00:00:01Z","turn":1,"text":"Reading the ticket.\nThen editing.","tool_call_ids":["call_1"]}"#,
+            r#"{"type":"tool_call","ts":"2027-01-01T00:00:02Z","turn":1,"call_id":"call_1","tool":"read_file","arguments_preview":"{\"path\":\"a\"}"}"#,
+            r#"{"type":"tool_result","ts":"2027-01-01T00:00:03Z","call_id":"call_1","ok":true,"bytes":12,"truncated":false,"preview":"file content"}"#,
+            r#"{"type":"compaction","ts":"2027-01-01T00:00:04Z","turn":4,"epoch":2,"before_tokens":90000,"after_tokens":20000,"kept_turns":3}"#,
+            r#"{"type":"session_end","ts":"2027-01-01T00:00:05Z","turn":6,"reason":"completed"}"#,
+            r#"{"type":"error","ts":"2027-01-01T00:00:06Z","code":"doom_loop","message":"repeated tool call"}"#,
+        ]
+        .join("\n");
+        let classified = classified_lines(&[(3_i64, chunk)]);
+        let kinds: Vec<&str> = classified.iter().map(|line| line.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "milestone",
+                "text",
+                "text",
+                "tool",
+                "result",
+                "meta",
+                "milestone",
+                "error"
+            ],
+            "all seven mambo-agent event kinds map to their recorded categories"
+        );
+        assert!(
+            classified.iter().all(|line| line.seq == 3),
+            "every classified line keeps its chunk seq"
+        );
+        let texts: Vec<&str> = classified.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "session start: test-model · max 120 turns · 100000 context tokens",
+                "Reading the ticket.",
+                "Then editing.",
+                "read_file: {\"path\":\"a\"}",
+                "→ file content",
+                "compaction: epoch 2 · 90000 → 20000 tokens · 3 turns kept",
+                "session end: completed · 6 turns",
+                "doom_loop: repeated tool call",
+            ]
+        );
+    }
+
+    #[test]
+    fn mambo_agent_tool_results_stay_result_with_outcome_truncation_and_full_output() {
+        let failed = classify_line(
+            r#"{"type":"tool_result","ts":"2027-01-01T00:00:03Z","call_id":"call_1","ok":false,"bytes":64,"truncated":true,"preview":"line one\nline two"}"#,
+        );
+        assert_eq!(
+            failed.lines[0].kind, "result",
+            "the recorded target for tool_result is result regardless of ok"
+        );
+        assert_eq!(failed.lines[0].text, "→ failed: line one · truncated");
+        assert_eq!(
+            failed.output.as_deref(),
+            Some("line one\nline two"),
+            "multi-line previews keep their readable body behind a disclosure"
+        );
+        assert!(failed.raw_json.is_some(), "raw JSON stays reachable");
+
+        let empty = classify_line(r#"{"type":"tool_result","ok":true}"#);
+        assert_eq!(empty.lines[0].kind, "result");
+        assert_eq!(empty.lines[0].text, "→ (no output)");
+        assert_eq!(empty.output, None, "single-line results need no disclosure");
+    }
+
+    #[test]
+    fn mambo_agent_malformed_payloads_degrade_without_panicking_and_keep_their_category() {
+        for (line, expected_kind, expected_text) in [
+            (
+                r#"{"type":"session_start"}"#,
+                "milestone",
+                "session start: unknown model",
+            ),
+            (r#"{"type":"assistant","turn":2}"#, "text", "(no text)"),
+            (
+                r#"{"type":"assistant","turn":2,"text":"   "}"#,
+                "text",
+                "(no text)",
+            ),
+            (
+                r#"{"type":"tool_call","tool":7,"arguments_preview":null}"#,
+                "tool",
+                "tool: {}",
+            ),
+            (
+                r#"{"type":"tool_call","tool":"run_command"}"#,
+                "tool",
+                "run_command: {}",
+            ),
+            (
+                r#"{"type":"tool_result","ok":"yes","preview":["x"]}"#,
+                "result",
+                "→ (no output)",
+            ),
+            (
+                r#"{"type":"compaction","epoch":null}"#,
+                "meta",
+                "compaction",
+            ),
+            (
+                r#"{"type":"session_end","turn":"six"}"#,
+                "milestone",
+                "session end: completed",
+            ),
+            (
+                r#"{"type":"error","code":42,"message":null}"#,
+                "error",
+                "error: (no message)",
+            ),
+            (
+                r#"{"type":"error","message":"transport exhausted"}"#,
+                "error",
+                "error: transport exhausted",
+            ),
+            (
+                r#"{"type":"future_event","payload":1}"#,
+                "meta",
+                "future_event",
+            ),
+            (r#"{"type":7}"#, "meta", "json"),
+        ] {
+            let entry = classify_line(line);
+            assert_eq!(entry.lines.len(), 1, "{line} renders exactly one line");
+            assert_eq!(entry.lines[0].kind, expected_kind, "{line}");
+            assert_eq!(entry.lines[0].text, expected_text, "{line}");
+            assert!(entry.raw_json.is_some(), "{line} keeps raw JSON reachable");
+        }
+    }
+
+    #[test]
+    fn legacy_claude_assistant_without_recognized_content_still_falls_back_to_meta() {
+        let entry = classify_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"image","source":"x"}]}}"#,
+        );
+        assert_eq!(
+            entry.lines[0].kind, "meta",
+            "the mambo-agent branch must not claim a Claude-shaped assistant record"
+        );
+        assert_eq!(entry.lines[0].text, "assistant");
     }
 }
