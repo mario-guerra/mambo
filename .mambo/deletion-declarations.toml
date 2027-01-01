@@ -1,0 +1,6 @@
+base = "efde9388c6eca4441970227078b61129132e3aad"
+
+[[declarations]]
+path = "crates/mambo-agent/src/tools.rs"
+categories = ["deletion"]
+justification = "Relocated the T1 shared tool implementation verbatim into crates/mambo-agent/src/tools/mod.rs as the T2 shared tool core module; the deleted file's behavior and unit tests are preserved unchanged in the replacement module."
