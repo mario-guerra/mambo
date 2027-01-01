@@ -7,22 +7,29 @@
 //! JSONL events, UTC timestamp formatting, the tool-dispatch seam, and the
 //! protocol loop that drives one session end to end.
 
+pub mod compaction;
 pub mod config;
 pub mod doom_loop;
 pub mod error;
 pub mod events;
 pub mod gateway;
+pub mod ledger;
 pub mod prompt;
 pub mod protocol;
 pub mod redaction;
 pub mod time;
 pub mod tools;
 
+pub use compaction::{
+    CompactionController, CompactionOutcome, CompactionTrigger, NewCacheEpoch, PinnedStateBlock,
+    TokenEstimator,
+};
 pub use config::{AgentConfig, Cli, LEASE_TOKEN_ENV, Secret, StageHeaders};
 pub use doom_loop::{DoomDecision, DoomLoopGuard};
 pub use error::{AgentError, AgentErrorCode};
 pub use events::{Event, EventSink, JsonlEventSink};
 pub use gateway::{ChatRequest, ChatResponse, GatewayClient};
+pub use ledger::{CommandOutcome, ToolLedger, ToolLedgerEntry};
 pub use prompt::{Message, PromptPrefix};
 pub use protocol::{ProtocolLoop, Terminal};
 pub use redaction::Redactor;

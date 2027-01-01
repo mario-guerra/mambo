@@ -278,3 +278,129 @@ above the threshold, the session does **not** compact again in a loop: the
 next compaction can only fire after at least one new message is appended
 (growth guard). This is the steady state: one compaction per growth step,
 monotone epoch increments, and no compaction loop without progress.
+
+## 7. F4 deterministic automatic compaction facts
+
+**Ticket:** MAMBO-40175-02-F4 (deterministic automatic compaction slice of
+MAMBO-40175-02). Every fact below was read from the working tree after the F4
+implementation; no fact is assumed.
+
+**Locked-file check:** none of the F4 deliverable paths
+(`crates/mambo-agent/src/compaction.rs`, `crates/mambo-agent/src/ledger.rs`,
+`crates/mambo-agent/tests/compaction.rs`,
+`crates/mambo-agent/docs/verified-facts/t2-facts.md`) nor the supporting
+integration edits (`crates/mambo-agent/src/prompt.rs`,
+`crates/mambo-agent/src/protocol.rs`, `crates/mambo-agent/src/lib.rs`) matches
+any `.lockedfiles` glob.
+
+### Estimator calibration constants
+
+- Bytes per token: `ESTIMATOR_BYTES_PER_TOKEN = 3`
+  (`crates/mambo-agent/src/compaction.rs:23`).
+- Per-message overhead: `ESTIMATOR_MESSAGE_OVERHEAD_TOKENS = 8`
+  (`crates/mambo-agent/src/compaction.rs:25`).
+- Formula (`TokenEstimator::estimated_tokens`,
+  `crates/mambo-agent/src/compaction.rs:46`):
+  `estimated_tokens = ceil(total_utf8_bytes / 3) + 8 * message_count`, with
+  ceiling division and saturating arithmetic.
+- `total_utf8_bytes` is the sum of canonical UTF-8 JSON bytes
+  (`Message::canonical_bytes`) of the outbound messages: the system prompt
+  message, the task-instructions message, and every appended history message.
+  `message_count` counts those same messages, so the two fixed prefix messages
+  are included and every history entry adds one message.
+- A real tokenizer is not in the lockfile set; this byte heuristic is the
+  documented estimator contract from architecture §C5.
+
+### Trigger boundary constants
+
+- Default threshold percentage: `COMPACTION_THRESHOLD_PCT = 75`
+  (`crates/mambo-agent/src/compaction.rs:27`); `--compaction-threshold-pct`
+  defaults to the same `75` (`config.rs:39`, `config.rs:153`) and
+  `CompactionTrigger::from_config` feeds it to the trigger.
+- Threshold: `threshold_tokens = (max_context_tokens * threshold_pct) / 100`
+  with integer floor and widened `u128` multiplication
+  (`crates/mambo-agent/src/compaction.rs:130`).
+- Strict comparison: `should_trigger(estimated_tokens)` is
+  `estimated_tokens > threshold_tokens`
+  (`crates/mambo-agent/src/compaction.rs:137`). Exactly 75% does not trigger;
+  `(100_000 * 75) / 100 = 75_000`, so `75_000` is false and `75_001` is true.
+
+### Compaction and pinned-state constants
+
+| Constant | Value | Location |
+| --- | --- | --- |
+| `PINNED_STATE_MARKER` | `"[pinned-state]"` | `compaction.rs:29` |
+| `PINNED_STATE_RECENT_COMMAND_LIMIT` | `5` | `compaction.rs:31` |
+| `PINNED_STATE_PREVIEW_BYTES` | `512` | `compaction.rs:33` |
+| `PINNED_STATE_MAX_COMMAND_ARGS` | `32` | `compaction.rs:35` |
+| `KEEP_RECENT_TURNS` | `2` | `tools/mod.rs:67` |
+
+- A turn is one assistant message plus every immediately following contiguous
+  tool message (advisory 6). Compaction keeps the most recent
+  `KEEP_RECENT_TURNS` turns verbatim; if the post-compaction estimate is still
+  above the threshold it drops older kept turns one at a time down to a
+  minimum of one recent turn, and only keeps `0` turns when the history has no
+  assistant turn at all.
+- `PinnedStateBlock::from_ledger` (`compaction.rs:164`) projects, in fixed
+  field order: `epoch`, `kept_turns`, `modified_files` (sorted, deduplicated
+  successful `edit_file`/`write_file` paths), `recent_commands` (up to the last
+  five `run_command` outcomes in call order), and `last_assistant_statement`.
+  Every preview is bounded through the T2.1 `truncate_head_tail` truncation
+  function (`PINNED_STATE_PREVIEW_BYTES = 512`), and argv beyond 32 entries is
+  elided. Rendering (`compaction.rs:202`) is the marker plus compact JSON with
+  fixed field order; no model-generated summary or gateway call is involved.
+- `ToolLedger` (`ledger.rs:105`) is per-session and in-memory; each tool call
+  appends a `ToolLedgerEntry` carrying the redacted call id, tool name, parsed
+  arguments, and the T2.1 `ToolResultEnvelope` parsed from the dispatch payload
+  (plain T1 content is wrapped as success/failure so every entry has a
+  structured envelope).
+- New cache epoch: `PromptPrefix` starts at epoch `0` and exposes
+  `open_new_cache_epoch` (`prompt.rs:214`), which replaces the history with
+  the pinned state block plus kept turns and increments the epoch monotonically.
+  `CompactionOutcome::event` (`compaction.rs:236`) emits `Event::Compaction`
+  with the exact `before_tokens`, `after_tokens`, `kept_turns`, and `epoch`.
+  The protocol loop checks compaction before each gateway request
+  (`protocol.rs:116`) and emits the event through the T1 event sink; no extra
+  gateway request is made.
+- Post-compaction steady state (advisory 1): `CompactionController::maybe_compact`
+  (`compaction.rs:277`) requires both `estimated_tokens > threshold` and a
+  history length greater than the length recorded at the last compaction. After
+  a compaction it proceeds directly to the gateway request; another compaction
+  can only fire after at least one new message is appended. Epochs are
+  monotone and no compaction loop without progress is possible.
+
+### Compaction boundary and behavior tests
+
+All committed in `crates/mambo-agent/tests/compaction.rs`:
+
+- `token_estimator_matches_ceil_bytes_and_message_overhead` (`:91`) – formula
+  at 0/1/2/3/4 bytes, message overhead, canonical message bytes.
+- `compaction_trigger_is_strictly_above_the_75_percent_boundary` (`:132`) –
+  `75_000` false / `75_001` true at `max_context_tokens = 100_000`, integer
+  floor case (`101` → `75`), custom percentage, clamp to 100.
+- `ledger_records_structured_envelopes_and_redacts_secrets` (`:156`) –
+  structured `ToolResultEnvelope` recording, plain-content envelope wrapping,
+  and redaction of secrets out of ledger entries and pinned state.
+- `pinned_state_block_is_deterministic_sorted_and_bounded` (`:214`) – identical
+  snapshot yields identical block/render, sorted dedup modified files, failed
+  edits excluded, recent-command limit/order, truncation marker, fixed field
+  set with no summary field.
+- `compaction_preserves_prefix_and_recent_turns_and_emits_accurate_epoch`
+  (`:334`) – system prompt/task brief/prefix bytes preserved, last two turns
+  verbatim, older turns dropped, epoch increment, accurate token accounting and
+  `Event::Compaction` payload.
+- `compaction_drops_to_one_recent_turn_when_still_above_threshold` (`:436`) –
+  adaptive drop down to the minimum of one recent turn.
+- `compaction_with_no_assistant_turns_keeps_zero_turns` (`:476`) – `kept_turns`
+  is `0` only when no assistant turn exists.
+- `post_compaction_growth_guard_allows_one_compaction_per_growth_step` (`:497`)
+  – post-compaction estimate above threshold does not loop without growth;
+  growth permits the next compaction with a higher epoch.
+- `protocol_loop_compacts_without_a_gateway_request_and_emits_accurate_event`
+  (`:719`) – end-to-end loop: four gateway requests only, exact compaction
+  event `turn`/`epoch`/`before_tokens`/`after_tokens`/`kept_turns`, outbound
+  request after compaction carries system prompt, task brief, pinned block, and
+  only the kept turns; every tool call recorded in the session ledger.
+- `protocol_loop_honors_the_growth_guard_across_turns` (`:840`) – one
+  compaction per growth step across turns, monotone epochs `1` then `2`, no
+  adjacent compaction events, and one gateway request per turn.

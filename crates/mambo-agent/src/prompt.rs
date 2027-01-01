@@ -139,6 +139,7 @@ pub struct PromptPrefix {
     tools: Vec<ChatTool>,
     task_instructions: String,
     history: Vec<Message>,
+    epoch: u64,
 }
 
 impl PromptPrefix {
@@ -154,6 +155,7 @@ impl PromptPrefix {
             tools,
             task_instructions: task_instructions.into(),
             history: Vec::new(),
+            epoch: 0,
         }
     }
 
@@ -163,6 +165,56 @@ impl PromptPrefix {
     /// by construction: this method only pushes a new tail element.
     pub fn append_message(&mut self, message: Message) {
         self.history.push(message);
+    }
+
+    /// The constant system prompt section.
+    #[must_use]
+    pub fn system_prompt(&self) -> &str {
+        &self.system
+    }
+
+    /// The constant task-instructions section.
+    #[must_use]
+    pub fn task_instructions(&self) -> &str {
+        &self.task_instructions
+    }
+
+    /// The history entries currently appended to this prefix.
+    #[must_use]
+    pub fn history(&self) -> &[Message] {
+        &self.history
+    }
+
+    /// The current cache epoch, starting at `0`.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The outbound wire-order messages: system prompt, task instructions,
+    /// then the appended history.
+    #[must_use]
+    pub fn messages(&self) -> Vec<Message> {
+        let mut messages = Vec::with_capacity(self.history.len() + 2);
+        messages.push(Message::System {
+            content: self.system.clone(),
+        });
+        messages.push(Message::User {
+            content: self.task_instructions.clone(),
+        });
+        messages.extend(self.history.iter().cloned());
+        messages
+    }
+
+    /// Replace the history with a deterministic compaction rewrite and open
+    /// the next cache epoch, returning the new epoch.
+    ///
+    /// This is the one deliberate non-append rewrite boundary: outside it the
+    /// history is append-only, and every compaction opens a fresh cache epoch.
+    pub fn open_new_cache_epoch(&mut self, history: Vec<Message>) -> u64 {
+        self.history = history;
+        self.epoch = self.epoch.saturating_add(1);
+        self.epoch
     }
 
     /// Canonical bytes of the constant prefix: system prompt, tool schemas,
