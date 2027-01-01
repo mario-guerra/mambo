@@ -73,7 +73,7 @@ echo "==> building ${BUILD_TAG} from Dockerfile.sandbox"
 # build fails on a repo-pin/image toolchain skew (gap #41) instead of
 # every runtime deterministic test stage.
 cp "${ROOT}/crates/rust-toolchain.toml" "${SCRIPT_DIR}/rust-toolchain.toml"
-trap 'rm -rf "${SCRIPT_DIR}/rust-toolchain.toml" "${SCRIPT_DIR}/dep-skeleton"; cleanup' EXIT
+trap 'rm -rf "${SCRIPT_DIR}/rust-toolchain.toml" "${SCRIPT_DIR}/dep-skeleton" "${SCRIPT_DIR}/mambo-agent-src"; cleanup' EXIT
 
 # Stage the pre-baked dependency-layer inputs (SALSA-3-29, gap #45): the
 # workspace lockfile plus a manifest skeleton — root crates/Cargo.toml and
@@ -130,6 +130,35 @@ while IFS= read -r member; do
     } >> "${SKELETON_DIR}/workspace-members.txt"
 done < <(awk '/^members = \[/{flag=1;next} flag && /^\]/{exit} flag {gsub(/[",[:space:]]/,""); if ($0 != "") print}' "${ROOT}/crates/Cargo.toml")
 sort -u -o "${SKELETON_DIR}/workspace-members.txt" "${SKELETON_DIR}/workspace-members.txt"
+
+# Stage the Cargo workspace closure for mambo-agent (MAMBO-40175-04) into the
+# build context so the multi-stage Dockerfile can build the binary offline.
+# The committed crates/Cargo.lock pins every workspace member, so a --locked
+# build needs the full workspace manifest skeleton (all member Cargo.tomls
+# plus stub target files); only mambo-agent carries real sources. Reuse the
+# skeleton staged above, replace mambo-agent's stub tree with its real crate
+# sources, and drop the dep-bake bookkeeping file. target/, .git/, and
+# credential files are never staged. Recreated from scratch on every run, so
+# repeated builds are idempotent.
+MAMBO_AGENT_SRC="${SCRIPT_DIR}/mambo-agent-src"
+rm -rf "${MAMBO_AGENT_SRC}"
+mkdir -p "${MAMBO_AGENT_SRC}/crates"
+cp -a "${SKELETON_DIR}/." "${MAMBO_AGENT_SRC}/crates/"
+rm -f "${MAMBO_AGENT_SRC}/crates/workspace-members.txt"
+rm -rf "${MAMBO_AGENT_SRC}/crates/mambo-agent"
+mkdir -p "${MAMBO_AGENT_SRC}/crates/mambo-agent"
+tar -C "${ROOT}/crates/mambo-agent" \
+    --exclude='target' --exclude='.git' \
+    --exclude='.env' --exclude='.env.*' \
+    --exclude='.netrc' --exclude='credentials' --exclude='credentials.*' \
+    --exclude='*.pem' --exclude='*.key' \
+    --exclude='id_rsa*' --exclude='id_ed25519*' \
+    -cf - . | tar -C "${MAMBO_AGENT_SRC}/crates/mambo-agent" -xf -
+[[ -f "${MAMBO_AGENT_SRC}/crates/mambo-agent/Cargo.toml" ]] || {
+    echo "FATAL: failed to stage crates/mambo-agent into the build context" >&2
+    exit 1
+}
+echo "==> staged mambo-agent workspace closure in ${MAMBO_AGENT_SRC}"
 
 # Print the staged lockfile revision so the operator can audit which
 # Cargo.lock a given image digest carries (SALSA-3-29 §2).

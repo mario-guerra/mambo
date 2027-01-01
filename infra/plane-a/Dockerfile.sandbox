@@ -17,7 +17,7 @@
 #
 # No `latest` tags, no unpinned installers, no package-manager network
 # fetches.
-FROM docker.io/library/rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+FROM docker.io/library/rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS sandbox-base
 
 ARG TARGETARCH
 ARG CODEX_RELEASE=rust-v0.171.0
@@ -385,3 +385,27 @@ WORKDIR /workspace
 # the sandbox crate bounds its lifetime with a wall-time timeout and kills
 # it on expiry. Nothing persistent runs here.
 CMD ["sleep", "infinity"]
+
+# Multi-stage mambo-agent build (MAMBO-40175-04). The base stage above
+# already carries the prebaked dependency layer (SALSA-3-29) under
+# CARGO_TARGET_DIR, so the builder stage reuses it and only compiles the
+# staged mambo-agent workspace closure offline. build.sh stages that
+# closure (crates/Cargo.toml, crates/Cargo.lock, and the real
+# crates/mambo-agent sources plus workspace member manifest stubs) into
+# this build context before `docker build`.
+FROM sandbox-base AS mambo-agent-build
+USER root
+COPY mambo-agent-src /tmp/mambo-agent-src
+RUN set -eux; \
+    cd /tmp/mambo-agent-src/crates; \
+    cargo build --locked --offline -p mambo-agent; \
+    install -m 0755 "${CARGO_TARGET_DIR}/debug/mambo-agent" /tmp/mambo-agent; \
+    /tmp/mambo-agent --version
+
+# Final runtime image: the existing sandbox base plus the freshly built
+# mambo-agent executable, installed alongside claude and codex. The
+# prebaked dependency layer, toolchains, and both existing agent runtimes
+# come from sandbox-base unchanged.
+FROM sandbox-base
+COPY --from=mambo-agent-build /tmp/mambo-agent /usr/local/bin/mambo-agent
+RUN /usr/local/bin/mambo-agent --version
