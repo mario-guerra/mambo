@@ -64,6 +64,13 @@ repository's own conventions, prioritizing:\n\
    are checked for enabled state but never clicked to verify the\n\
    resulting state transition), or omitting the server runtime bootstrap\n\
    are blocking defects.\n\
+   For frontend/UI changes, emitting HTML/JS CSS classes that have no\n\
+   matching selector in the stylesheet, using inline `.style.*` layout\n\
+   hacks to paper over missing CSS rules, leaving dead legacy HTML mounts\n\
+   or CSS rules behind when replacing a UI, ignoring a committed reference\n\
+   prototype cited by the ticket, or verifying a UI solely via source-text\n\
+   substring greps (`assert!(js.contains(...))`) without CSS-to-DOM class\n\
+   coverage and behavioral assertions are blocking defects.\n\
 5. **Locked-file compliance.** If `.lockedfiles` exists at the repository\n\
    root, any change to a matching path is a blocking defect.\n\
 Every judgement cites concrete evidence: file, location, and why.\n";

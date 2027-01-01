@@ -1577,3 +1577,58 @@ no tool-repetition circuit breaker.
 **Enterprise lesson:** a 10,000-turn budget on a read-only review stage is not
 generosity — it is an uncapped burn rate when an open-weight model enters a
 tool-call loop.
+
+## Gap #131 — Horizontal UI slicing and gitignored prototypes cause massive visual drift (2027-01-01)
+
+**Status:** Resolved in `crates/orchestration/src/{workflow,decomposition}.rs` and `crates/stage-runner/src/adapters.rs`; rebuild scoped in `MAMBO-E-07`.
+
+**Observed:** During `MAMBO-E-05` (`MAMBO-8163-03`), the operator-approved
+prototype lived in gitignored `.tmp/dashboard-v2-prototype.html` (invisible to
+planning/execution sandboxes), horizontal slicing put `workbench.css` in Slice 1
+before JS modules existed (leaving **78 of 125** emitted JS classes with zero
+CSS rules), legacy v1 tests froze dead v1 HTML mounts, and Slice 4 validated the
+UI with substring `assert!(js.contains(...))` greps.
+
+**Fix:**
+- Committed the ratified prototype to `docs/design/dashboard-v2-prototype.html`.
+- Added **UI vertical slicing & prototype fidelity** rules to
+  `tickets_grammar_instruction` (`workflow.rs`) and `DECOMPOSITION OUTPUT CONTRACT`
+  (`decomposition.rs`) so CSS is never sliced apart from the DOM/JS that consumes it.
+- Upgraded `CONFORMANCE_RUBRIC` (`crates/stage-runner/src/adapters.rs`) so
+  unstyled classes, inline `.style.*` workarounds, dead legacy mounts/CSS, and
+  substring-grep-only UI tests are blocking review defects.
+
+**Enterprise lesson:** never slice CSS horizontally away from DOM emitters, never
+leave an approved UI reference in `.tmp/`, and never accept substring greps as
+UI fidelity proof.
+
+## Gap #132 — Concurrent `publish_execution` ref-lock race on program slices (2027-01-01)
+
+**Status:** Resolved in `crates/orchestration/src/engine.rs` and `crates/orchestration/src/program_dispatch/driver.rs`.
+
+**Observed:** After `MAMBO-4757-01` enabled standalone autonomous delivery in
+`engine.rs`, program-owned execution slices converged and triggered BOTH
+`auto_merge_after_execution` (`engine.rs:698`) AND the program dispatch sweep's
+`deliver_publication` (`program_dispatch/driver.rs:623`) concurrently without
+sharing `engine_merge_gate()`, causing `cannot lock ref 'refs/heads/mambo/<id>':
+reference already exists` or `publication_records_pkey` collisions across
+`6e94db7d`, `5983499b`, `9f501ac0`, and `bd3c3651`.
+
+**Fix:** Acquired `engine_merge_gate().await` around `delivery::publish_execution`
+in both `engine.rs` and `program_dispatch/driver.rs` so the second caller waits
+and idempotently adopts the first caller's recorded publication (`reused: true`).
+
+## Gap #133 — `merge-bars.v1.toml` `T1` `path-agreement` asymmetry parks every pure-test slice (2027-01-01)
+
+**Status:** Resolved in `config/merge-bars.v1.toml`.
+
+**Observed:** `[bars.execution-loop.T2]` omitted `"path-agreement"` because
+tickets declare `T0` (from their `.md` intake path) while code lands in `T2`,
+but `[bars.execution-loop.T1]` kept `"path-agreement"`. As a result, higher-risk
+production-code slices (`T2`) auto-merged hands-off while lower-risk pure-test
+slices (`26ba0af7`, `948fd4d0`) structurally tripped `T0 -> T1` and parked for
+human approval.
+
+**Fix:** Removed `"path-agreement"` from `[bars.execution-loop.T1]` to match
+`T2`, keeping all test, budget, chain, and publication predicates enforced and
+keeping `T3` hard-pinned mandatory in code.

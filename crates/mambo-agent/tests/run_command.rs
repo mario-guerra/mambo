@@ -482,6 +482,7 @@ fn run_command_timeout_kills_and_reaps_the_child_process() {
         .trim()
         .parse()
         .expect("child pid integer");
+    assert!(pid > 0, "child pid must be positive");
     #[cfg(target_os = "linux")]
     {
         let proc_path = format!("/proc/{pid}");

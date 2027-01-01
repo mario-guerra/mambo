@@ -695,6 +695,7 @@ async fn auto_merge_after_execution(
         autonomous_delivery_transition(
             publication_needed,
             move || async move {
+                let _gate = engine_merge_gate().await;
                 delivery::publish_execution(&publish_pool, &publish_root, &publish_path, request_id)
                     .await
                     .map(|_| ())

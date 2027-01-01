@@ -620,7 +620,11 @@ async fn deliver_publication(
     planning_request_id: Uuid,
     execution: Uuid,
 ) -> String {
-    match delivery::publish_execution(pool, repository_root, publish_repository, execution).await {
+    let publish_result = {
+        let _gate = crate::engine::engine_merge_gate().await;
+        delivery::publish_execution(pool, repository_root, publish_repository, execution).await
+    };
+    match publish_result {
         Ok(published) if published.reused => format!(
             "adopted the existing publication of execution {execution} on {} (head {})",
             published.branch, published.head_sha

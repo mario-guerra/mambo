@@ -68,13 +68,17 @@ required = [
 
 [bars.execution-loop.T1]
 # Tests, dev tooling, dependency manifests.
+#
+# `path-agreement` is omitted from T1 for the same reason as T2: member plans
+# are submitted by their `.md` ticket path (T0) while pure-test slices land in
+# T1 paths, which otherwise structurally trips T0->T1 and parks every test-only
+# slice for human approval while higher-risk T2 code slices auto-merge.
 autonomy = "sampled"
 required = [
     "terminal-outcome-accepted",
     "result-tree-bound",
     "chain-verified",
     "publication-digest-agreement",
-    "path-agreement",
     "no-policy-exceptions",
     "test-stage-pass",
     "budget-compliance",

@@ -317,6 +317,15 @@ pub fn decomposition_instruction(
          distinct layers (e.g., orchestration producer changes, dashboard backend \
          API, and dashboard frontend assets MUST be separate DAG tickets with \
          explicit dependency edges rather than one oversized ticket).\n\
+         - UI VERTICAL SLICING & PROTOTYPE FIDELITY: for frontend/UI tickets, \
+         NEVER isolate stylesheets (`*.css`) into a separate ticket or slice from \
+         the HTML/JS/TS modules that emit their CSS classes; slice vertically by \
+         surface so every ticket that creates or updates DOM markup also owns its \
+         corresponding stylesheet rules and CSS-to-DOM coverage tests. Whenever an \
+         epic names a committed reference prototype (e.g., `docs/design/*.html`), \
+         every UI ticket MUST cite that exact repo path as the authoritative visual \
+         and structural spec so builders port its design tokens, class structure, \
+         and layout geometry verbatim instead of reconstructing from prose.\n\
          - CONTRACT-FIRST FAN-OUT: whenever the program DAG fans out into two or \
          more parallel lanes, their common upstream foundation ticket MUST commit \
          every cross-lane type, closed enum, API request/response envelope, error \
