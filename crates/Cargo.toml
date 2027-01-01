@@ -22,6 +22,7 @@ members = [
     "runs",
     "run-state",
     "dashboard",
+    "mambo-agent",
     "mambo-cli",
     "sandbox",
 ]
