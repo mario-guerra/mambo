@@ -480,7 +480,7 @@ fn clean_session_sends_lease_headers_and_emits_one_completed_session_end() {
     assert_eq!(events[1]["tool_call_ids"], json!(["call_1"]));
     assert_eq!(events[2]["call_id"], "call_1");
     assert_eq!(events[3]["call_id"], "call_1");
-    assert_eq!(events[3]["ok"], false);
+    assert_eq!(events[3]["ok"], true);
     assert_eq!(events[4]["text"], "all done");
     assert_eq!(events[5]["turn"], 2);
     assert_eq!(events[5]["usage"]["total_tokens"], 15);
@@ -515,7 +515,9 @@ fn clean_session_sends_lease_headers_and_emits_one_completed_session_end() {
     assert!(
         messages[3]["content"]
             .as_str()
-            .is_some_and(|content| content.contains("tool_error"))
+            .is_some_and(|content| content.contains("src/lib.rs: lines")),
+        "workspace read_file content should be forwarded to the model: {:?}",
+        messages[3]["content"]
     );
 }
 
