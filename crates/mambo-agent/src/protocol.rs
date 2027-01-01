@@ -10,11 +10,13 @@
 
 use serde_json::Value;
 
+use crate::compaction::{CompactionController, CompactionTrigger};
 use crate::config::AgentConfig;
 use crate::doom_loop::{ABORT_THRESHOLD, DoomDecision, DoomLoopGuard};
 use crate::error::{AgentError, AgentErrorCode};
 use crate::events::{Event, EventSink};
 use crate::gateway::{FunctionCall, GatewayClient, ToolCall};
+use crate::ledger::{ToolLedger, ToolLedgerEntry};
 use crate::prompt::{Message, PromptPrefix};
 use crate::redaction::Redactor;
 use crate::tools::ToolDispatcher;
@@ -52,6 +54,8 @@ pub struct ProtocolLoop<T: ToolDispatcher, S: EventSink> {
     sink: S,
     redactor: Redactor,
     last_usage: Option<Value>,
+    ledger: ToolLedger,
+    compactor: CompactionController,
 }
 
 impl<T: ToolDispatcher, S: EventSink> ProtocolLoop<T, S> {
@@ -66,6 +70,7 @@ impl<T: ToolDispatcher, S: EventSink> ProtocolLoop<T, S> {
         sink: S,
     ) -> Self {
         let redactor = Redactor::new(&config.lease_token);
+        let compactor = CompactionController::new(CompactionTrigger::from_config(&config));
         Self {
             config,
             gateway,
@@ -75,7 +80,21 @@ impl<T: ToolDispatcher, S: EventSink> ProtocolLoop<T, S> {
             sink,
             redactor,
             last_usage: None,
+            ledger: ToolLedger::new(),
+            compactor,
         }
+    }
+
+    /// The live prompt prefix and its current cache epoch.
+    #[must_use]
+    pub fn prefix(&self) -> &PromptPrefix {
+        &self.prefix
+    }
+
+    /// The per-session tool ledger recorded so far.
+    #[must_use]
+    pub fn ledger(&self) -> &ToolLedger {
+        &self.ledger
     }
 
     /// Drive the turn cycle until clean completion or a terminal error.
@@ -93,6 +112,15 @@ impl<T: ToolDispatcher, S: EventSink> ProtocolLoop<T, S> {
         let mut turn = 0u32;
         loop {
             turn = turn.saturating_add(1);
+            let last_statement = last_assistant_statement(&self.prefix);
+            if let Some(outcome) = self.compactor.maybe_compact(
+                &mut self.prefix,
+                &self.ledger,
+                last_statement.as_deref(),
+            ) {
+                let event = outcome.event(turn);
+                self.emit(event)?;
+            }
             let request = self.prefix.to_request(self.config.model.clone());
             let response = match self.gateway.post_chat(&request).await {
                 Ok(response) => response,
@@ -191,6 +219,14 @@ impl<T: ToolDispatcher, S: EventSink> ProtocolLoop<T, S> {
                     truncated: payload.truncated,
                     preview: bounded_preview(&result_content, EVENT_PREVIEW_BYTES),
                 })?;
+                let redacted_call = self.redact_tool_call(call);
+                let ledger_entry = ToolLedgerEntry::from_payload(
+                    &redacted_call.function.name,
+                    &redacted_call.function.arguments,
+                    &payload,
+                )
+                .redacted(&self.redactor);
+                self.ledger.append(ledger_entry);
                 self.prefix.append_message(Message::Tool {
                     content: result_content,
                     tool_call_id: self.redactor.redact(&call.id),
@@ -239,6 +275,18 @@ impl<T: ToolDispatcher, S: EventSink> ProtocolLoop<T, S> {
             },
         }
     }
+}
+
+/// Most recent non-empty assistant statement in the current history.
+fn last_assistant_statement(prefix: &PromptPrefix) -> Option<String> {
+    prefix
+        .history()
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::Assistant { content, .. } if !content.is_empty() => Some(content.clone()),
+            _ => None,
+        })
 }
 
 /// Bound `text` to at most `max_bytes` bytes without splitting a UTF-8 code
