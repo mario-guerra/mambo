@@ -77,6 +77,7 @@ pub enum Harness {
     #[default]
     Codex,
     Claude,
+    MamboAgent,
 }
 
 impl Harness {
@@ -86,17 +87,19 @@ impl Harness {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::MamboAgent => "mambo-agent",
         }
     }
 
-    /// Parses a configured harness id, fail closed: anything but the two
-    /// known identifiers is refused.
+    /// Parses a configured harness id, fail closed: anything but the known
+    /// identifiers is refused.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "codex" => Ok(Self::Codex),
             "claude" => Ok(Self::Claude),
+            "mambo-agent" => Ok(Self::MamboAgent),
             other => Err(format!(
-                "unknown harness {other:?}: expected \"codex\" or \"claude\""
+                "unknown harness {other:?}: expected \"codex\", \"claude\", or \"mambo-agent\""
             )),
         }
     }
@@ -279,6 +282,126 @@ pub fn claude_exec_argv(
     argv.push("--".to_owned());
     argv.push(instructions.to_owned());
     argv
+}
+
+/// Environment variable carrying the gateway base URL to `mambo-agent`.
+pub const MAMBO_AGENT_GATEWAY_BASE_URL_ENV: &str = "MAMBO_GATEWAY_BASE_URL";
+
+/// Environment variable carrying the pinned route model to `mambo-agent`.
+pub const MAMBO_AGENT_MODEL_ENV: &str = "MAMBO_MODEL";
+
+/// Verified T1 `mambo-agent` runtime default: turn ceiling.
+pub const MAMBO_AGENT_DEFAULT_MAX_TURNS: u64 = 120;
+/// Verified T1 `mambo-agent` runtime default: tool-result byte cap.
+pub const MAMBO_AGENT_DEFAULT_MAX_TOOL_OUTPUT_BYTES: u64 = 16_384;
+/// Verified T1 `mambo-agent` runtime default: compaction trigger percentage.
+pub const MAMBO_AGENT_DEFAULT_COMPACTION_THRESHOLD_PCT: u64 = 75;
+/// Verified T1 `mambo-agent` runtime default: per-command timeout in seconds.
+pub const MAMBO_AGENT_DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 300;
+/// Verified T1 `mambo-agent` runtime default: gateway request timeout in seconds.
+pub const MAMBO_AGENT_DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 120;
+
+/// Verified per-model `max_context_tokens` values: the two named open-weight
+/// models share the 128k window; every other model falls back to 100k.
+pub const MAMBO_AGENT_KNOWN_MODEL_MAX_CONTEXT_TOKENS: u64 = 128_000;
+/// Fallback `max_context_tokens` for models without an explicit window.
+pub const MAMBO_AGENT_DEFAULT_MAX_CONTEXT_TOKENS: u64 = 100_000;
+
+/// The explicit environment for a `mambo-agent` stage: the full C1 env
+/// contract and nothing else. The lease token travels ONLY here; it never
+/// appears in argv, configuration, logs, or events.
+///
+/// The lease base URL carries the Codex-shaped `/v1` suffix, while
+/// `mambo-agent` appends `/v1/chat/completions` itself, so the suffix comes
+/// off exactly as it does for the Claude adapter.
+#[must_use]
+pub fn mambo_agent_facade_environment(
+    base_url: &str,
+    token: &str,
+    identity: &StageIdentityValues,
+    pinned_model: &str,
+) -> BTreeMap<OsString, OsString> {
+    let trimmed = base_url.trim_end_matches('/');
+    let origin = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    BTreeMap::from([
+        (
+            OsString::from(MAMBO_AGENT_GATEWAY_BASE_URL_ENV),
+            OsString::from(origin),
+        ),
+        (
+            OsString::from(wire_profile::TOKEN_ENV),
+            OsString::from(token),
+        ),
+        (
+            OsString::from(MAMBO_AGENT_MODEL_ENV),
+            OsString::from(pinned_model),
+        ),
+        (
+            OsString::from(wire_profile::REQUEST_ID_ENV),
+            OsString::from(identity.request_id.as_str()),
+        ),
+        (
+            OsString::from(wire_profile::STAGE_ID_ENV),
+            OsString::from(identity.stage_id.as_str()),
+        ),
+        (
+            OsString::from(wire_profile::STAGE_NAME_ENV),
+            OsString::from(identity.stage_name.as_str()),
+        ),
+    ])
+}
+
+/// Shell-free `docker exec` argv invoking `mambo-agent` inside the stage
+/// container. The verified T1 CLI surface is wired explicitly: `--workspace`,
+/// `--max-turns`, `--max-context-tokens`, the runtime-default caps/timeouts,
+/// and the inline `--instructions=<TEXT>` single-element transport (safe for
+/// instructions beginning with `-`, never interpreted by a shell). Takes no
+/// token parameter: credentials travel only through
+/// [`mambo_agent_facade_environment`].
+#[must_use]
+pub fn mambo_agent_exec_argv(
+    container_name: &str,
+    max_turns: Option<u64>,
+    max_context_tokens: u64,
+    instructions: &str,
+) -> Vec<String> {
+    let max_turns = max_turns
+        .filter(|turns| *turns > 0)
+        .unwrap_or(MAMBO_AGENT_DEFAULT_MAX_TURNS);
+    vec![
+        "docker".to_owned(),
+        "exec".to_owned(),
+        "-w".to_owned(),
+        CONTAINER_WORKSPACE.to_owned(),
+        container_name.to_owned(),
+        "mambo-agent".to_owned(),
+        "--workspace".to_owned(),
+        CONTAINER_WORKSPACE.to_owned(),
+        "--max-turns".to_owned(),
+        max_turns.to_string(),
+        "--max-context-tokens".to_owned(),
+        max_context_tokens.to_string(),
+        "--max-tool-output-bytes".to_owned(),
+        MAMBO_AGENT_DEFAULT_MAX_TOOL_OUTPUT_BYTES.to_string(),
+        "--compaction-threshold-pct".to_owned(),
+        MAMBO_AGENT_DEFAULT_COMPACTION_THRESHOLD_PCT.to_string(),
+        "--command-timeout-seconds".to_owned(),
+        MAMBO_AGENT_DEFAULT_COMMAND_TIMEOUT_SECONDS.to_string(),
+        "--request-timeout-seconds".to_owned(),
+        MAMBO_AGENT_DEFAULT_REQUEST_TIMEOUT_SECONDS.to_string(),
+        format!("--instructions={instructions}"),
+    ]
+}
+
+/// The verified per-model `max_context_tokens` lookup for `mambo-agent`.
+#[must_use]
+pub fn mambo_agent_max_context_tokens(model: &str) -> u64 {
+    match model {
+        "deepseek/deepseek-v4.1-flash-1214" | "z-ai/glm-5.3-flash" => {
+            MAMBO_AGENT_KNOWN_MODEL_MAX_CONTEXT_TOKENS
+        }
+        _ => MAMBO_AGENT_DEFAULT_MAX_CONTEXT_TOKENS,
+    }
 }
 
 /// Deterministic instruction assembly: verified skill text, stage identity,
@@ -1257,6 +1380,162 @@ mod tests {
         for bad in ["", "Claude", "codex ", "gemini"] {
             assert!(Harness::parse(bad).is_err(), "accepted {bad:?}");
         }
+    }
+
+    #[test]
+    fn mambo_agent_harness_round_trips_its_wire_id() {
+        assert_eq!(Harness::MamboAgent.id(), "mambo-agent");
+        assert_eq!(Harness::parse("mambo-agent").unwrap(), Harness::MamboAgent);
+        for harness in [Harness::Codex, Harness::Claude, Harness::MamboAgent] {
+            assert_eq!(Harness::parse(harness.id()).unwrap(), harness);
+        }
+        assert_eq!(Harness::default(), Harness::Codex);
+        assert!(Harness::parse("mambo_agent").is_err());
+    }
+
+    #[test]
+    fn mambo_agent_environment_is_the_exact_contract_and_token_stays_in_env() {
+        let identity = StageIdentityValues {
+            request_id: "r1".to_owned(),
+            stage_id: "s1".to_owned(),
+            stage_name: "code".to_owned(),
+        };
+        let env = mambo_agent_facade_environment(
+            "http://host.docker.internal:43117/v1",
+            "secret-token-value",
+            &identity,
+            "deepseek/deepseek-v4.1-flash-1214",
+        );
+        let expected = BTreeMap::from([
+            (
+                OsString::from("MAMBO_GATEWAY_BASE_URL"),
+                OsString::from("http://host.docker.internal:43117"),
+            ),
+            (
+                OsString::from("MAMBO_STAGE_TOKEN"),
+                OsString::from("secret-token-value"),
+            ),
+            (
+                OsString::from("MAMBO_MODEL"),
+                OsString::from("deepseek/deepseek-v4.1-flash-1214"),
+            ),
+            (OsString::from("MAMBO_REQUEST_ID"), OsString::from("r1")),
+            (OsString::from("MAMBO_STAGE_ID"), OsString::from("s1")),
+            (OsString::from("MAMBO_STAGE_NAME"), OsString::from("code")),
+        ]);
+        assert_eq!(
+            env, expected,
+            "the env map is the full C1 contract and nothing else"
+        );
+        assert_eq!(
+            env.values()
+                .filter(|value| *value == &OsString::from("secret-token-value"))
+                .count(),
+            1,
+            "the lease token value appears exactly once, in env"
+        );
+
+        let argv =
+            mambo_agent_exec_argv("mambo-plane-a-r1-s1", Some(40), 128_000, "---\ndo the work");
+        assert!(
+            argv.iter().all(|arg| !arg.contains("secret-token-value")),
+            "the lease token value must not appear in argv: {argv:?}"
+        );
+        assert!(
+            argv.iter()
+                .all(|arg| !arg.contains("Bearer") && !arg.contains("token=")),
+            "no credential materialization in argv: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn mambo_agent_argv_is_shell_free_and_wires_the_verified_t1_surface() {
+        let instructions = "---\nname: demo\n---\nline one\nline two";
+        let argv = mambo_agent_exec_argv("mambo-plane-a-r1-s1", Some(40), 128_000, instructions);
+        assert_eq!(
+            &argv[..6],
+            &[
+                "docker".to_owned(),
+                "exec".to_owned(),
+                "-w".to_owned(),
+                "/workspace".to_owned(),
+                "mambo-plane-a-r1-s1".to_owned(),
+                "mambo-agent".to_owned(),
+            ]
+        );
+        let value_after = |flag: &str| {
+            let index = argv
+                .iter()
+                .position(|arg| arg == flag)
+                .unwrap_or_else(|| panic!("missing {flag}"));
+            argv[index + 1].as_str()
+        };
+        assert_eq!(value_after("--workspace"), "/workspace");
+        assert_eq!(value_after("--max-turns"), "40");
+        assert_eq!(value_after("--max-context-tokens"), "128000");
+        assert_eq!(value_after("--max-tool-output-bytes"), "16384");
+        assert_eq!(value_after("--compaction-threshold-pct"), "75");
+        assert_eq!(value_after("--command-timeout-seconds"), "300");
+        assert_eq!(value_after("--request-timeout-seconds"), "120");
+        assert_eq!(
+            argv.last().unwrap(),
+            &format!("--instructions={instructions}"),
+            "instructions travel as one shell-free argv element"
+        );
+        for forbidden in ["sh", "bash", "/bin/sh", "-c"] {
+            assert!(
+                !argv.iter().any(|arg| arg == forbidden),
+                "argv must not carry a shell/metacharacter wrapper: {argv:?}"
+            );
+        }
+        assert!(argv.iter().all(|arg| !arg.contains("http")
+            && !arg.contains("Bearer")
+            && !arg.contains("token=")
+            && !arg.contains("secret-token-value")));
+
+        // Absent or zero turn budget falls back to the verified T1 default.
+        let defaulted = mambo_agent_exec_argv("c", None, 100_000, "x");
+        let turns_at = defaulted
+            .iter()
+            .position(|arg| arg == "--max-turns")
+            .unwrap();
+        assert_eq!(defaulted[turns_at + 1], "120");
+        let zero = mambo_agent_exec_argv("c", Some(0), 100_000, "x");
+        let zero_at = zero.iter().position(|arg| arg == "--max-turns").unwrap();
+        assert_eq!(zero[zero_at + 1], "120");
+    }
+
+    #[test]
+    fn mambo_agent_max_context_tokens_resolves_named_models_and_unknown_fallback() {
+        assert_eq!(
+            mambo_agent_max_context_tokens("deepseek/deepseek-v4.1-flash-1214"),
+            128_000
+        );
+        assert_eq!(
+            mambo_agent_max_context_tokens("z-ai/glm-5.3-flash"),
+            128_000
+        );
+        assert_eq!(mambo_agent_max_context_tokens("unknown/model"), 100_000);
+        for model in ["deepseek/deepseek-v4.1-flash-1214", "z-ai/glm-5.3-flash"] {
+            let argv =
+                mambo_agent_exec_argv("c", Some(120), mambo_agent_max_context_tokens(model), "x");
+            let at = argv
+                .iter()
+                .position(|arg| arg == "--max-context-tokens")
+                .unwrap();
+            assert_eq!(argv[at + 1], "128000", "model {model}");
+        }
+        let unknown = mambo_agent_exec_argv(
+            "c",
+            Some(120),
+            mambo_agent_max_context_tokens("unknown/model"),
+            "x",
+        );
+        let at = unknown
+            .iter()
+            .position(|arg| arg == "--max-context-tokens")
+            .unwrap();
+        assert_eq!(unknown[at + 1], "100000");
     }
 
     #[test]
