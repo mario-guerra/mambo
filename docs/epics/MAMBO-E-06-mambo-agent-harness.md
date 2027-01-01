@@ -1,6 +1,6 @@
 # MAMBO-E-06 — Lightweight Native Agent Harness (`mambo-agent`) Epic
 
-**Status: PROPOSED / NOT AUTHORIZED FOR DISPATCH**
+**Status: AUTHORIZED FOR DISPATCH** (authorized by operator `operator/mario-guerra` on 2026-12-31 after Dashboard v2 landed).
 
 ## Purpose
 
@@ -80,7 +80,7 @@ To keep every member ticket within a single execution container's turn and conte
 
 ## Dependency policy
 
-Reuse existing workspace Cargo dependencies (`tokio`, `reqwest`, `serde`, `serde_json`, `clap`, `tracing`, `regex`, `globset`, `ignore`) wherever possible. Zero proprietary third-party CLI binaries or Node/Python runtimes required by `mambo-agent`.
+Zero new external Cargo dependencies outside `crates/Cargo.lock` (the Plane A execution sandbox is offline). Reuse only crates already locked in `crates/Cargo.lock` (`tokio`, `reqwest`, `serde`, `serde_json`, `clap`, `tracing`, `regex`, `globset`, `ignore`). Zero proprietary third-party CLI binaries or Node/Python runtimes required by `mambo-agent`.
 
 ## Acceptance criteria and traceability
 
@@ -95,7 +95,7 @@ Reuse existing workspace Cargo dependencies (`tokio`, `reqwest`, `serde`, `serde
 
 - The total epic budget envelope is **$12 USD overall** (operator-stated: 4-ticket native harness epic budget), covering planning, execution, review, and verification.
 - Each member ticket carries a sub-envelope of at most **$4 USD** (operator-stated: bounded single-ticket execution ceiling).
-- Do NOT dispatch until explicitly authorized by the operator after Dashboard v2 lands.
+- **Acceptance & merge authority:** Governed by `config/merge-bars.v1.toml` and `config/identity.v1.toml` (`operator/mario-guerra` is the accountable human acceptance authority for final acceptance and any `HoldForHuman` or `T3` approval; `operator-agent/antigravity` governs Gate P PRD ratification, Gate D DAG ratification, and reversible escalations).
 
 ## Out of scope
 

@@ -1,6 +1,0 @@
-base = "374ec9c13a9381dbaa01d370e9a228af2e10492d"
-
-[[declarations]]
-path = "crates/dashboard/tests/fidelity.rs"
-categories = ["test-path"]
-justification = "Ticket MAMBO-8163-03-FIDELITY extends crates/dashboard/tests/fidelity.rs with the asset-route GET/200 and write-method rejection contract, the forbidden markup-sink source scan, and the workbench module mount/copy assertions; the test file is edited, not deleted or weakened."
