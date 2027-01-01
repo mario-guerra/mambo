@@ -1,0 +1,2795 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>MAMBO — Control Plane Workbench (v2 Interactive Prototype)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap" rel="stylesheet">
+  <style>
+    /* =========================================================================
+       MAMBO Control Plane Workbench v2 — Blue Note Cleanroom Motif
+       Brand tokens sourced directly from mambo.build (site/app/globals.css).
+       Semantic locks:
+         - Emerald (#10B981)   = verified / merged / passed ONLY
+         - Amber   (#F59E0B)   = active / running / attention / brand accent
+         - Vermilion (#E11D48) = refusals / escalations / blocked ONLY
+       90/10 rule: tilt ONLY the MAMBO brand stamp; zero tilt on data surfaces.
+       ========================================================================= */
+    :root {
+      color-scheme: dark;
+
+      --mambo-obsidian: #0C0E11;
+      --mambo-obsidian-deep: #07080A;
+      --mambo-slate: #13171E;
+      --mambo-slate-hi: #1A202A;
+      --mambo-steel: #262C36;
+      --mambo-steel-hi: #364050;
+
+      --mambo-cream: #F4F1EA;
+      --mambo-ink-secondary: #B8C0CC;
+      --mambo-muted: #8B949E;
+      --mambo-dim: #5E6773;
+
+      --mambo-amber: #F59E0B;
+      --mambo-amber-hi: #FFC224;
+      --mambo-amber-soft: rgba(245, 158, 11, 0.12);
+      --mambo-amber-border: rgba(245, 158, 11, 0.36);
+
+      --mambo-emerald: #10B981;
+      --mambo-emerald-soft: rgba(16, 185, 129, 0.12);
+      --mambo-emerald-border: rgba(16, 185, 129, 0.36);
+
+      --mambo-vermilion: #E11D48;
+      --mambo-vermilion-soft: rgba(225, 29, 72, 0.13);
+      --mambo-vermilion-border: rgba(225, 29, 72, 0.40);
+
+      --font-display: "Space Grotesk", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-body: "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 12px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { overflow-x: clip; }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background-color: var(--mambo-obsidian);
+      background-image:
+        linear-gradient(90deg, rgba(38, 44, 54, 0.10) 1px, transparent 1px),
+        linear-gradient(rgba(38, 44, 54, 0.10) 1px, transparent 1px);
+      background-size: 80px 80px;
+      color: var(--mambo-cream);
+      font-family: var(--font-body);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: clip;
+    }
+
+    body::after {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 90;
+      opacity: 0.025;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E");
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--mambo-amber);
+      outline-offset: 2px;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    code.inline-code {
+      font-family: var(--font-mono);
+      font-size: 0.88em;
+      background: var(--mambo-obsidian-deep);
+      border: 1px solid var(--mambo-steel);
+      padding: 0 5px;
+      border-radius: 4px;
+      color: var(--mambo-amber-hi);
+    }
+
+    /* ============ Prototype Banner (demo controls only) ============ */
+    .proto-bar {
+      background: var(--mambo-obsidian-deep);
+      border-bottom: 1px solid var(--mambo-steel);
+      padding: 6px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--mambo-muted);
+      flex-wrap: wrap;
+    }
+    .proto-bar strong { color: var(--mambo-amber); letter-spacing: 0.06em; text-transform: uppercase; }
+    .proto-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .proto-btn {
+      background: var(--mambo-slate);
+      color: var(--mambo-cream);
+      border: 1px solid var(--mambo-steel);
+      border-radius: 5px;
+      padding: 3px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .proto-btn:hover { border-color: var(--mambo-amber); }
+    .proto-btn[aria-pressed="true"] {
+      background: var(--mambo-amber-soft);
+      border-color: var(--mambo-amber-border);
+      color: var(--mambo-amber-hi);
+    }
+
+    /* ============ Top Navigation Bar ============ */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(12, 14, 17, 0.88);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--mambo-steel);
+    }
+    .topbar-inner {
+      max-width: 1160px;
+      margin: 0 auto;
+      height: 54px;
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+    .brand-stamp {
+      display: inline-flex;
+      align-items: center;
+      background: var(--mambo-amber);
+      color: var(--mambo-obsidian);
+      font-family: var(--font-display);
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: -0.02em;
+      padding: 4px 10px;
+      border-radius: 3px;
+      transform: rotate(-1.6deg);
+      border: none;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .crumb {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+      min-width: 0;
+    }
+    .crumb button {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--mambo-ink-secondary);
+      font: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .crumb button:hover { color: var(--mambo-amber); }
+    .crumb .sep { color: var(--mambo-dim); }
+    .crumb .current {
+      color: var(--mambo-cream);
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .topbar-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+      white-space: nowrap;
+    }
+    .topbar-meta strong { color: var(--mambo-cream); font-weight: 600; }
+    .topbar-meta .dot-sep { color: var(--mambo-dim); }
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--mambo-amber);
+      box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.65);
+      animation: pulse 2.2s infinite;
+      flex-shrink: 0;
+    }
+    .pulse-dot.idle {
+      background: var(--mambo-dim);
+      box-shadow: none;
+      animation: none;
+    }
+    @keyframes pulse {
+      0%   { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.6); }
+      70%  { box-shadow: 0 0 0 5px rgba(245, 158, 11, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+    }
+
+    .seg {
+      display: inline-flex;
+      background: var(--mambo-obsidian-deep);
+      border: 1px solid var(--mambo-steel);
+      border-radius: var(--radius-sm);
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg button {
+      background: transparent;
+      border: none;
+      color: var(--mambo-muted);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: color 120ms ease, background 120ms ease;
+    }
+    .seg button:hover { color: var(--mambo-cream); }
+    .seg button[aria-pressed="true"] {
+      background: var(--mambo-slate-hi);
+      color: var(--mambo-cream);
+      box-shadow: inset 0 0 0 1px var(--mambo-steel-hi);
+    }
+
+    /* ============ Main Shell ============ */
+    .shell {
+      max-width: 1160px;
+      margin: 0 auto;
+      padding: 28px 24px 48px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+
+    /* ============ Band 1: Action Required (Only Primary CTA on Page) ============ */
+    .band {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .band-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .band-title {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--mambo-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .band-title.urgent { color: #FB7185; }
+    .band-count {
+      font-size: 11px;
+      color: var(--mambo-dim);
+      font-weight: 500;
+    }
+
+    .action-card {
+      background: var(--mambo-slate);
+      border: 1px solid var(--mambo-steel);
+      border-left: 3px solid var(--mambo-vermilion);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+    .action-row {
+      padding: 16px 20px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 12px 24px;
+      align-items: center;
+      border-bottom: 1px solid rgba(38, 44, 54, 0.7);
+    }
+    .action-row:last-child { border-bottom: none; }
+    .action-id-line {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .action-id {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--mambo-cream);
+    }
+    .action-blocker {
+      font-size: 13px;
+      font-weight: 500;
+      color: #FDA4AF;
+    }
+    .action-age {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--mambo-dim);
+    }
+    .action-summary {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--mambo-muted);
+      max-width: 72ch;
+    }
+
+    /* ============ Band 2: Running Now (Calm, Clickable, Zero Loud Borders) ============ */
+    .running-card {
+      background: var(--mambo-slate);
+      border: 1px solid var(--mambo-steel);
+      border-left: 3px solid var(--mambo-amber);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+    .running-row {
+      width: 100%;
+      padding: 16px 20px;
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid rgba(38, 44, 54, 0.7);
+      text-align: left;
+      color: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: background 120ms ease;
+    }
+    .running-row:last-child { border-bottom: none; }
+    .running-row:hover { background: var(--mambo-slate-hi); }
+
+    .running-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .running-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .worker-id {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--mambo-cream);
+      white-space: nowrap;
+    }
+    .worker-slice {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+      white-space: nowrap;
+    }
+    .running-metrics {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      white-space: nowrap;
+    }
+    .running-metrics strong { color: var(--mambo-cream); font-weight: 600; }
+
+    .worker-summary {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--mambo-ink-secondary);
+      max-width: 78ch;
+    }
+
+    .running-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-top: 8px;
+      border-top: 1px solid rgba(38, 44, 54, 0.55);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+    .stage-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--mambo-dim);
+      white-space: nowrap;
+    }
+    .stage-inline .done { color: var(--mambo-emerald); }
+    .stage-inline .active { color: var(--mambo-amber-hi); font-weight: 600; }
+    .stage-inline .sep { color: var(--mambo-steel-hi); }
+
+    .activity-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--mambo-muted);
+      min-width: 0;
+      max-width: 560px;
+    }
+    .activity-inline .cmd {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .activity-inline .beat {
+      color: var(--mambo-dim);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .idle-line {
+      padding: 12px 16px;
+      border: 1px solid var(--mambo-steel);
+      border-radius: var(--radius-md);
+      background: rgba(19, 23, 30, 0.55);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .btn-row { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    /* ============ Buttons ============ */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      padding: 0 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--mambo-steel-hi);
+      background: var(--mambo-slate-hi);
+      color: var(--mambo-cream);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+    }
+    .btn:hover { border-color: var(--mambo-amber); color: var(--mambo-amber-hi); }
+    .btn.primary {
+      background: var(--mambo-amber);
+      border-color: var(--mambo-amber);
+      color: var(--mambo-obsidian);
+      font-weight: 700;
+    }
+    .btn.primary:hover { background: var(--mambo-amber-hi); border-color: var(--mambo-amber-hi); color: var(--mambo-obsidian); }
+    .btn.ghost { background: transparent; border-color: var(--mambo-steel); color: var(--mambo-ink-secondary); }
+    .btn.ghost:hover { border-color: var(--mambo-steel-hi); color: var(--mambo-cream); }
+
+    /* ============ Filter Bar (Inline with Recent Work Header) ============ */
+    .filter-tabs { display: inline-flex; align-items: center; gap: 2px; flex-wrap: wrap; }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      color: var(--mambo-muted);
+      border-radius: var(--radius-sm);
+      padding: 4px 10px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      cursor: pointer;
+      transition: color 120ms ease, background 120ms ease;
+    }
+    .tab-btn:hover { color: var(--mambo-cream); }
+    .tab-btn[aria-pressed="true"] {
+      background: var(--mambo-slate-hi);
+      color: var(--mambo-cream);
+    }
+
+    .search-box { position: relative; width: 220px; max-width: 100%; }
+    .search-box input {
+      width: 100%; height: 30px; padding: 0 28px 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--mambo-steel);
+      background: var(--mambo-obsidian-deep);
+      color: var(--mambo-cream);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+    .search-box input::placeholder { color: var(--mambo-dim); }
+    .search-kbd {
+      position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+      font-family: var(--font-mono); font-size: 10px; color: var(--mambo-dim);
+      border: 1px solid var(--mambo-steel); border-radius: 3px; padding: 0 4px; pointer-events: none;
+    }
+
+    /* ============ Queue Table (4 Scannable Columns, Zero Redundancy) ============ */
+    .queue-list {
+      background: var(--mambo-slate);
+      border: 1px solid var(--mambo-steel);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+    .queue-row {
+      display: grid;
+      grid-template-columns: 16px minmax(0, 1fr) 150px 100px 118px;
+      align-items: center;
+      gap: 16px;
+      padding: 14px 18px;
+      width: 100%;
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid rgba(38, 44, 54, 0.65);
+      text-align: left;
+      color: inherit;
+      cursor: pointer;
+      transition: background 110ms ease;
+    }
+    .queue-row:last-child { border-bottom: none; }
+    .queue-row:hover, .queue-row.selected { background: var(--mambo-slate-hi); }
+    .queue-row.selected { box-shadow: inset 2px 0 0 var(--mambo-amber); }
+
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; justify-self: center; }
+    .status-dot.merged    { background: var(--mambo-emerald); }
+    .status-dot.running   { background: var(--mambo-amber); }
+    .status-dot.escalated { background: var(--mambo-vermilion); }
+    .status-dot.paused    { background: var(--mambo-dim); }
+
+    .row-main { min-width: 0; }
+    .row-id-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+    .row-id { font-family: var(--font-mono); font-weight: 600; font-size: 13px; color: var(--mambo-cream); white-space: nowrap; }
+    .row-subtle { font-family: var(--font-mono); font-size: 11px; color: var(--mambo-dim); white-space: nowrap; }
+    .row-summary { margin: 3px 0 0; font-size: 13px; color: var(--mambo-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .row-progress { display: flex; flex-direction: column; gap: 5px; }
+    .prog-label { font-family: var(--font-mono); font-size: 11.5px; color: var(--mambo-ink-secondary); white-space: nowrap; }
+    .prog-bar { height: 3px; background: var(--mambo-obsidian-deep); border-radius: 999px; overflow: hidden; display: flex; gap: 2px; }
+    .prog-seg { height: 100%; border-radius: 999px; flex: 1; }
+    .prog-seg.ok  { background: var(--mambo-emerald); }
+    .prog-seg.run { background: var(--mambo-amber); }
+    .prog-seg.err { background: var(--mambo-vermilion); }
+
+    .status-text {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+      text-align: right;
+    }
+    .status-text.merged    { color: var(--mambo-emerald); }
+    .status-text.running   { color: var(--mambo-amber-hi); }
+    .status-text.escalated { color: #FDA4AF; }
+    .status-text.paused    { color: var(--mambo-muted); }
+
+    .row-meta-right {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+      text-align: right;
+      white-space: nowrap;
+    }
+    .row-meta-right strong { color: var(--mambo-cream); font-weight: 500; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .badge.merged    { color: var(--mambo-emerald); background: var(--mambo-emerald-soft); border-color: var(--mambo-emerald-border); }
+    .badge.running   { color: var(--mambo-amber-hi); background: var(--mambo-amber-soft); border-color: var(--mambo-amber-border); }
+    .badge.escalated { color: #FDA4AF; background: var(--mambo-vermilion-soft); border-color: var(--mambo-vermilion-border); }
+    .badge.paused    { color: var(--mambo-muted); background: rgba(139,148,158,0.1); border-color: var(--mambo-steel-hi); }
+
+    /* ============ Level 2: Program DAG View ============ */
+    .view-header {
+      background: var(--mambo-slate);
+      border: 1px solid var(--mambo-steel);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+    .view-header h1 {
+      margin: 0;
+      font-family: var(--font-display);
+      font-size: 22px;
+      letter-spacing: -0.02em;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .view-header .summary {
+      margin: 5px 0 0;
+      font-size: 13.5px;
+      color: var(--mambo-ink-secondary);
+      max-width: 78ch;
+    }
+    .meta-strip {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      margin-top: 12px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+      flex-wrap: wrap;
+    }
+    .meta-strip strong { color: var(--mambo-cream); }
+
+    .dag-card {
+      background: var(--mambo-obsidian-deep);
+      border: 1px solid var(--mambo-steel);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px 22px;
+      overflow-x: auto;
+    }
+    .dag-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--mambo-muted);
+    }
+
+    /* Pixel-locked DAG canvas so SVG bezier ports align 1:1 with node boxes */
+    .dag-stage {
+      display: flex;
+      justify-content: center;
+      min-width: 860px;
+    }
+    .dag-canvas {
+      position: relative;
+      width: 860px;
+      height: 320px;
+      flex-shrink: 0;
+    }
+    .dag-edges {
+      position: absolute;
+      inset: 0;
+      width: 860px;
+      height: 320px;
+      pointer-events: none;
+    }
+    .dag-node {
+      position: absolute;
+      width: 236px;
+      height: 92px;
+      background: var(--mambo-slate);
+      border: 1px solid var(--mambo-steel-hi);
+      border-radius: var(--radius-md);
+      padding: 11px 13px;
+      text-align: left;
+      color: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      transition: border-color 120ms ease, transform 120ms ease;
+    }
+    .dag-node:hover { border-color: var(--mambo-amber); transform: translateY(-1px); }
+    .dag-node.merged { border-color: var(--mambo-emerald-border); }
+    .dag-node.escalated { border-color: var(--mambo-vermilion); box-shadow: 0 0 0 1px rgba(225, 29, 72, 0.25); }
+    .dag-node-id {
+      font-family: var(--font-mono);
+      font-weight: 700;
+      font-size: 12.5px;
+      color: var(--mambo-cream);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .dag-node-title {
+      font-size: 12px;
+      color: var(--mambo-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .dag-node-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--mambo-muted);
+      white-space: nowrap;
+    }
+
+    /* ============ Level 3: Full-Width 2-Column Ticket Detail Workspace ============ */
+    .detail-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(360px, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+    .detail-col {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+    .sticky-col {
+      position: sticky;
+      top: 76px;
+    }
+
+    .card {
+      background: var(--mambo-slate);
+      border: 1px solid var(--mambo-steel);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+    }
+    .card-head {
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--mambo-steel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: rgba(7, 8, 10, 0.35);
+    }
+    .card-head h2 {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--mambo-muted);
+    }
+    .card-head .sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--mambo-dim);
+    }
+
+    /* Escalation callout inside Ticket Detail */
+    .escalation-banner {
+      background: rgba(225, 29, 72, 0.07);
+      border: 1px solid var(--mambo-vermilion-border);
+      border-radius: var(--radius-lg);
+      padding: 14px 16px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .escalation-banner h3 {
+      margin: 0 0 4px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: #FB7185;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    .escalation-banner p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--mambo-cream);
+      max-width: 72ch;
+    }
+
+    /* Full-width Slice Rows (interactive: click slice to inspect its transcript) */
+    .slice-row {
+      display: grid;
+      grid-template-columns: 82px minmax(0, 1fr) 98px 118px;
+      align-items: center;
+      gap: 14px;
+      padding: 12px 16px;
+      width: 100%;
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid rgba(38, 44, 54, 0.75);
+      text-align: left;
+      color: inherit;
+      cursor: pointer;
+      transition: background 110ms ease;
+    }
+    .slice-row:last-child { border-bottom: none; }
+    .slice-row:hover, .slice-row.active-slice { background: var(--mambo-slate-hi); }
+    .slice-row.active-slice { box-shadow: inset 3px 0 0 var(--mambo-amber); }
+    .slice-num { font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; color: var(--mambo-ink-secondary); white-space: nowrap; }
+    .slice-desc { min-width: 0; font-size: 13px; color: var(--mambo-cream); line-height: 1.4; }
+    .slice-cost { font-family: var(--font-mono); font-size: 11.5px; color: var(--mambo-muted); text-align: right; white-space: nowrap; }
+
+    /* Stage Timeline with proportional duration bar (clickable to inspect stage transcript) */
+    .stage-row {
+      display: grid;
+      grid-template-columns: 112px 84px minmax(0, 1fr) 86px 64px;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 16px;
+      width: 100%;
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid rgba(38, 44, 54, 0.75);
+      text-align: left;
+      color: inherit;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 110ms ease;
+    }
+    .stage-row:last-child { border-bottom: none; }
+    .stage-row:hover, .stage-row.active-stage { background: var(--mambo-slate-hi); }
+    .stage-row.active-stage { box-shadow: inset 3px 0 0 var(--mambo-amber); }
+    .stage-name { color: var(--mambo-cream); font-weight: 600; white-space: nowrap; }
+    .stage-meta { color: var(--mambo-muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dur-bar-wrap { height: 5px; background: var(--mambo-obsidian-deep); border-radius: 999px; overflow: hidden; }
+    .dur-bar { height: 100%; background: var(--mambo-amber); border-radius: 999px; }
+    .dur-bar.ok { background: var(--mambo-emerald); }
+    .stage-dur { color: var(--mambo-ink-secondary); text-align: right; white-space: nowrap; }
+
+    /* ============ Live Containers Grid & Console Chrome ============ */
+    .containers-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+      align-items: start;
+    }
+    .containers-grid.single { grid-template-columns: 1fr; }
+
+    .container-card {
+      background: var(--mambo-slate);
+      border: 1px solid var(--mambo-steel);
+      border-top: 2px solid var(--mambo-amber);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .container-head {
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--mambo-steel);
+      background: rgba(7, 8, 10, 0.35);
+      flex-wrap: wrap;
+    }
+    .container-title {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+    .container-subbar {
+      padding: 8px 16px;
+      border-bottom: 1px solid rgba(38, 44, 54, 0.75);
+      background: rgba(7, 8, 10, 0.6);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--mambo-muted);
+    }
+    .container-id-chip {
+      color: var(--mambo-ink-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 340px;
+    }
+    .console-tools {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .mini-btn {
+      background: transparent;
+      border: 1px solid var(--mambo-steel);
+      color: var(--mambo-muted);
+      border-radius: 4px;
+      padding: 2px 7px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      cursor: pointer;
+    }
+    .mini-btn:hover { color: var(--mambo-cream); border-color: var(--mambo-steel-hi); }
+    .mini-btn[aria-pressed="true"] {
+      background: var(--mambo-slate-hi);
+      border-color: var(--mambo-amber-border);
+      color: var(--mambo-amber-hi);
+    }
+    .console-foot {
+      padding: 7px 16px;
+      border-top: 1px solid rgba(38, 44, 54, 0.75);
+      background: rgba(7, 8, 10, 0.5);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--mambo-dim);
+      flex-wrap: wrap;
+    }
+    .retention-tag { color: var(--mambo-muted); }
+    .retention-tag.live { color: var(--mambo-amber-hi); }
+    .retention-tag.pruned { color: var(--mambo-dim); }
+
+    .pruned-box {
+      padding: 24px 18px;
+      background: var(--mambo-obsidian-deep);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .pruned-box strong { color: var(--mambo-ink-secondary); }
+
+    /* Side-by-side Live Transcript Panel (full height, zero modal cramping) */
+    .transcript-panel {
+      background: var(--mambo-obsidian-deep);
+      padding: 14px 16px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      height: 360px;
+      overflow-y: auto;
+    }
+    .t-line { display: grid; grid-template-columns: 58px 46px minmax(0, 1fr); gap: 10px; }
+    .t-line.raw { display: block; color: var(--mambo-muted); font-size: 11px; white-space: pre-wrap; word-break: break-all; }
+    .t-time { color: var(--mambo-dim); }
+    .t-kind { font-weight: 700; font-size: 10.5px; }
+    .t-kind.tool { color: var(--mambo-amber); }
+    .t-kind.text { color: var(--mambo-ink-secondary); }
+    .t-kind.ok   { color: var(--mambo-emerald); }
+    .t-kind.err  { color: #FB7185; }
+    .t-kind.note { color: var(--mambo-muted); }
+    .t-msg  { color: var(--mambo-cream); word-break: break-word; }
+
+    @media (max-width: 980px) {
+      .containers-grid { grid-template-columns: 1fr; }
+    }
+
+    .facts-grid {
+      padding: 14px 16px;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .fact-item .k { color: var(--mambo-dim); font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; }
+    .fact-item .v { color: var(--mambo-cream); margin-top: 2px; word-break: break-all; }
+
+    /* ============ Confirm Action Modal (Host Bridge Preview) ============ */
+    dialog.confirm-modal {
+      margin: auto;
+      padding: 0;
+      width: min(500px, 92vw);
+      border: 1px solid var(--mambo-steel-hi);
+      border-radius: var(--radius-lg);
+      background: var(--mambo-slate);
+      color: var(--mambo-cream);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
+    }
+
+    /* ============ Full-Screen Log Reader Modal (Expand ⤢) ============ */
+    dialog.console-modal {
+      margin: auto;
+      padding: 0;
+      width: min(1480px, 96vw);
+      height: 92dvh;
+      max-width: none;
+      max-height: none;
+      border: 1px solid var(--mambo-steel-hi);
+      border-radius: var(--radius-lg);
+      background: var(--mambo-obsidian-deep);
+      color: var(--mambo-cream);
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.82);
+      overflow: hidden;
+    }
+    dialog.console-modal[open] {
+      display: flex;
+      flex-direction: column;
+    }
+    .cm-head {
+      padding: 12px 18px;
+      background: var(--mambo-slate);
+      border-bottom: 1px solid var(--mambo-steel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    .cm-title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+    .cm-title {
+      margin: 0;
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--mambo-cream);
+    }
+    .cm-container {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--mambo-muted);
+    }
+    .cm-tools {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cm-filter {
+      height: 28px;
+      width: 210px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--mambo-steel);
+      background: var(--mambo-obsidian-deep);
+      color: var(--mambo-cream);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+    .cm-filter::placeholder { color: var(--mambo-dim); }
+    .cm-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 18px 22px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.65;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .cm-foot {
+      padding: 8px 18px;
+      background: var(--mambo-slate);
+      border-top: 1px solid var(--mambo-steel);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--mambo-muted);
+      flex-shrink: 0;
+    }
+    dialog:modal { overscroll-behavior: contain; }
+    dialog::backdrop {
+      background: rgba(7, 8, 10, 0.72);
+      backdrop-filter: blur(3px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    .modal-body { padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+    .modal-body h1 { margin: 0; font-family: var(--font-display); font-size: 17px; }
+    .modal-body p { margin: 0; font-size: 13px; color: var(--mambo-ink-secondary); }
+    .modal-code {
+      background: var(--mambo-obsidian-deep);
+      border: 1px solid var(--mambo-steel);
+      border-radius: var(--radius-sm);
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--mambo-amber-hi);
+      word-break: break-all;
+    }
+    .modal-foot {
+      padding: 12px 20px;
+      border-top: 1px solid var(--mambo-steel);
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      background: rgba(7, 8, 10, 0.45);
+    }
+
+    /* ============ Toast ============ */
+    .toast {
+      position: fixed; bottom: 24px; right: 24px; z-index: 80;
+      background: var(--mambo-slate-hi); border: 1px solid var(--mambo-emerald-border);
+      color: var(--mambo-emerald); padding: 9px 14px; border-radius: var(--radius-sm);
+      font-family: var(--font-mono); font-size: 12px; box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+      opacity: 0; transform: translateY(8px); pointer-events: none;
+      transition: opacity 160ms ease, transform 160ms ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 1024px) {
+      .detail-grid { grid-template-columns: 1fr; }
+      .sticky-col { position: static; }
+    }
+    @media (max-width: 820px) {
+      .queue-row { grid-template-columns: 14px minmax(0, 1fr) auto; }
+      .row-progress, .row-meta-right { display: none; }
+      .action-row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Prototype interactive mode bar (static sample data — not connected to live Postgres) -->
+  <div class="proto-bar">
+    <div><strong>PROTOTYPE (SAMPLE DATA)</strong> · Calm Overview + Live Containers + Post-Mortem Stage Logs</div>
+    <div class="proto-controls">
+      <span>Preview:</span>
+      <button type="button" class="proto-btn" id="sim-active" aria-pressed="true">Overview</button>
+      <button type="button" class="proto-btn" id="sim-containers" aria-pressed="false">Containers (2 Live)</button>
+      <button type="button" class="proto-btn" id="sim-idle" aria-pressed="false">Idle</button>
+      <button type="button" class="proto-btn" id="sim-program" aria-pressed="false">Program DAG</button>
+      <button type="button" class="proto-btn" id="sim-ticket" aria-pressed="false">Ticket Detail</button>
+    </div>
+  </div>
+
+  <!-- Quiet Sticky Topbar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <button type="button" class="brand-stamp" id="home-btn">MAMBO</button>
+        <nav class="crumb" aria-label="Breadcrumb" id="breadcrumb"></nav>
+      </div>
+      <div class="topbar-right">
+        <div class="topbar-meta" title="Today UTC attributed: $1.16 · In-flight: $0.08 · All-time: $961.94">
+          <span class="pulse-dot" id="live-dot"></span>
+          <span id="live-label">2 running</span>
+          <span class="dot-sep">·</span>
+          <span><strong>$1.16</strong> / $15 today</span>
+        </div>
+        <div class="seg" role="group" aria-label="Navigation">
+          <button type="button" id="nav-overview" aria-pressed="true">Overview</button>
+          <button type="button" id="nav-containers" aria-pressed="false">Containers (2)</button>
+          <button type="button" id="nav-history" aria-pressed="false">History</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell" id="app-root"></main>
+
+  <!-- Native Confirmation Modal for Host Action Bridge (Ticket 2 preview) -->
+  <dialog class="confirm-modal" id="action-modal" closedby="any" aria-labelledby="modal-title">
+    <div class="modal-body">
+      <h1 id="modal-title">Approve merge</h1>
+      <p id="modal-desc"></p>
+      <div class="modal-code" id="modal-cmd"></div>
+    </div>
+    <form method="dialog" class="modal-foot">
+      <button type="submit" value="cancel" class="btn ghost" autofocus>Cancel</button>
+      <button type="submit" value="copy" class="btn">Copy CLI</button>
+      <button type="submit" value="confirm" class="btn primary">Confirm via Host Bridge</button>
+    </form>
+  </dialog>
+
+  <!-- Full-Screen Log Reader Modal (Expand any container or stage log to full viewport) -->
+  <dialog class="console-modal" id="console-modal" closedby="any" aria-labelledby="cm-title">
+    <div class="cm-head">
+      <div class="cm-title-group">
+        <span class="pulse-dot" id="cm-dot"></span>
+        <h1 class="cm-title" id="cm-title">Container Log</h1>
+        <span class="cm-container" id="cm-container"></span>
+      </div>
+      <div class="cm-tools">
+        <input type="search" class="cm-filter" id="cm-filter" placeholder="Filter lines...">
+        <button type="button" class="mini-btn" id="cm-clean" aria-pressed="true">Clean</button>
+        <button type="button" class="mini-btn" id="cm-raw" aria-pressed="false">Raw JSONL</button>
+        <button type="button" class="mini-btn" id="cm-follow" aria-pressed="true">● Following</button>
+        <button type="button" class="mini-btn" id="cm-copy">Copy log</button>
+        <button type="button" class="btn ghost" id="cm-close">Close (Esc)</button>
+      </div>
+    </div>
+    <div class="cm-body" id="cm-body"></div>
+    <div class="cm-foot">
+      <span id="cm-foot-left"></span>
+      <span id="cm-foot-right"></span>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    // =========================================================================
+    // Consistent Sample Dataset (each DAG node & ticket has its own true state)
+    // =========================================================================
+    const DATA = {
+      runningNow: [
+        {
+          id: "01a2c410-91b2-7f00-8011-77a11c9e4402",
+          ticketId: "MAMBO-4756-01",
+          summary: "Fix dashboard liveness ghosts, stage timings, daily spend, one-line ticket summaries, and modular studio UI.",
+          sliceLabel: "Slice 1/2 · DATA-CONTRACT",
+          stage: "code",
+          container: "mambo-plane-a-01a2c410-7b1f",
+          proxy: "mambo-plane-a-proxy-01a2c410-7b1f",
+          runtime: "sandbox",
+          seq: 42,
+          bytesKb: 184,
+          stages: [
+            { name: "plan", state: "done" },
+            { name: "code", state: "active" },
+            { name: "review", state: "pending" },
+            { name: "test", state: "pending" }
+          ],
+          activity: "cargo test -p dashboard --test fidelity (24/25 passed, running read-only guard)",
+          beatAge: "4s ago",
+          elapsed: "12m 44s",
+          calls: 42,
+          cost: 0.14,
+          lines: [
+            { seq: 38, t: "17:24:18", kind: "tool", msg: "edit crates/orchestration/src/workflow.rs — record(started_at, ended_at)" },
+            { seq: 39, t: "17:26:41", kind: "tool", msg: "edit crates/dashboard/src/api.rs — build_live_stage 5400s threshold + SUM() daily spend" },
+            { seq: 40, t: "17:29:05", kind: "tool", msg: "run cargo test -p orchestration --lib" },
+            { seq: 41, t: "17:31:50", kind: "ok",   msg: "orchestration unit tests: 420 passed, 0 failed (11.4s)" },
+            { seq: 42, t: "17:33:12", kind: "tool", msg: "run cargo test -p dashboard --test fidelity" }
+          ],
+          streamQueue: [
+            { kind: "text", msg: "Checking read-only pool guard and empty-row midnight UTC spend rollover..." },
+            { kind: "ok",   msg: "fidelity.rs: 25 passed, 0 failed (1.8s)" },
+            { kind: "tool", msg: "run cargo test -p dashboard --test source_guard" },
+            { kind: "ok",   msg: "source_guard: 0 mutation SQL statements detected" },
+            { kind: "tool", msg: "run cargo clippy -p dashboard -p orchestration --all-targets -- -D warnings" },
+            { kind: "ok",   msg: "clippy finished cleanly with 0 warnings" }
+          ]
+        },
+        {
+          id: "01a2c415-88c1-7f02-9a14-bb219c8e1109",
+          ticketId: "MAMBO-4756-02",
+          summary: "Add host-side loopback action bridge on 127.0.0.1:8089 with exact Origin allowlist and CORS preflight.",
+          sliceLabel: "Slice 1/1 · HOST-BRIDGE",
+          stage: "verify",
+          container: "mambo-plane-a-01a2c415-9c04",
+          proxy: "mambo-plane-a-proxy-01a2c415-9c04",
+          runtime: "sandbox",
+          seq: 19,
+          bytesKb: 76,
+          stages: [
+            { name: "plan", state: "done" },
+            { name: "code", state: "done" },
+            { name: "verify", state: "active" },
+            { name: "review", state: "pending" }
+          ],
+          activity: "cargo test -p mcp-operator --test origin_guard (verifying CORS preflight)",
+          beatAge: "2s ago",
+          elapsed: "5m 18s",
+          calls: 19,
+          cost: 0.06,
+          lines: [
+            { seq: 16, t: "17:28:10", kind: "tool", msg: "write crates/mcp-operator/src/http_bridge.rs — loopback 127.0.0.1:8089" },
+            { seq: 17, t: "17:30:04", kind: "text", msg: "Enforcing exact Origin == http://127.0.0.1:8088 + X-Mambo-Action: 1 header" },
+            { seq: 18, t: "17:31:42", kind: "tool", msg: "run cargo test -p mcp-operator --test origin_guard" },
+            { seq: 19, t: "17:33:14", kind: "ok",   msg: "rejected missing Origin, cross-origin Origin, and unpreflighted POST (6/6 passed)" }
+          ],
+          streamQueue: [
+            { kind: "tool", msg: "run cargo test -p mcp-operator --test audit_log" },
+            { kind: "ok",   msg: "operator_action_records entry written with principal + digest" },
+            { kind: "tool", msg: "run cargo fmt --check" },
+            { kind: "ok",   msg: "formatting clean — preparing handoff to review stage" }
+          ]
+        }
+      ],
+      needsMove: [
+        {
+          id: "4d2ddcc3-d21e-73ec-9247-25c0ecfa67e4",
+          ticketId: "MAMBO-57569-05",
+          summary: "Program DAG member parked on `commit-only-lint` (false-positive match on negated phrase).",
+          reason: "escalated · commit-only-lint",
+          age: "1d ago",
+          actionLabel: "Resolve Escalation",
+          cli: 'mambo escalation resolve 4d2ddcc3-d21e-73ec-9247-25c0ecfa67e4 --decision reject --summary "False-positive negated match"'
+        }
+      ],
+      pausedPrograms: [
+        { id: "01a2a8b4", ticketId: "MAMBO-E-03-rehearsal-v4", summary: "Paused earlier rehearsal-v4 attempt (0/10 merged · 4d ago)." },
+        { id: "01a2a911", ticketId: "MAMBO-E-02-sandbox-spike", summary: "Paused experimental sandbox spike (1/3 merged · 6d ago)." }
+      ],
+      programs: [
+        {
+          id: "01a2b8f8-e483-73de-8b1b-ec28a3167381",
+          kind: "program",
+          ticketId: "MAMBO-E-04-rehearsal-v5",
+          summary: "Video call interview rehearsal app with contract-first diamond DAG, light-studio Tailwind UI, and Playwright E2E.",
+          status: "escalated",
+          statusLabel: "4/5 merged",
+          progressText: "4 of 5 tickets merged",
+          segments: ["ok", "ok", "ok", "ok", "err"],
+          spend: 2.07,
+          budget: 2.80,
+          age: "1d ago",
+          priorAttempts: 1,
+          recent: true,
+          nodes: [
+            {
+              id: "MAMBO-57569-01",
+              reqId: "a10c8e12-4412-7a01-9f22-1182c44d1901",
+              title: "Foundation & contract kernel",
+              summary: "Scaffold Next.js 16 + Tailwind v3 config, frozen `lib/contracts/index.ts`, and golden fixtures.",
+              status: "merged",
+              statusLabel: "Merged",
+              slicesShort: "3/3",
+              spend: 0.29,
+              age: "2d ago",
+              x: 20, y: 114,
+              slices: [
+                { num: "Slice 1/3", title: "Next.js scaffold, `tailwind.config.ts` content globs & `pnpm-lock.yaml`", status: "merged", meta: "11m 04s · $0.10" },
+                { num: "Slice 2/3", title: "Frozen `lib/contracts/index.ts` types, closed enums & error envelopes", status: "merged", meta: "9m 18s · $0.09" },
+                { num: "Slice 3/3", title: "Canonical golden report fixture & contract conformance tests", status: "merged", meta: "8m 42s · $0.10" }
+              ],
+              stages: [
+                { name: "plan", verdict: "go", model: "deepseek-v4.1-flash + glm-5.3", calls: 5, cost: "$0.048", dur: "2m 10s", pct: 22 },
+                { name: "code", verdict: "report", model: "deepseek-v4.1-flash", calls: 74, cost: "$0.162", dur: "18m 30s", pct: 100 },
+                { name: "review", verdict: "go", model: "glm-5.3-flashx", calls: 11, cost: "$0.080", dur: "1m 18s", pct: 14 },
+                { name: "test", verdict: "pass", model: "deterministic", calls: 0, cost: "$0.000", dur: "43s", pct: 8 }
+              ],
+              transcript: [
+                { t: "14:21:05", kind: "tool", msg: "write products/video-call-evaluation-v5/tailwind.config.ts" },
+                { t: "14:24:11", kind: "tool", msg: "write products/video-call-evaluation-v5/lib/contracts/index.ts" },
+                { t: "14:28:40", kind: "ok",   msg: "pnpm run test && pnpm run lint && pnpm run build — all green" }
+              ]
+            },
+            {
+              id: "MAMBO-57569-02",
+              reqId: "ff13d626-88a1-7b02-9a10-2291c44d1902",
+              title: "Provider verification lane",
+              summary: "Signed Ed25519 readiness verifier and fail-closed `POST /api/readiness` route.",
+              status: "merged",
+              statusLabel: "Merged",
+              slicesShort: "2/2",
+              spend: 0.26,
+              age: "2d ago",
+              x: 312, y: 12,
+              slices: [
+                { num: "Slice 1/2", title: "Provider fact profile & `lib/readiness` Ed25519 verifier", status: "merged", meta: "12m 10s · $0.14" },
+                { num: "Slice 2/2", title: "`POST /api/readiness` fail-closed route & 37 unit tests", status: "merged", meta: "9m 55s · $0.12" }
+              ],
+              stages: [
+                { name: "plan", verdict: "go", model: "deepseek-v4.1-flash + glm-5.3", calls: 6, cost: "$0.052", dur: "2m 24s", pct: 25 },
+                { name: "code", verdict: "report", model: "deepseek-v4.1-flash", calls: 61, cost: "$0.138", dur: "16m 12s", pct: 100 },
+                { name: "review", verdict: "go", model: "glm-5.3-flashx", calls: 9, cost: "$0.070", dur: "58s", pct: 12 },
+                { name: "test", verdict: "pass", model: "deterministic", calls: 0, cost: "$0.000", dur: "41s", pct: 9 }
+              ],
+              transcript: [
+                { t: "15:11:04", kind: "tool", msg: "write products/video-call-evaluation-v5/lib/readiness/verifier.ts" },
+                { t: "15:18:22", kind: "ok",   msg: "37/37 readiness route tests passed" }
+              ]
+            },
+            {
+              id: "MAMBO-57569-03",
+              reqId: "8ef981d1-a5af-771c-9098-7d7d398f5f0e",
+              title: "Media, session, spend & relay",
+              summary: "Capture controller, capability chain, spend ledger, TLS relay, and 5 session API routes.",
+              status: "merged",
+              statusLabel: "Merged",
+              slicesShort: "4/4",
+              spend: 0.82,
+              age: "1d ago",
+              x: 312, y: 114,
+              slices: [
+                { num: "Slice 1/4", title: "`lib/capture` generation-safe media controller", status: "merged", meta: "18m 02s · $0.19" },
+                { num: "Slice 2/4", title: "`lib/capability` & `lib/spend` integer-cent ledger", status: "merged", meta: "16m 40s · $0.21" },
+                { num: "Slice 3/4", title: "`lib/relay` gateway & TLS provider transport", status: "merged", meta: "21m 14s · $0.23" },
+                { num: "Slice 4/4", title: "Session routes (`sessions`, `commands`, `recovery`, `snapshot`, `relay`)", status: "merged", meta: "19m 08s · $0.19" }
+              ],
+              stages: [
+                { name: "plan", verdict: "go", model: "deepseek-v4.1-flash + glm-5.3", calls: 6, cost: "$0.060", dur: "2m 40s", pct: 18 },
+                { name: "code", verdict: "report", model: "deepseek-v4.1-flash", calls: 188, cost: "$0.540", dur: "52m 10s", pct: 100 },
+                { name: "review", verdict: "go", model: "glm-5.3-flashx", calls: 24, cost: "$0.220", dur: "3m 12s", pct: 15 },
+                { name: "test", verdict: "pass", model: "deterministic", calls: 0, cost: "$0.000", dur: "49s", pct: 8 }
+              ],
+              transcript: [
+                { t: "17:40:12", kind: "ok", msg: "Disjoint 3-way merge landed cleanly at cb6013c" }
+              ]
+            },
+            {
+              id: "MAMBO-57569-04",
+              reqId: "74e30459-11d6-7a1f-b49e-9973dfb6c00b",
+              title: "Eval, retention, UI & probes",
+              summary: "Grounded evaluator, fairness guard, retention TTLs, styled `SetupView`/`InterviewView`/`ReportView`.",
+              status: "merged",
+              statusLabel: "Merged",
+              slicesShort: "6/6",
+              spend: 0.64,
+              age: "1d ago",
+              x: 312, y: 216,
+              slices: [
+                { num: "Slice 1/6", title: "`lib/evaluation` grounded evaluator & fairness guard", status: "merged", meta: "11m 10s · $0.11" },
+                { num: "Slice 2/6", title: "`lib/retention` & `lib/observability` allowlist logger", status: "merged", meta: "10m 05s · $0.10" },
+                { num: "Slice 3/6", title: "Light-studio `SetupView`, `InterviewView`, `StateView` & `ReportView`", status: "merged", meta: "14m 22s · $0.15" },
+                { num: "Slice 4/6", title: "Dry-run live validation probes under `scripts/probes/`", status: "merged", meta: "9m 18s · $0.09" },
+                { num: "Slice 5/6", title: "Presentation & accessibility test suite (36 tests)", status: "merged", meta: "8m 44s · $0.09" },
+                { num: "Slice 6/6", title: "Schema validation CLI & retention tests", status: "merged", meta: "8m 12s · $0.10" }
+              ],
+              stages: [
+                { name: "plan", verdict: "go", model: "deepseek-v4.1-flash + glm-5.3", calls: 6, cost: "$0.055", dur: "2m 15s", pct: 16 },
+                { name: "code", verdict: "report", model: "deepseek-v4.1-flash", calls: 152, cost: "$0.430", dur: "44m 05s", pct: 100 },
+                { name: "review", verdict: "go", model: "glm-5.3-flashx", calls: 19, cost: "$0.155", dur: "2m 20s", pct: 14 },
+                { name: "test", verdict: "pass", model: "deterministic", calls: 0, cost: "$0.000", dur: "46s", pct: 8 }
+              ],
+              transcript: [
+                { t: "16:28:19", kind: "ok", msg: "All 6 parallel slices merged at 5537b2f" }
+              ]
+            },
+            {
+              id: "MAMBO-57569-05",
+              reqId: "4d2ddcc3-d21e-73ec-9247-25c0ecfa67e4",
+              title: "Vertical integration & E2E",
+              summary: "Wire `app/page.tsx`, `RehearsalApp.tsx`, and real-browser Playwright E2E coverage against `/`.",
+              status: "escalated",
+              statusLabel: "Escalated",
+              slicesShort: "0/3",
+              spend: 0.06,
+              age: "1d ago",
+              x: 604, y: 114,
+              escalation: {
+                gate: "commit-only-lint",
+                detail: 'False-positive substring match on "out-of-band artifact" inside negated intent ("no operator approval or out-of-band artifact is required").',
+                cli: 'mambo escalation resolve 4d2ddcc3-d21e-73ec-9247-25c0ecfa67e4 --decision reject --summary "False-positive negated match"'
+              },
+              slices: [
+                { num: "Slice 1/3", title: "Deterministic E2E harness, pinned Playwright `1.65.2`, and verified facts", status: "paused", meta: "queued · $0.00" },
+                { num: "Slice 2/3", title: "Replace placeholder entry with wired `RehearsalApp` participant flow", status: "paused", meta: "queued · $0.00" },
+                { num: "Slice 3/3", title: "Real-browser Playwright coverage of `/` wiring, activation & report retrieval", status: "paused", meta: "queued · $0.00" }
+              ],
+              stages: [
+                { name: "product", verdict: "go", model: "deepseek-v4.1-flash", calls: 1, cost: "$0.003", dur: "23s", pct: 22 },
+                { name: "architect", verdict: "report", model: "deepseek-v4.1-flash", calls: 1, cost: "$0.012", dur: "2m 04s", pct: 100 },
+                { name: "critique", verdict: "go", model: "glm-5.3-flashx", calls: 2, cost: "$0.024", dur: "32s", pct: 30 },
+                { name: "happy-gate", verdict: "go", model: "glm-5.3-flashx", calls: 1, cost: "$0.011", dur: "10s", pct: 12 },
+                { name: "tickets", verdict: "escalated", model: "deepseek-v4.1-flash", calls: 2, cost: "$0.007", dur: "52s", pct: 46 }
+              ],
+              transcript: [
+                { t: "00:54:31", kind: "ok",  msg: "product verdict: GO" },
+                { t: "00:56:35", kind: "ok",  msg: "architect report committed (3 slices planned)" },
+                { t: "00:57:53", kind: "ok",  msg: "critique + happy-gate verdicts: GO" },
+                { t: "00:58:45", kind: "err", msg: 'commit-only-lint hold: matched "out-of-band artifact" in MAMBO-57569-05-HARNESS' }
+              ]
+            }
+          ]
+        },
+        {
+          id: "01a2a98d-4c0c-77da-a4c2-97e2aef27519",
+          kind: "program",
+          ticketId: "MAMBO-E-03-rehearsal-v4",
+          summary: "Full 16-ticket Rehearsal v4 baseline buildout (completed benchmark run — detailed transcripts pruned after 7d).",
+          status: "merged",
+          statusLabel: "Complete",
+          progressText: "16 of 16 merged",
+          segments: ["ok", "ok", "ok", "ok", "ok"],
+          spend: 6.42,
+          budget: 10.00,
+          age: "9d ago",
+          priorAttempts: 2,
+          recent: false,
+          prunedAfterDays: 7,
+          nodes: [],
+          slices: [
+            { num: "16 slices", title: "All 16 Rehearsal v4 tickets merged to `main` (permanent summary preserved)", status: "merged", meta: "4h 12m · $6.42" }
+          ],
+          stages: [
+            { name: "plan", verdict: "go", model: "deepseek-v4.1-flash", calls: 12, cost: "$0.140", dur: "5m 10s", pct: 12, runtime: "engine", pruned: true },
+            { name: "code", verdict: "report", model: "deepseek-v4.1-flash", calls: 980, cost: "$4.880", dur: "3h 24m", pct: 100, runtime: "sandbox", container: "mambo-plane-a-01a2a98d-code", pruned: true },
+            { name: "test", verdict: "pass", model: "deterministic", calls: 0, cost: "$0.000", dur: "14m 08s", pct: 20, runtime: "sandbox", container: "mambo-plane-a-01a2a98d-test", pruned: true }
+          ],
+          transcript: []
+        }
+      ],
+      tickets: [
+        {
+          id: "01a2c410-91b2-7f00-8011-77a11c9e4402",
+          kind: "ticket",
+          ticketId: "MAMBO-4756-01",
+          summary: "Fix dashboard liveness ghosts, stage timings, daily spend, one-line ticket summaries, and modular studio UI.",
+          status: "running",
+          statusLabel: "code · 12m",
+          progressText: "Slice 1 of 2 running",
+          segments: ["run", ""],
+          spend: 0.14,
+          age: "live",
+          priorAttempts: 0,
+          recent: true,
+          slices: [
+            { num: "Slice 1/2", title: "Truthful liveness (`5400s`), `workflow::record` timings, daily spend & `ticket_summary`", status: "running", meta: "12m 44s · $0.14" },
+            { num: "Slice 2/2", title: "Modular ES frontend, Blue Note Cleanroom polish & `fidelity.rs` coverage", status: "paused", meta: "queued · $0.00" }
+          ],
+          stages: [
+            { name: "product", verdict: "go", model: "deepseek-v4.1-flash", calls: 1, cost: "$0.002", dur: "19s", pct: 8 },
+            { name: "architect", verdict: "report", model: "deepseek-v4.1-flash", calls: 1, cost: "$0.011", dur: "1m 14s", pct: 18 },
+            { name: "critique", verdict: "go", model: "glm-5.3-flashx", calls: 1, cost: "$0.019", dur: "24s", pct: 10 },
+            { name: "happy-gate", verdict: "go", model: "glm-5.3-flashx", calls: 1, cost: "$0.018", dur: "16s", pct: 7 },
+            { name: "tickets", verdict: "report", model: "deepseek-v4.1-flash", calls: 1, cost: "$0.003", dur: "18s", pct: 8 },
+            { name: "code", verdict: "running", model: "deepseek-v4.1-flash", calls: 42, cost: "$0.140", dur: "12m 44s", pct: 100 }
+          ],
+          transcript: [
+            { t: "17:21:02", kind: "note", msg: "Phase-0 verified facts written to docs/reports/MAMBO-4756-01-verified-facts.md" },
+            { t: "17:24:18", kind: "tool", msg: "edit crates/orchestration/src/workflow.rs — record(started_at, ended_at)" },
+            { t: "17:26:41", kind: "tool", msg: "edit crates/dashboard/src/api.rs — build_live_stage 5400s orphan threshold + SUM() daily spend" },
+            { t: "17:29:05", kind: "tool", msg: "run cargo test -p orchestration --lib (420 passed, 0 failed)" },
+            { t: "17:31:50", kind: "ok",   msg: "orchestration unit tests green (11.4s)" },
+            { t: "17:33:12", kind: "tool", msg: "run cargo test -p dashboard --test fidelity (24/25 passed, running read-only guard...)" }
+          ]
+        },
+        {
+          id: "01a2c415-88c1-7f02-9a14-bb219c8e1109",
+          kind: "ticket",
+          ticketId: "MAMBO-4756-02",
+          summary: "Add host-side loopback action bridge on `127.0.0.1:8089` with exact Origin allowlist and CORS preflight.",
+          status: "running",
+          statusLabel: "verify · 5m",
+          progressText: "Slice 1 of 1 running",
+          segments: ["run"],
+          spend: 0.06,
+          age: "live",
+          priorAttempts: 0,
+          recent: true,
+          slices: [
+            { num: "Slice 1/1", title: "Host loopback HTTP bridge (`127.0.0.1:8089`), CORS preflight & `operator_action_records` audit", status: "running", meta: "5m 18s · $0.06" }
+          ],
+          stages: [
+            { name: "plan", verdict: "go", model: "deepseek-v4.1-flash", calls: 4, cost: "$0.014", dur: "1m 42s", pct: 24, runtime: "engine" },
+            { name: "code", verdict: "report", model: "deepseek-v4.1-flash", calls: 15, cost: "$0.036", dur: "3m 11s", pct: 72, runtime: "sandbox", container: "mambo-plane-a-01a2c415-code" },
+            { name: "verify", verdict: "running", model: "deterministic", calls: 0, cost: "$0.010", dur: "25s", pct: 100, runtime: "sandbox", container: "mambo-plane-a-01a2c415-9c04" }
+          ],
+          transcript: []
+        },
+        {
+          id: "01a2c372-81b8-706c-a952-a209418df1ba",
+          kind: "ticket",
+          ticketId: "MAMBO-4755-01",
+          summary: "Self-serve live dashboard status: running-now strip, slice progress, and child spend rollup.",
+          status: "merged",
+          statusLabel: "Merged",
+          progressText: "1 of 1 slice merged",
+          segments: ["ok"],
+          spend: 0.33,
+          age: "2h ago",
+          priorAttempts: 0,
+          recent: true,
+          slices: [
+            { num: "Slice 1/1", title: "Live-status API projections, slice parsing & workbench UI mounts", status: "merged", meta: "1h 03m · $0.23" }
+          ],
+          stages: [
+            { name: "product", verdict: "go", model: "deepseek-v4.1-flash", calls: 1, cost: "$0.004", dur: "21s", pct: 4 },
+            { name: "architect", verdict: "report", model: "deepseek-v4.1-flash", calls: 1, cost: "$0.016", dur: "1m 38s", pct: 8 },
+            { name: "critique", verdict: "go", model: "glm-5.3-flashx", calls: 2, cost: "$0.044", dur: "49s", pct: 6 },
+            { name: "code", verdict: "report", model: "deepseek-v4.1-flash", calls: 165, cost: "$0.140", dur: "46m 12s", pct: 100 },
+            { name: "review", verdict: "go", model: "glm-5.3-flashx", calls: 17, cost: "$0.086", dur: "2m 08s", pct: 10 },
+            { name: "test", verdict: "pass", model: "deterministic", calls: 0, cost: "$0.000", dur: "3m 11s", pct: 12 }
+          ],
+          transcript: [
+            { t: "21:19:52", kind: "ok", msg: "All 237 lib + 25 fidelity + 2 source_guard tests green" },
+            { t: "21:21:26", kind: "ok", msg: "Merged onto main at 86c02ba" }
+          ]
+        },
+        {
+          id: "01a2c301-dcb3-798e-99e2-40f8f0aee468",
+          kind: "ticket",
+          ticketId: "MAMBO-4754-01",
+          summary: "Move auto-merge mutex, escalation auto-re-arm, and concurrent queue display into `mambo-engine`.",
+          status: "merged",
+          statusLabel: "Merged",
+          progressText: "2 of 2 slices merged",
+          segments: ["ok", "ok"],
+          spend: 0.74,
+          age: "4h ago",
+          priorAttempts: 3,
+          recent: true,
+          slices: [
+            { num: "Slice 1/2", title: "Engine-native auto-merge mutex & `program_dispatch` sweep recovery", status: "merged", meta: "1h 04m · $0.54" },
+            { num: "Slice 2/2", title: "Shared atomic re-arm helper & concurrent `mambo program show` queue", status: "merged", meta: "49m 43s · $0.15" }
+          ],
+          stages: [
+            { name: "plan", verdict: "go", model: "deepseek-v4.1-flash + glm-5.3", calls: 5, cost: "$0.051", dur: "2m 20s", pct: 10 },
+            { name: "slice-1", verdict: "pass", model: "deepseek-v4.1-flash", calls: 136, cost: "$0.539", dur: "1h 04m", pct: 100 },
+            { name: "slice-2", verdict: "pass", model: "deepseek-v4.1-flash", calls: 159, cost: "$0.147", dur: "49m 43s", pct: 78 }
+          ],
+          transcript: [
+            { t: "19:19:31", kind: "ok", msg: "Slice 1 merged at db73088" },
+            { t: "20:14:26", kind: "ok", msg: "Slice 2 merged at 7e70910" }
+          ]
+        },
+        {
+          id: "01a2bd41-9740-79ce-bdc4-2dbcaaecdaac",
+          kind: "ticket",
+          ticketId: "MAMBO-57569-05 (standalone)",
+          summary: "Wire Rehearsal v5 participant UI (`/`), `/api/sessions/[id]/report`, and Playwright E2E suite.",
+          status: "merged",
+          statusLabel: "Merged",
+          progressText: "2 of 2 slices merged",
+          segments: ["ok", "ok"],
+          spend: 0.53,
+          age: "1d ago",
+          priorAttempts: 1,
+          recent: true,
+          slices: [
+            { num: "Slice 1/2", title: "Wire `app/page.tsx`, `RehearsalApp.tsx`, and `/api/sessions/[id]/report`", status: "merged", meta: "20m 16s · $0.26" },
+            { num: "Slice 2/2", title: "Real-browser Playwright coverage of `/` wiring, activation & report retrieval", status: "merged", meta: "19m 26s · $0.22" }
+          ],
+          stages: [
+            { name: "plan", verdict: "go", model: "deepseek-v4.1-flash + glm-5.3", calls: 6, cost: "$0.050", dur: "2m 45s", pct: 18 },
+            { name: "slice-1", verdict: "pass", model: "deepseek-v4.1-flash", calls: 91, cost: "$0.260", dur: "20m 16s", pct: 100 },
+            { name: "slice-2", verdict: "pass", model: "deepseek-v4.1-flash", calls: 78, cost: "$0.220", dur: "19m 26s", pct: 95 }
+          ],
+          transcript: [
+            { t: "16:30:25", kind: "ok", msg: "Slice 1 merged at 757f09b (app/page.tsx + RehearsalApp + report route)" },
+            { t: "17:06:39", kind: "ok", msg: "Slice 2 merged at c8ec772 (Playwright E2E suite)" }
+          ]
+        }
+      ]
+    };
+
+    // =========================================================================
+    // Navigation State (Overview | Containers | Program DAG | Ticket Detail)
+    // =========================================================================
+    const state = {
+      view: "overview",      // "overview" | "containers" | "program" | "ticket"
+      program: null,
+      ticket: null,
+      selectedSliceIdx: 0,
+      selectedStageIdx: 0,
+      consoleMode: "clean",  // "clean" | "raw"
+      followStream: true,
+      scope: "recent",       // "recent" | "all"
+      statusFilter: "all",
+      query: "",
+      simulateIdle: false,
+      showPaused: false,
+      selectedRowIndex: 0
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    // Safe inline backtick code renderer (zero innerHTML)
+    function appendCodeFormatted(parent, text) {
+      const parts = String(text || "").split(/(`[^`]+`)/g);
+      for (const part of parts) {
+        if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+          const code = document.createElement("code");
+          code.className = "inline-code";
+          code.textContent = part.slice(1, -1);
+          parent.appendChild(code);
+        } else if (part) {
+          parent.appendChild(document.createTextNode(part));
+        }
+      }
+    }
+
+    function plural(n, word) {
+      return `${n} ${word}${n === 1 ? "" : "s"}`;
+    }
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
+    }
+
+    function copyText(text, label) {
+      navigator.clipboard?.writeText(text).catch(() => {});
+      showToast(label || "Copied CLI command to clipboard");
+    }
+
+    function visibleItems() {
+      const runningIds = state.simulateIdle ? new Set() : new Set(DATA.runningNow.map((r) => r.id));
+      const all = [...DATA.programs, ...DATA.tickets];
+      return all.filter((item) => {
+        // Never duplicate an item already displayed in the Running Now band above
+        if (runningIds.has(item.id) && state.statusFilter === "all" && !state.query) return false;
+        if (state.scope === "recent" && !item.recent) return false;
+        if (state.simulateIdle && item.status === "running") return false;
+        if (state.statusFilter !== "all" && item.status !== state.statusFilter) return false;
+        if (state.query) {
+          const q = state.query.toLowerCase();
+          return item.ticketId.toLowerCase().includes(q) || item.summary.toLowerCase().includes(q);
+        }
+        return true;
+      });
+    }
+
+    function goOverview(scope = "recent") {
+      state.view = "overview";
+      state.scope = scope;
+      state.program = null;
+      state.ticket = null;
+      syncNavButtons();
+      render();
+    }
+
+    function goContainers() {
+      state.view = "containers";
+      state.program = null;
+      state.ticket = null;
+      syncNavButtons();
+      render();
+    }
+
+    function goProgram(prog) {
+      state.view = "program";
+      state.program = prog;
+      state.ticket = null;
+      syncNavButtons();
+      render();
+    }
+
+    function goTicket(ticketObj, parentProgram = null) {
+      state.view = "ticket";
+      state.program = parentProgram;
+      state.ticket = ticketObj;
+      state.selectedSliceIdx = 0;
+      // Default to the running or last stage so the console opens on the most relevant output
+      const stages = ticketObj.stages || [];
+      const activeIdx = stages.findIndex((s) => s.verdict === "running" || s.verdict === "escalated");
+      state.selectedStageIdx = activeIdx >= 0 ? activeIdx : Math.max(0, stages.length - 1);
+      syncNavButtons();
+      render();
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
+
+    // Build realistic per-stage console lines + runtime metadata
+    function stageConsoleData(item, stageObj) {
+      const reqShort = (item.reqId || item.id || "00000000").slice(0, 8);
+      const sName = stageObj ? stageObj.name : "stage";
+      const isEngineStage = stageObj?.runtime === "engine" || ["product", "architect", "critique", "happy-gate", "tickets", "plan"].includes(sName);
+      const containerName = isEngineStage
+        ? "mambo-engine (model-gateway)"
+        : (stageObj?.container || `mambo-plane-a-${reqShort}-${sName}`);
+      const isLive = stageObj?.verdict === "running" && !state.simulateIdle;
+      const isPruned = Boolean(stageObj?.pruned || item.prunedAfterDays);
+      const retention = isLive
+        ? { cls: "live", label: "Live · ?after_seq streaming (8 MiB cap)" }
+        : isPruned
+          ? { cls: "pruned", label: `Pruned after ${item.prunedAfterDays || 7}d · summary preserved` }
+          : (item.status === "escalated" || stageObj?.verdict === "escalated")
+            ? { cls: "", label: "Hot · 30d retention (failed/escalated)" }
+            : { cls: "", label: "Hot · 7d retention (merged)" };
+
+      // If this is any active running ticket's live stage, share its live stream buffer & container name
+      const liveWorker = DATA.runningNow.find((w) => w.id === item.id);
+      if (isLive && liveWorker) {
+        return {
+          isEngineStage: false,
+          containerName: liveWorker.container,
+          isLive: true,
+          isPruned: false,
+          retention,
+          lines: liveWorker.lines,
+          streamId: liveWorker.id
+        };
+      }
+
+      if (isPruned) {
+        return { isEngineStage, containerName, isLive: false, isPruned: true, retention, lines: [], streamId: null };
+      }
+
+      // Per-stage synthetic post-mortem output if stage didn't supply explicit lines
+      if (stageObj && stageObj.name === (item.stages?.[item.stages.length - 1]?.name) && (item.transcript || []).length > 0) {
+        return { isEngineStage, containerName, isLive, isPruned: false, retention, lines: item.transcript, streamId: null };
+      }
+      const lines = [
+        { t: "00:00:01", kind: "note", msg: `Started ${sName} (${stageObj?.model || "model-gateway"}) inside ${containerName}` },
+        { t: "00:00:14", kind: "tool", msg: isEngineStage ? `model_gateway::invoke(${stageObj?.model || "deepseek-v4.1-flash"})` : `sandbox::exec(${sName}) — workspace mounted read-write` },
+        { t: "00:00:38", kind: stageObj?.verdict === "escalated" ? "err" : "ok", msg: `Stage ${sName} finished with verdict=${stageObj?.verdict || "ok"} (${stageObj?.dur || "—"}, ${stageObj?.cost || "$0.00"})` }
+      ];
+      return { isEngineStage, containerName, isLive, isPruned: false, retention, lines, streamId: null };
+    }
+
+    function formatRawJsonl(line, idx) {
+      return JSON.stringify({ seq: line.seq ?? idx + 1, ts: line.t, type: line.kind, redacted: true, payload: line.msg });
+    }
+
+    function buildTranscriptLineEl(line, idx, mode) {
+      const row = document.createElement("div");
+      if (mode === "raw") {
+        row.className = "t-line raw";
+        row.textContent = formatRawJsonl(line, idx);
+      } else {
+        row.className = "t-line";
+        const tm = document.createElement("span"); tm.className = "t-time"; tm.textContent = line.t;
+        const kd = document.createElement("span"); kd.className = `t-kind ${line.kind}`; kd.textContent = line.kind.toUpperCase();
+        const ms = document.createElement("span"); ms.className = "t-msg"; ms.textContent = line.msg;
+        row.append(tm, kd, ms);
+      }
+      return row;
+    }
+
+    // =========================================================================
+    // Render
+    // =========================================================================
+    function render() {
+      const running = state.simulateIdle ? [] : DATA.runningNow;
+      const moves = state.simulateIdle ? [] : DATA.needsMove;
+
+      $("live-dot").classList.toggle("idle", running.length === 0);
+      $("live-label").textContent = running.length > 0 ? `${running.length} running` : "Idle";
+      $("nav-containers").textContent = running.length > 0 ? `Containers (${running.length})` : "Containers";
+
+      // Breadcrumb
+      const crumb = $("breadcrumb");
+      crumb.textContent = "";
+      if (state.view === "overview") {
+        const cur = document.createElement("span");
+        cur.className = "current";
+        cur.textContent = state.scope === "all" ? "History" : "Control Plane";
+        crumb.appendChild(cur);
+      } else if (state.view === "containers") {
+        const b1 = document.createElement("button");
+        b1.type = "button"; b1.textContent = "Control Plane"; b1.onclick = () => goOverview("recent");
+        const s1 = document.createElement("span"); s1.className = "sep"; s1.textContent = "/";
+        const cur = document.createElement("span"); cur.className = "current"; cur.textContent = "Live Containers";
+        crumb.append(b1, s1, cur);
+      } else if (state.view === "program") {
+        const b1 = document.createElement("button");
+        b1.type = "button"; b1.textContent = "Control Plane"; b1.onclick = () => goOverview("recent");
+        const s1 = document.createElement("span"); s1.className = "sep"; s1.textContent = "/";
+        const cur = document.createElement("span"); cur.className = "current"; cur.textContent = state.program.ticketId;
+        crumb.append(b1, s1, cur);
+      } else if (state.view === "ticket") {
+        const b1 = document.createElement("button");
+        b1.type = "button"; b1.textContent = "Control Plane"; b1.onclick = () => goOverview("recent");
+        crumb.appendChild(b1);
+        if (state.program) {
+          const s1 = document.createElement("span"); s1.className = "sep"; s1.textContent = "/";
+          const b2 = document.createElement("button");
+          b2.type = "button"; b2.textContent = state.program.ticketId; b2.onclick = () => goProgram(state.program);
+          crumb.append(s1, b2);
+        }
+        const s2 = document.createElement("span"); s2.className = "sep"; s2.textContent = "/";
+        const cur = document.createElement("span"); cur.className = "current";
+        cur.textContent = state.ticket.ticketId || state.ticket.id;
+        crumb.append(s2, cur);
+      }
+
+      const root = $("app-root");
+      root.textContent = "";
+      if (state.view === "containers") {
+        renderContainersView(root, running);
+      } else if (state.view === "program") {
+        renderProgramView(root, state.program);
+      } else if (state.view === "ticket") {
+        renderTicketDetail(root, state.ticket);
+      } else {
+        renderOverview(root, running, moves);
+      }
+    }
+
+    function renderOverview(root, running, moves) {
+      // -----------------------------------------------------------------------
+      // BAND 1: Action Required (top priority — ONLY solid amber CTA on page)
+      // -----------------------------------------------------------------------
+      if (moves.length > 0) {
+        const band = document.createElement("section"); band.className = "band";
+        const head = document.createElement("div"); head.className = "band-head";
+        const h2 = document.createElement("h2"); h2.className = "band-title urgent";
+        h2.textContent = "Needs your move";
+        const cnt = document.createElement("span"); cnt.className = "band-count"; cnt.textContent = String(moves.length);
+        h2.appendChild(cnt);
+        head.appendChild(h2);
+        band.appendChild(head);
+
+        const card = document.createElement("div"); card.className = "action-card";
+        for (const m of moves) {
+          const row = document.createElement("div"); row.className = "action-row";
+          const left = document.createElement("div"); left.style.minWidth = "0";
+          const line = document.createElement("div"); line.className = "action-id-line";
+          const id = document.createElement("span"); id.className = "action-id"; id.textContent = m.ticketId;
+          const bl = document.createElement("span"); bl.className = "action-blocker"; bl.textContent = "Blocked on commit-only-lint";
+          const ag = document.createElement("span"); ag.className = "action-age"; ag.textContent = m.age;
+          line.append(id, bl, ag);
+
+          const sub = document.createElement("p"); sub.className = "action-summary";
+          appendCodeFormatted(sub, m.summary);
+          left.append(line, sub);
+
+          const btns = document.createElement("div"); btns.className = "btn-row";
+          const bDet = document.createElement("button");
+          bDet.type = "button"; bDet.className = "btn ghost"; bDet.textContent = "Inspect";
+          bDet.onclick = () => goTicket(DATA.programs[0].nodes[4], DATA.programs[0]);
+          const bCopy = document.createElement("button");
+          bCopy.type = "button"; bCopy.className = "btn ghost"; bCopy.textContent = "Copy CLI";
+          bCopy.onclick = () => copyText(m.cli);
+          const bAct = document.createElement("button");
+          bAct.type = "button"; bAct.className = "btn primary"; bAct.textContent = "Resolve";
+          bAct.onclick = () => openActionModal(m);
+          btns.append(bDet, bCopy, bAct);
+
+          row.append(left, btns);
+          card.appendChild(row);
+        }
+        band.appendChild(card);
+        root.appendChild(band);
+      }
+
+      // -----------------------------------------------------------------------
+      // BAND 2: Running Now (calm clickable card — zero competing CTA buttons)
+      // -----------------------------------------------------------------------
+      const runBand = document.createElement("section"); runBand.className = "band";
+      if (running.length > 0) {
+        const head = document.createElement("div"); head.className = "band-head";
+        const h2 = document.createElement("h2"); h2.className = "band-title";
+        h2.textContent = "Running now";
+        const cnt = document.createElement("span"); cnt.className = "band-count"; cnt.textContent = String(running.length);
+        h2.appendChild(cnt);
+        const liveLink = document.createElement("button");
+        liveLink.type = "button"; liveLink.className = "tab-btn";
+        liveLink.textContent = "Watch live containers →";
+        liveLink.onclick = goContainers;
+        head.append(h2, liveLink);
+        runBand.appendChild(head);
+
+        const card = document.createElement("div"); card.className = "running-card";
+        for (const w of running) {
+          const row = document.createElement("button");
+          row.type = "button"; row.className = "running-row";
+          row.onclick = () => goTicket(DATA.tickets.find((t) => t.id === w.id) || DATA.tickets[0], null);
+
+          const top = document.createElement("div"); top.className = "running-top";
+          const left = document.createElement("div"); left.className = "running-left";
+          const dot = document.createElement("span"); dot.className = "pulse-dot";
+          const wid = document.createElement("span"); wid.className = "worker-id"; wid.textContent = w.ticketId;
+          const sl = document.createElement("span"); sl.className = "worker-slice"; sl.textContent = w.sliceLabel;
+          left.append(dot, wid, sl);
+
+          const metrics = document.createElement("div"); metrics.className = "running-metrics";
+          const m1 = document.createElement("strong"); m1.textContent = w.elapsed;
+          const m2 = document.createElement("span"); m2.textContent = `$${w.cost.toFixed(2)}`;
+          const m3 = document.createElement("span"); m3.textContent = "→";
+          metrics.append(m1, m2, m3);
+          top.append(left, metrics);
+
+          const sum = document.createElement("p"); sum.className = "worker-summary";
+          appendCodeFormatted(sum, w.summary);
+
+          const foot = document.createElement("div"); foot.className = "running-foot";
+          const rail = document.createElement("div"); rail.className = "stage-inline";
+          w.stages.forEach((st, idx) => {
+            if (idx > 0) {
+              const s = document.createElement("span"); s.className = "sep"; s.textContent = "→";
+              rail.appendChild(s);
+            }
+            const sp = document.createElement("span"); sp.className = st.state;
+            sp.textContent = st.state === "done" ? `${st.name} ✓` : st.name;
+            rail.appendChild(sp);
+          });
+
+          const act = document.createElement("div"); act.className = "activity-inline";
+          const cmd = document.createElement("span"); cmd.className = "cmd"; cmd.textContent = `▸ ${w.activity}`;
+          const beat = document.createElement("span"); beat.className = "beat"; beat.textContent = w.beatAge;
+          act.append(cmd, beat);
+
+          foot.append(rail, act);
+          row.append(top, sum, foot);
+          card.appendChild(row);
+        }
+        runBand.appendChild(card);
+      } else {
+        const idle = document.createElement("div"); idle.className = "idle-line";
+        const d = document.createElement("span"); d.className = "pulse-dot idle";
+        idle.append(d, document.createTextNode("Nothing running right now · All gates clear"));
+        runBand.appendChild(idle);
+      }
+      root.appendChild(runBand);
+
+      // -----------------------------------------------------------------------
+      // BAND 3: Recent Work (no duplicates of Running Now, no KPI wallpaper)
+      // -----------------------------------------------------------------------
+      const allVisible = visibleItems();
+      const sec = document.createElement("section"); sec.className = "band";
+      const sHead = document.createElement("div"); sHead.className = "band-head";
+
+      const headLeft = document.createElement("div");
+      headLeft.style.display = "flex"; headLeft.style.alignItems = "center"; headLeft.style.gap = "16px"; headLeft.style.flexWrap = "wrap";
+      const sTitle = document.createElement("h2"); sTitle.className = "band-title";
+      sTitle.textContent = state.scope === "recent" ? "Recent work" : "All history";
+
+      const tabs = document.createElement("div"); tabs.className = "filter-tabs";
+      for (const [key, label] of [["all", "All"], ["merged", "Merged"], ["escalated", "Blocked"]]) {
+        const btn = document.createElement("button");
+        btn.type = "button"; btn.className = "tab-btn";
+        btn.setAttribute("aria-pressed", String(!state.showPaused && state.statusFilter === key));
+        btn.textContent = label;
+        btn.onclick = () => { state.showPaused = false; state.statusFilter = key; state.selectedRowIndex = 0; render(); };
+        tabs.appendChild(btn);
+      }
+      const pTab = document.createElement("button");
+      pTab.type = "button"; pTab.className = "tab-btn";
+      pTab.setAttribute("aria-pressed", String(state.showPaused));
+      pTab.textContent = `Paused (${DATA.pausedPrograms.length})`;
+      pTab.onclick = () => { state.showPaused = !state.showPaused; render(); };
+      tabs.appendChild(pTab);
+      headLeft.append(sTitle, tabs);
+
+      const searchWrap = document.createElement("div"); searchWrap.className = "search-box";
+      const input = document.createElement("input");
+      input.type = "search"; input.id = "filter-input";
+      input.placeholder = "Filter...";
+      input.value = state.query;
+      input.oninput = (e) => { state.query = e.target.value; state.selectedRowIndex = 0; render(); };
+      const kbd = document.createElement("span"); kbd.className = "search-kbd"; kbd.textContent = "/";
+      searchWrap.append(input, kbd);
+
+      sHead.append(headLeft, searchWrap);
+      sec.appendChild(sHead);
+
+      const list = document.createElement("div"); list.className = "queue-list";
+      if (state.showPaused) {
+        for (const p of DATA.pausedPrograms) {
+          const row = document.createElement("div"); row.className = "queue-row"; row.style.cursor = "default";
+          const dot = document.createElement("span"); dot.className = "status-dot paused";
+          const main = document.createElement("div"); main.className = "row-main";
+          const id = document.createElement("div"); id.className = "row-id"; id.textContent = p.ticketId;
+          const sum = document.createElement("p"); sum.className = "row-summary"; sum.textContent = p.summary;
+          main.append(id, sum);
+          const empty = document.createElement("span");
+          const st = document.createElement("span"); st.className = "status-text paused"; st.textContent = "Paused";
+          const btn = document.createElement("button"); btn.type = "button"; btn.className = "btn ghost"; btn.textContent = "Copy Resume";
+          btn.onclick = () => copyText(`mambo program resume ${p.id}`, `Copied resume command for ${p.ticketId}`);
+          row.append(dot, main, empty, st, btn);
+          list.appendChild(row);
+        }
+      } else {
+        allVisible.forEach((item, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `queue-row${idx === state.selectedRowIndex ? " selected" : ""}`;
+          btn.onclick = () => { state.selectedRowIndex = idx; activateItem(item); };
+
+          const dot = document.createElement("span"); dot.className = `status-dot ${item.status}`;
+          const main = document.createElement("div"); main.className = "row-main";
+          const idLine = document.createElement("div"); idLine.className = "row-id-line";
+          const rid = document.createElement("span"); rid.className = "row-id"; rid.textContent = item.ticketId;
+          idLine.appendChild(rid);
+          if (item.kind === "program") {
+            const pk = document.createElement("span"); pk.className = "row-subtle"; pk.textContent = "· epic";
+            idLine.appendChild(pk);
+          }
+          const sum = document.createElement("p"); sum.className = "row-summary";
+          appendCodeFormatted(sum, item.summary);
+          main.append(idLine, sum);
+
+          const prog = document.createElement("div"); prog.className = "row-progress";
+          const pl = document.createElement("span"); pl.className = "prog-label"; pl.textContent = item.progressText;
+          const bar = document.createElement("div"); bar.className = "prog-bar";
+          for (const seg of item.segments) {
+            const s = document.createElement("span"); s.className = `prog-seg ${seg}`;
+            bar.appendChild(s);
+          }
+          prog.append(pl, bar);
+
+          const st = document.createElement("span"); st.className = `status-text ${item.status}`; st.textContent = item.statusLabel;
+          const meta = document.createElement("span"); meta.className = "row-meta-right";
+          const sp = document.createElement("strong"); sp.textContent = `$${item.spend.toFixed(2)}`;
+          meta.append(sp, document.createTextNode(` · ${item.age}`));
+
+          btn.append(dot, main, prog, st, meta);
+          list.appendChild(btn);
+        });
+      }
+      sec.appendChild(list);
+      root.appendChild(sec);
+    }
+
+    function renderProgramView(root, prog) {
+      const hdr = document.createElement("section"); hdr.className = "view-header";
+      const left = document.createElement("div");
+      const h1 = document.createElement("h1");
+      h1.appendChild(document.createTextNode(prog.ticketId));
+      const hb = document.createElement("span"); hb.className = `badge ${prog.status}`; hb.textContent = prog.statusLabel;
+      h1.appendChild(hb);
+      const sum = document.createElement("p"); sum.className = "summary"; appendCodeFormatted(sum, prog.summary);
+      const stats = document.createElement("div"); stats.className = "meta-strip";
+      const mkStat = (k, v) => { const s = document.createElement("span"); s.textContent = `${k}: `; const b = document.createElement("strong"); b.textContent = v; s.appendChild(b); return s; };
+      stats.append(mkStat("Progress", "4 / 5 merged"), mkStat("Active lanes", "0"), mkStat("Spend", `$${prog.spend.toFixed(2)} / $${prog.budget.toFixed(2)}`), mkStat("Program ID", prog.id));
+      left.append(h1, sum, stats);
+
+      const right = document.createElement("div"); right.className = "btn-row";
+      const bBack = document.createElement("button"); bBack.type = "button"; bBack.className = "btn ghost"; bBack.textContent = "← Overview"; bBack.onclick = () => goOverview("recent");
+      const bPause = document.createElement("button"); bPause.type = "button"; bPause.className = "btn"; bPause.textContent = "Copy Pause CLI";
+      bPause.onclick = () => copyText(`mambo program pause ${prog.id}`, "Copied pause command");
+      right.append(bBack, bPause);
+      hdr.append(left, right);
+      root.appendChild(hdr);
+
+      // Pixel-perfect diamond DAG (fixed 860x320 coordinate system)
+      const dagCard = document.createElement("section"); dagCard.className = "dag-card";
+      const dHead = document.createElement("div"); dHead.className = "dag-card-head";
+      const dh1 = document.createElement("span"); dh1.textContent = "Execution DAG & Parallel Lanes";
+      const dh2 = document.createElement("span"); dh2.textContent = "Click any ticket node to open full-width detail";
+      dHead.append(dh1, dh2); dagCard.appendChild(dHead);
+
+      const stage = document.createElement("div"); stage.className = "dag-stage";
+      const canvas = document.createElement("div"); canvas.className = "dag-canvas";
+
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("class", "dag-edges");
+      svg.setAttribute("width", "860");
+      svg.setAttribute("height", "320");
+      svg.setAttribute("viewBox", "0 0 860 320");
+
+      // Node width = 236, height = 92 -> right port = x+236, midY = y+46; left port = x, midY = y+46
+      const port = (idx, side) => {
+        const n = prog.nodes[idx];
+        return [side === "right" ? n.x + 236 : n.x, n.y + 46];
+      };
+      const pairs = [[0, 1], [0, 2], [0, 3], [1, 4], [2, 4], [3, 4]];
+      for (const [from, to] of pairs) {
+        const [x1, y1] = port(from, "right");
+        const [x2, y2] = port(to, "left");
+        const mx = (x1 + x2) / 2;
+        const path = document.createElementNS(svgNS, "path");
+        path.setAttribute("d", `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`);
+        path.setAttribute("fill", "none");
+        path.setAttribute("stroke", prog.nodes[from].status === "merged" ? "#10B981" : "#364050");
+        path.setAttribute("stroke-width", "1.75");
+        path.setAttribute("stroke-opacity", "0.75");
+        svg.appendChild(path);
+      }
+      canvas.appendChild(svg);
+
+      for (const n of prog.nodes) {
+        const node = document.createElement("button");
+        node.type = "button";
+        node.className = `dag-node ${n.status}`;
+        node.style.left = `${n.x}px`;
+        node.style.top = `${n.y}px`;
+        // Each DAG node opens ITS OWN data (zero status mismatch!)
+        node.onclick = () => goTicket(n, prog);
+
+        const nid = document.createElement("div"); nid.className = "dag-node-id"; nid.textContent = n.id;
+        const nt = document.createElement("div"); nt.className = "dag-node-title"; nt.textContent = n.title;
+        const nf = document.createElement("div"); nf.className = "dag-node-foot";
+        const bdg = document.createElement("span"); bdg.className = `badge ${n.status}`; bdg.textContent = n.statusLabel;
+        const sp = document.createElement("span"); sp.textContent = `${n.slicesShort} · $${n.spend.toFixed(2)}`;
+        nf.append(bdg, sp);
+        node.append(nid, nt, nf);
+        canvas.appendChild(node);
+      }
+
+      stage.appendChild(canvas);
+      dagCard.appendChild(stage);
+      root.appendChild(dagCard);
+
+      // Program member queue underneath DAG
+      const sec = document.createElement("section"); sec.className = "band";
+      const sHead = document.createElement("div"); sHead.className = "band-head";
+      const sTitle = document.createElement("h2"); sTitle.className = "band-title";
+      sTitle.textContent = `Program tickets`;
+      const cnt = document.createElement("span"); cnt.className = "band-count"; cnt.textContent = String(prog.nodes.length);
+      sTitle.appendChild(cnt);
+      sHead.appendChild(sTitle); sec.appendChild(sHead);
+      const list = document.createElement("div"); list.className = "queue-list";
+      for (const n of prog.nodes) {
+        const btn = document.createElement("button");
+        btn.type = "button"; btn.className = "queue-row";
+        btn.onclick = () => goTicket(n, prog);
+        const dot = document.createElement("span"); dot.className = `status-dot ${n.status}`;
+        const main = document.createElement("div"); main.className = "row-main";
+        const idl = document.createElement("div"); idl.className = "row-id-line";
+        const rid = document.createElement("span"); rid.className = "row-id"; rid.textContent = n.id;
+        idl.appendChild(rid);
+        const sm = document.createElement("p"); sm.className = "row-summary"; appendCodeFormatted(sm, n.summary);
+        main.append(idl, sm);
+        const pr = document.createElement("span"); pr.className = "prog-label"; pr.textContent = `${n.slicesShort} slices`;
+        const st = document.createElement("span"); st.className = `status-text ${n.status}`; st.textContent = n.statusLabel;
+        const meta = document.createElement("span"); meta.className = "row-meta-right";
+        const sp = document.createElement("strong"); sp.textContent = `$${n.spend.toFixed(2)}`;
+        meta.append(sp, document.createTextNode(` · ${n.age}`));
+        btn.append(dot, main, pr, st, meta);
+        list.appendChild(btn);
+      }
+      sec.appendChild(list); root.appendChild(sec);
+    }
+
+    // =========================================================================
+    // Live Containers View: Watch Parallel Sandbox Containers Stream in Real Time
+    // =========================================================================
+    function renderContainersView(root, running) {
+      const band = document.createElement("section"); band.className = "band";
+      const head = document.createElement("div"); head.className = "band-head";
+      const h2 = document.createElement("h2"); h2.className = "band-title";
+      h2.textContent = "Active agent containers";
+      const cnt = document.createElement("span"); cnt.className = "band-count"; cnt.textContent = String(running.length);
+      h2.appendChild(cnt);
+
+      const controls = document.createElement("div"); controls.className = "console-tools";
+      const bClean = document.createElement("button");
+      bClean.type = "button"; bClean.className = "mini-btn";
+      bClean.setAttribute("aria-pressed", String(state.consoleMode === "clean"));
+      bClean.textContent = "Clean";
+      bClean.onclick = () => { state.consoleMode = "clean"; render(); };
+
+      const bRaw = document.createElement("button");
+      bRaw.type = "button"; bRaw.className = "mini-btn";
+      bRaw.setAttribute("aria-pressed", String(state.consoleMode === "raw"));
+      bRaw.textContent = "Raw JSONL";
+      bRaw.onclick = () => { state.consoleMode = "raw"; render(); };
+
+      const bFollow = document.createElement("button");
+      bFollow.type = "button"; bFollow.className = "mini-btn";
+      bFollow.setAttribute("aria-pressed", String(state.followStream));
+      bFollow.textContent = state.followStream ? "● Following tail" : "Paused";
+      bFollow.onclick = () => { state.followStream = !state.followStream; render(); };
+
+      controls.append(bClean, bRaw, bFollow);
+      head.append(h2, controls);
+      band.appendChild(head);
+
+      if (running.length === 0) {
+        const idle = document.createElement("div"); idle.className = "idle-line";
+        const d = document.createElement("span"); d.className = "pulse-dot idle";
+        idle.append(d, document.createTextNode("No sandbox containers running right now · Switch to Active preview or inspect recent logs below"));
+        band.appendChild(idle);
+      } else {
+        const grid = document.createElement("div");
+        grid.className = `containers-grid${running.length === 1 ? " single" : ""}`;
+
+        for (const w of running) {
+          const card = document.createElement("article"); card.className = "container-card";
+          const ch = document.createElement("div"); ch.className = "container-head";
+          const ct = document.createElement("div"); ct.className = "container-title";
+          const dot = document.createElement("span"); dot.className = "pulse-dot";
+          const tid = document.createElement("span"); tid.className = "worker-id"; tid.textContent = w.ticketId;
+          const sl = document.createElement("span"); sl.className = "worker-slice"; sl.textContent = `${w.sliceLabel} · ${w.stage}`;
+          ct.append(dot, tid, sl);
+
+          const headBtns = document.createElement("div"); headBtns.className = "btn-row";
+          const expBtn = document.createElement("button");
+          expBtn.type = "button"; expBtn.className = "mini-btn"; expBtn.textContent = "Expand ⤢";
+          expBtn.title = "Open full-screen log reader";
+          expBtn.onclick = () => openConsoleModal({
+            title: `${w.ticketId} · ${w.sliceLabel} · ${w.stage}`,
+            container: `${w.container} (proxy: ${w.proxy})`,
+            isLive: true,
+            streamId: w.id,
+            lines: w.lines,
+            footLeft: () => `${w.seq} chunks · ${w.bytesKb} KB / 8 MiB cap`,
+            footRight: "Redacted · 7d retention (30d if failed)"
+          });
+          const openBtn = document.createElement("button");
+          openBtn.type = "button"; openBtn.className = "btn ghost"; openBtn.textContent = "Ticket →";
+          openBtn.onclick = () => goTicket(DATA.tickets.find((t) => t.id === w.id) || DATA.tickets[0], null);
+          headBtns.append(expBtn, openBtn);
+          ch.append(ct, headBtns);
+
+          const sub = document.createElement("div"); sub.className = "container-subbar";
+          const cid = document.createElement("span"); cid.className = "container-id-chip";
+          cid.title = `Sandbox: ${w.container} · Proxy: ${w.proxy}`;
+          cid.textContent = `${w.container}`;
+          const cmeta = document.createElement("span");
+          cmeta.setAttribute("data-meta-for", w.id);
+          cmeta.textContent = `${w.elapsed} · seq ${w.seq} · $${w.cost.toFixed(2)}`;
+          sub.append(cid, cmeta);
+
+          const term = document.createElement("div");
+          term.className = "transcript-panel";
+          term.setAttribute("data-stream-for", w.id);
+          w.lines.forEach((line, idx) => term.appendChild(buildTranscriptLineEl(line, idx, state.consoleMode)));
+
+          const foot = document.createElement("div"); foot.className = "console-foot";
+          const fLeft = document.createElement("span");
+          fLeft.setAttribute("data-foot-for", w.id);
+          fLeft.textContent = `${w.seq} chunks · ${w.bytesKb} KB / 8 MiB cap`;
+          const fRight = document.createElement("span"); fRight.className = "retention-tag live";
+          fRight.textContent = "Redacted · 7d retention (30d if failed)";
+          foot.append(fLeft, fRight);
+
+          card.append(ch, sub, term, foot);
+          grid.appendChild(card);
+          requestAnimationFrame(() => { if (state.followStream) term.scrollTop = term.scrollHeight; });
+        }
+        band.appendChild(grid);
+      }
+      root.appendChild(band);
+
+      // Post-mortem access: recent completed runs + 1 pruned example
+      const pmBand = document.createElement("section"); pmBand.className = "band";
+      const pmHead = document.createElement("div"); pmHead.className = "band-head";
+      const pmTitle = document.createElement("h2"); pmTitle.className = "band-title";
+      pmTitle.textContent = "Post-mortem transcripts (bounded retention)";
+      pmHead.appendChild(pmTitle);
+      pmBand.appendChild(pmHead);
+
+      const list = document.createElement("div"); list.className = "queue-list";
+      const postMortems = [
+        { item: DATA.programs[0].nodes[4], parent: DATA.programs[0], container: "mambo-engine (tickets)", ret: "Hot · 30d (escalated)", retCls: "escalated" },
+        { item: DATA.tickets[1], parent: null, container: "mambo-plane-a-01a2c372-code", ret: "Hot · 7d (merged)", retCls: "merged" },
+        { item: DATA.programs[1], parent: null, container: "mambo-plane-a-01a2a98d-code", ret: "Pruned after 7d", retCls: "paused" }
+      ];
+      for (const pm of postMortems) {
+        const btn = document.createElement("button");
+        btn.type = "button"; btn.className = "queue-row";
+        btn.onclick = () => goTicket(pm.item, pm.parent);
+        const dot = document.createElement("span"); dot.className = `status-dot ${pm.item.status}`;
+        const main = document.createElement("div"); main.className = "row-main";
+        const idl = document.createElement("div"); idl.className = "row-id-line";
+        const rid = document.createElement("span"); rid.className = "row-id"; rid.textContent = pm.item.ticketId || pm.item.id;
+        const csub = document.createElement("span"); csub.className = "row-subtle"; csub.textContent = `· ${pm.container}`;
+        idl.append(rid, csub);
+        const sm = document.createElement("p"); sm.className = "row-summary"; appendCodeFormatted(sm, pm.item.summary);
+        main.append(idl, sm);
+        const pr = document.createElement("span"); pr.className = "prog-label"; pr.textContent = `${(pm.item.stages || []).length} stages`;
+        const st = document.createElement("span"); st.className = `status-text ${pm.retCls}`; st.textContent = pm.ret;
+        const meta = document.createElement("span"); meta.className = "row-meta-right";
+        meta.textContent = pm.item.age;
+        btn.append(dot, main, pr, st, meta);
+        list.appendChild(btn);
+      }
+      pmBand.appendChild(list);
+      root.appendChild(pmBand);
+    }
+
+    // =========================================================================
+    // Level 3: Full-Width 2-Column Ticket Detail Workspace (Clickable Stage Logs)
+    // =========================================================================
+    function renderTicketDetail(root, item) {
+      const displayId = item.ticketId || item.id;
+      const reqId = item.reqId || item.id;
+      const stages = item.stages || [];
+      const activeStage = stages[state.selectedStageIdx] || stages[stages.length - 1] || null;
+      const consoleInfo = stageConsoleData(item, activeStage);
+
+      // Full-width Header
+      const hdr = document.createElement("section"); hdr.className = "view-header";
+      const left = document.createElement("div");
+      const h1 = document.createElement("h1");
+      h1.appendChild(document.createTextNode(displayId));
+      const hb = document.createElement("span"); hb.className = `badge ${item.status}`; hb.textContent = item.statusLabel;
+      h1.appendChild(hb);
+      const sum = document.createElement("p"); sum.className = "summary"; appendCodeFormatted(sum, item.summary);
+      const stats = document.createElement("div"); stats.className = "meta-strip";
+      const mkStat = (k, v) => { const s = document.createElement("span"); s.textContent = `${k}: `; const b = document.createElement("strong"); b.textContent = v; s.appendChild(b); return s; };
+      stats.append(
+        mkStat("Rolled-up spend", `$${item.spend.toFixed(2)}`),
+        mkStat("Slices", `${item.slices?.length || 0} planned`),
+        mkStat("Updated", item.age),
+        mkStat("Request ID", reqId)
+      );
+      left.append(h1, sum, stats);
+
+      const right = document.createElement("div"); right.className = "btn-row";
+      const bBack = document.createElement("button");
+      bBack.type = "button"; bBack.className = "btn ghost";
+      bBack.textContent = state.program ? `← ${state.program.ticketId}` : "← Overview";
+      bBack.onclick = () => state.program ? goProgram(state.program) : goOverview("recent");
+      right.appendChild(bBack);
+      if (item.escalation) {
+        const bCopy = document.createElement("button");
+        bCopy.type = "button"; bCopy.className = "btn ghost"; bCopy.textContent = "Copy Resolve CLI";
+        bCopy.onclick = () => copyText(item.escalation.cli);
+        const bRes = document.createElement("button");
+        bRes.type = "button"; bRes.className = "btn primary"; bRes.textContent = "Resolve Escalation";
+        bRes.onclick = () => openActionModal({ ticketId: displayId, actionLabel: "Resolve Escalation", summary: item.escalation.detail, cli: item.escalation.cli });
+        right.append(bCopy, bRes);
+      }
+      hdr.append(left, right);
+      root.appendChild(hdr);
+
+      if (item.escalation) {
+        const eb = document.createElement("section"); eb.className = "escalation-banner";
+        const eLeft = document.createElement("div");
+        const eh = document.createElement("h3"); eh.textContent = `Parked at gate: ${item.escalation.gate}`;
+        const ep = document.createElement("p"); ep.textContent = item.escalation.detail;
+        eLeft.append(eh, ep);
+        eb.appendChild(eLeft);
+        root.appendChild(eb);
+      }
+
+      // True 2-Column Full-Width Split: Left = Slices + Clickable Stages, Right = Selected Stage Console + Provenance
+      const grid = document.createElement("div"); grid.className = "detail-grid";
+      const leftCol = document.createElement("div"); leftCol.className = "detail-col";
+
+      // Slices Card
+      const sCard = document.createElement("section"); sCard.className = "card";
+      const sHead = document.createElement("div"); sHead.className = "card-head";
+      const sh2 = document.createElement("h2"); sh2.textContent = `Planned Slices (${item.slices?.length || 0})`;
+      const ssub = document.createElement("span"); ssub.className = "sub"; ssub.textContent = "Click a slice to highlight";
+      sHead.append(sh2, ssub); sCard.appendChild(sHead);
+
+      (item.slices || []).forEach((sl, idx) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = `slice-row${idx === state.selectedSliceIdx ? " active-slice" : ""}`;
+        row.onclick = () => { state.selectedSliceIdx = idx; render(); };
+
+        const num = document.createElement("span"); num.className = "slice-num"; num.textContent = sl.num;
+        const desc = document.createElement("div"); desc.className = "slice-desc"; appendCodeFormatted(desc, sl.title);
+        const st = document.createElement("span"); st.className = `badge ${sl.status}`; st.textContent = sl.status === "paused" ? "queued" : sl.status;
+        const cost = document.createElement("span"); cost.className = "slice-cost"; cost.textContent = sl.meta;
+        row.append(num, desc, st, cost);
+        sCard.appendChild(row);
+      });
+      leftCol.appendChild(sCard);
+
+      // Clickable Stages Card
+      const stCard = document.createElement("section"); stCard.className = "card";
+      const stHead = document.createElement("div"); stHead.className = "card-head";
+      const sth2 = document.createElement("h2"); sth2.textContent = `Stage Timeline (${stages.length})`;
+      const stsub = document.createElement("span"); stsub.className = "sub"; stsub.textContent = "Click any stage to inspect its container log";
+      stHead.append(sth2, stsub); stCard.appendChild(stHead);
+
+      stages.forEach((s, idx) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = `stage-row${idx === state.selectedStageIdx ? " active-stage" : ""}`;
+        row.onclick = () => { state.selectedStageIdx = idx; render(); };
+
+        const nm = document.createElement("span"); nm.className = "stage-name"; nm.textContent = s.name;
+        const vb = document.createElement("span");
+        const bCls = s.verdict === "running" ? "running" : s.verdict === "escalated" ? "escalated" : "merged";
+        vb.className = `badge ${bCls}`; vb.textContent = s.verdict;
+        const meta = document.createElement("span"); meta.className = "stage-meta";
+        meta.textContent = `${plural(s.calls, "call")} · ${s.cost} · ${s.model}`;
+        const bw = document.createElement("div"); bw.className = "dur-bar-wrap";
+        const bar = document.createElement("div"); bar.className = `dur-bar${bCls === "merged" ? " ok" : ""}`;
+        bar.style.width = `${s.pct || 20}%`;
+        bw.appendChild(bar);
+        const dur = document.createElement("span"); dur.className = "stage-dur"; dur.textContent = s.dur || "—";
+        row.append(nm, vb, meta, bw, dur);
+        stCard.appendChild(row);
+      });
+      leftCol.appendChild(stCard);
+
+      // Right Sticky Column: Selected Stage Console + Provenance Facts
+      const rightCol = document.createElement("div"); rightCol.className = "detail-col sticky-col";
+
+      const trCard = document.createElement("section"); trCard.className = "card";
+      const trHead = document.createElement("div"); trHead.className = "card-head";
+      const trh2 = document.createElement("h2");
+      trh2.textContent = activeStage ? `Stage Log · ${activeStage.name}` : "Stage Log";
+
+      const tools = document.createElement("div"); tools.className = "console-tools";
+      const bClean = document.createElement("button");
+      bClean.type = "button"; bClean.className = "mini-btn";
+      bClean.setAttribute("aria-pressed", String(state.consoleMode === "clean"));
+      bClean.textContent = "Clean";
+      bClean.onclick = () => { state.consoleMode = "clean"; render(); };
+      const bRaw = document.createElement("button");
+      bRaw.type = "button"; bRaw.className = "mini-btn";
+      bRaw.setAttribute("aria-pressed", String(state.consoleMode === "raw"));
+      bRaw.textContent = "Raw";
+      bRaw.onclick = () => { state.consoleMode = "raw"; render(); };
+      tools.append(bClean, bRaw);
+      if (!consoleInfo.isPruned) {
+        const bExp = document.createElement("button");
+        bExp.type = "button"; bExp.className = "mini-btn";
+        bExp.textContent = "Expand ⤢";
+        bExp.title = "Open full-screen log reader";
+        bExp.onclick = () => openConsoleModal({
+          title: `${displayId} · ${activeStage ? activeStage.name : "stage"}`,
+          container: consoleInfo.containerName,
+          isLive: consoleInfo.isLive,
+          streamId: consoleInfo.streamId,
+          lines: consoleInfo.lines,
+          footLeft: () => `${consoleInfo.lines.length} events shown`,
+          footRight: consoleInfo.retention.label
+        });
+        tools.appendChild(bExp);
+      }
+      trHead.append(trh2, tools);
+      trCard.appendChild(trHead);
+
+      const subbar = document.createElement("div"); subbar.className = "container-subbar";
+      const cid = document.createElement("span"); cid.className = "container-id-chip";
+      cid.textContent = consoleInfo.containerName;
+      const rtag = document.createElement("span"); rtag.className = `retention-tag ${consoleInfo.retention.cls}`;
+      rtag.textContent = consoleInfo.retention.label;
+      subbar.append(cid, rtag);
+      trCard.appendChild(subbar);
+
+      if (consoleInfo.isPruned) {
+        const pb = document.createElement("div"); pb.className = "pruned-box";
+        const st = document.createElement("strong"); st.textContent = "Detailed stage transcript pruned after 7 days.";
+        const p1 = document.createElement("span"); p1.textContent = "Permanent summary preserved: verdict, duration, model calls, spend, and git commit evidence remain intact.";
+        pb.append(st, p1);
+        trCard.appendChild(pb);
+      } else {
+        const trBox = document.createElement("div"); trBox.className = "transcript-panel";
+        if (consoleInfo.streamId) trBox.setAttribute("data-stream-for", consoleInfo.streamId);
+        consoleInfo.lines.forEach((line, idx) => trBox.appendChild(buildTranscriptLineEl(line, idx, state.consoleMode)));
+        trCard.appendChild(trBox);
+        requestAnimationFrame(() => { if (state.followStream && consoleInfo.isLive) trBox.scrollTop = trBox.scrollHeight; });
+      }
+      rightCol.appendChild(trCard);
+
+      const fCard = document.createElement("section"); fCard.className = "card";
+      const fHead = document.createElement("div"); fHead.className = "card-head";
+      const fh2 = document.createElement("h2"); fh2.textContent = "Run Provenance";
+      fHead.appendChild(fh2); fCard.appendChild(fHead);
+      const fg = document.createElement("div"); fg.className = "facts-grid";
+      const facts = [
+        ["Request ID", reqId],
+        ["Runtime", consoleInfo.isEngineStage ? "mambo-engine" : "sandbox container"],
+        ["Rolled-up Spend", `$${item.spend.toFixed(2)}`],
+        ["Last Updated", item.age]
+      ];
+      for (const [k, v] of facts) {
+        const fi = document.createElement("div"); fi.className = "fact-item";
+        const fk = document.createElement("div"); fk.className = "k"; fk.textContent = k;
+        const fv = document.createElement("div"); fv.className = "v"; fv.textContent = v;
+        fi.append(fk, fv); fg.appendChild(fi);
+      }
+      fCard.appendChild(fg);
+      rightCol.appendChild(fCard);
+
+      grid.append(leftCol, rightCol);
+      root.appendChild(grid);
+    }
+
+    function activateItem(item) {
+      if (item.kind === "program" && item.nodes.length > 0) {
+        goProgram(item);
+      } else {
+        goTicket(item, null);
+      }
+    }
+
+    // =========================================================================
+    // Full-Screen Log Reader Modal
+    // =========================================================================
+    const consoleModal = $("console-modal");
+    let activeConsoleCtx = null;
+    let consoleFilterQuery = "";
+
+    function renderConsoleModalBody() {
+      if (!activeConsoleCtx) return;
+      const body = $("cm-body");
+      body.textContent = "";
+      const q = consoleFilterQuery.trim().toLowerCase();
+      let shown = 0;
+      activeConsoleCtx.lines.forEach((line, idx) => {
+        const haystack = state.consoleMode === "raw"
+          ? formatRawJsonl(line, idx).toLowerCase()
+          : `${line.t} ${line.kind} ${line.msg}`.toLowerCase();
+        if (q && !haystack.includes(q)) return;
+        body.appendChild(buildTranscriptLineEl(line, idx, state.consoleMode));
+        shown += 1;
+      });
+      if (shown === 0) {
+        const empty = document.createElement("div");
+        empty.style.color = "var(--mambo-dim)";
+        empty.textContent = q ? `No lines matching "${consoleFilterQuery}".` : "No log events recorded.";
+        body.appendChild(empty);
+      }
+      $("cm-clean").setAttribute("aria-pressed", String(state.consoleMode === "clean"));
+      $("cm-raw").setAttribute("aria-pressed", String(state.consoleMode === "raw"));
+      $("cm-follow").style.display = activeConsoleCtx.isLive ? "" : "none";
+      $("cm-follow").setAttribute("aria-pressed", String(state.followStream));
+      $("cm-follow").textContent = state.followStream ? "● Following" : "Paused";
+      $("cm-foot-left").textContent = typeof activeConsoleCtx.footLeft === "function" ? activeConsoleCtx.footLeft() : activeConsoleCtx.footLeft;
+      $("cm-foot-right").textContent = activeConsoleCtx.footRight;
+      if (state.followStream && activeConsoleCtx.isLive && !q) {
+        requestAnimationFrame(() => { body.scrollTop = body.scrollHeight; });
+      }
+    }
+
+    function openConsoleModal(ctx) {
+      activeConsoleCtx = ctx;
+      consoleFilterQuery = "";
+      $("cm-filter").value = "";
+      $("cm-title").textContent = ctx.title;
+      $("cm-container").textContent = ctx.container;
+      $("cm-dot").classList.toggle("idle", !ctx.isLive);
+      renderConsoleModalBody();
+      consoleModal.showModal();
+    }
+
+    $("cm-close").onclick = () => consoleModal.close();
+    $("cm-filter").oninput = (e) => { consoleFilterQuery = e.target.value; renderConsoleModalBody(); };
+    $("cm-clean").onclick = () => { state.consoleMode = "clean"; renderConsoleModalBody(); render(); };
+    $("cm-raw").onclick = () => { state.consoleMode = "raw"; renderConsoleModalBody(); render(); };
+    $("cm-follow").onclick = () => { state.followStream = !state.followStream; renderConsoleModalBody(); render(); };
+    $("cm-copy").onclick = () => {
+      if (!activeConsoleCtx) return;
+      const text = activeConsoleCtx.lines.map((l, idx) =>
+        state.consoleMode === "raw" ? formatRawJsonl(l, idx) : `${l.t} [${l.kind.toUpperCase()}] ${l.msg}`
+      ).join("\n");
+      copyText(text, "Copied stage log to clipboard");
+    };
+    consoleModal.addEventListener("close", () => { activeConsoleCtx = null; });
+
+    // =========================================================================
+    // Host Action Modal
+    // =========================================================================
+    const actionModal = $("action-modal");
+    let pendingAction = null;
+
+    function openActionModal(move) {
+      pendingAction = move;
+      $("modal-title").textContent = `${move.actionLabel} — ${move.ticketId}`;
+      $("modal-desc").textContent = move.summary;
+      $("modal-cmd").textContent = move.cli;
+      actionModal.showModal();
+    }
+
+    actionModal.addEventListener("close", () => {
+      const val = actionModal.returnValue;
+      actionModal.returnValue = "";
+      if (!pendingAction) return;
+      if (val === "copy") copyText(pendingAction.cli);
+      else if (val === "confirm") showToast(`Sent ${pendingAction.actionLabel} via host bridge (Ticket 2 preview)`);
+      pendingAction = null;
+    });
+
+    if (!("closedBy" in HTMLDialogElement.prototype)) {
+      const outside = (e, dlg) => {
+        const r = dlg.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+        let pressedOutside = false;
+        dlg.addEventListener("pointerdown", (e) => { pressedOutside = outside(e, dlg); });
+        dlg.addEventListener("pointerup", (e) => { if (pressedOutside && outside(e, dlg)) dlg.close(); });
+      }
+    }
+
+    // =========================================================================
+    // Controls, Live Cursor Simulator (?after_seq=N) & Keyboard Shortcuts
+    // =========================================================================
+    function syncNavButtons() {
+      $("nav-overview").setAttribute("aria-pressed", String(state.view === "overview" && state.scope === "recent"));
+      $("nav-containers").setAttribute("aria-pressed", String(state.view === "containers"));
+      $("nav-history").setAttribute("aria-pressed", String(state.view === "overview" && state.scope === "all"));
+
+      $("sim-active").setAttribute("aria-pressed", String(state.view === "overview" && !state.simulateIdle));
+      $("sim-containers").setAttribute("aria-pressed", String(state.view === "containers"));
+      $("sim-idle").setAttribute("aria-pressed", String(state.view === "overview" && state.simulateIdle));
+      $("sim-program").setAttribute("aria-pressed", String(state.view === "program"));
+      $("sim-ticket").setAttribute("aria-pressed", String(state.view === "ticket"));
+    }
+
+    $("home-btn").onclick = () => goOverview("recent");
+    $("nav-overview").onclick = () => goOverview("recent");
+    $("nav-containers").onclick = () => { state.simulateIdle = false; goContainers(); };
+    $("nav-history").onclick = () => goOverview("all");
+
+    $("sim-active").onclick = () => { state.simulateIdle = false; goOverview("recent"); };
+    $("sim-containers").onclick = () => { state.simulateIdle = false; goContainers(); };
+    $("sim-idle").onclick = () => { state.simulateIdle = true; goOverview("recent"); };
+    $("sim-program").onclick = () => goProgram(DATA.programs[0]);
+    $("sim-ticket").onclick = () => goTicket(DATA.tickets[0], null);
+
+    // Simulate incremental ?after_seq=N streaming without re-rendering the page
+    const streamCursors = new Map();
+    setInterval(() => {
+      if (state.simulateIdle || !state.followStream) return;
+      if (state.view !== "containers" && state.view !== "ticket") return;
+      const now = new Date().toTimeString().slice(0, 8);
+      for (const w of DATA.runningNow) {
+        if (!w.streamQueue || w.streamQueue.length === 0) continue;
+        const nextIdx = streamCursors.get(w.id) || 0;
+        if (nextIdx >= w.streamQueue.length) continue;
+        const next = w.streamQueue[nextIdx];
+        streamCursors.set(w.id, nextIdx + 1);
+        w.seq += 1;
+        w.bytesKb += 4;
+        const line = { seq: w.seq, t: now, kind: next.kind, msg: next.msg };
+        w.lines.push(line);
+        w.activity = next.msg;
+
+        const el = document.querySelector(`[data-stream-for="${w.id}"]`);
+        if (el) {
+          el.appendChild(buildTranscriptLineEl(line, w.lines.length - 1, state.consoleMode));
+          el.scrollTop = el.scrollHeight;
+        }
+        if (consoleModal.open && activeConsoleCtx && activeConsoleCtx.streamId === w.id) {
+          const q = consoleFilterQuery.trim().toLowerCase();
+          const haystack = state.consoleMode === "raw"
+            ? formatRawJsonl(line, w.lines.length - 1).toLowerCase()
+            : `${line.t} ${line.kind} ${line.msg}`.toLowerCase();
+          if (!q || haystack.includes(q)) {
+            const cmBody = $("cm-body");
+            cmBody.appendChild(buildTranscriptLineEl(line, w.lines.length - 1, state.consoleMode));
+            if (!q) cmBody.scrollTop = cmBody.scrollHeight;
+          }
+          $("cm-foot-left").textContent = typeof activeConsoleCtx.footLeft === "function" ? activeConsoleCtx.footLeft() : activeConsoleCtx.footLeft;
+        }
+        const meta = document.querySelector(`[data-meta-for="${w.id}"]`);
+        if (meta) meta.textContent = `${w.elapsed} · seq ${w.seq} · $${w.cost.toFixed(2)}`;
+        const foot = document.querySelector(`[data-foot-for="${w.id}"]`);
+        if (foot) foot.textContent = `${w.seq} chunks · ${w.bytesKb} KB / 8 MiB cap`;
+      }
+    }, 2500);
+
+    document.addEventListener("keydown", (e) => {
+      if (actionModal.open || consoleModal.open) return;
+      if (document.activeElement?.tagName === "INPUT") {
+        if (e.key === "Escape") document.activeElement.blur();
+        return;
+      }
+      if (e.key === "/" && state.view === "overview") {
+        e.preventDefault(); $("filter-input")?.focus();
+      } else if ((e.key === "j" || e.key === "ArrowDown") && state.view === "overview") {
+        const items = visibleItems();
+        if (items.length) { state.selectedRowIndex = (state.selectedRowIndex + 1) % items.length; render(); }
+      } else if ((e.key === "k" || e.key === "ArrowUp") && state.view === "overview") {
+        const items = visibleItems();
+        if (items.length) { state.selectedRowIndex = (state.selectedRowIndex - 1 + items.length) % items.length; render(); }
+      } else if (e.key === "Enter" && state.view === "overview") {
+        const items = visibleItems();
+        if (items[state.selectedRowIndex]) activateItem(items[state.selectedRowIndex]);
+      } else if (e.key === "Escape") {
+        if (state.view === "ticket") state.program ? goProgram(state.program) : goOverview("recent");
+        else if (state.view === "program" || state.view === "containers") goOverview("recent");
+      }
+    });
+
+    syncNavButtons();
+    render();
+  </script>
+</body>
+</html>
