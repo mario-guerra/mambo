@@ -963,6 +963,58 @@ fn prepare(
     })
 }
 
+/// The explicit container environment for the selected harness. All three
+/// arms share the same facade lease and identity; only the variable names
+/// differ (ADR-0003 seam).
+fn harness_environment(
+    harness: adapters::Harness,
+    lease: &FacadeLease,
+    identity: &StageIdentityValues,
+) -> BTreeMap<OsString, OsString> {
+    match harness {
+        adapters::Harness::Codex => facade_environment(&lease.token, identity),
+        adapters::Harness::Claude => adapters::claude_facade_environment(
+            &lease.base_url,
+            &lease.token,
+            identity,
+            &lease.pinned_model,
+        ),
+        adapters::Harness::MamboAgent => adapters::mambo_agent_facade_environment(
+            &lease.base_url,
+            &lease.token,
+            identity,
+            &lease.pinned_model,
+        ),
+    }
+}
+
+/// The shell-free launch argv for the selected harness. All three arms share
+/// the same assembled instructions and stage container; only the harness
+/// invocation differs (ADR-0003 seam).
+fn harness_argv(
+    harness: adapters::Harness,
+    container: &str,
+    lease: &FacadeLease,
+    max_turns: Option<u64>,
+    instructions: &str,
+) -> Vec<String> {
+    match harness {
+        adapters::Harness::Codex => adapters::codex_exec_argv(
+            container,
+            &lease.base_url,
+            &lease.pinned_model,
+            instructions,
+        ),
+        adapters::Harness::Claude => adapters::claude_exec_argv(container, max_turns, instructions),
+        adapters::Harness::MamboAgent => adapters::mambo_agent_exec_argv(
+            container,
+            max_turns,
+            adapters::mambo_agent_max_context_tokens(&lease.pinned_model),
+            instructions,
+        ),
+    }
+}
+
 /// Run one execution stage end to end. The returned report's artifact
 /// references are exactly the store-returned SHA-256 digests; on failure the
 /// taxonomy follows the established stage-runner classification and all
@@ -1441,14 +1493,8 @@ fn execute(
     let environment = lifecycle
         .lease
         .as_ref()
-        .map_or_else(BTreeMap::new, |lease| match request.harness {
-            adapters::Harness::Codex => facade_environment(&lease.token, &identity),
-            adapters::Harness::Claude => adapters::claude_facade_environment(
-                &lease.base_url,
-                &lease.token,
-                &identity,
-                &lease.pinned_model,
-            ),
+        .map_or_else(BTreeMap::new, |lease| {
+            harness_environment(request.harness, lease, &identity)
         });
 
     // SALSA-3-42: live transcript tail for probabilistic stages only.
@@ -1739,19 +1785,13 @@ fn execute(
             // Same instructions, same review protocol, same facade lease:
             // the harness changes only how the agent process launches
             // (ADR-0003 seam).
-            match request.harness {
-                adapters::Harness::Codex => adapters::codex_exec_argv(
-                    &container,
-                    &lease.base_url,
-                    &lease.pinned_model,
-                    &instructions,
-                ),
-                adapters::Harness::Claude => adapters::claude_exec_argv(
-                    &container,
-                    contract.budgets.max_agent_turns,
-                    &instructions,
-                ),
-            }
+            harness_argv(
+                request.harness,
+                &container,
+                lease,
+                contract.budgets.max_agent_turns,
+                &instructions,
+            )
         };
         let mut child = deps
             .supervisor
@@ -3405,6 +3445,149 @@ impl FacadeAccess for GatewayFacadeAccess<'_> {
 
     fn drain_events(&mut self) -> Vec<FacadeEvent> {
         self.handle.take_events()
+    }
+}
+
+#[cfg(test)]
+mod harness_launch_tests {
+    use super::*;
+
+    fn lease(pinned_model: &str) -> FacadeLease {
+        FacadeLease {
+            registration_id: "registration-1".to_owned(),
+            token: "fake-bearer-token-value".to_owned(),
+            base_url: "http://host.docker.internal:43117/v1".to_owned(),
+            pinned_model: pinned_model.to_owned(),
+        }
+    }
+
+    fn identity() -> StageIdentityValues {
+        StageIdentityValues {
+            request_id: "r1".to_owned(),
+            stage_id: "s1".to_owned(),
+            stage_name: "code".to_owned(),
+        }
+    }
+
+    #[test]
+    fn mambo_agent_launch_uses_the_facade_env_contract_and_keeps_the_token_out_of_argv() {
+        let lease = lease("deepseek/deepseek-v4.1-flash-1214");
+        let env = harness_environment(adapters::Harness::MamboAgent, &lease, &identity());
+        let expected = BTreeMap::from([
+            (
+                OsString::from("MAMBO_GATEWAY_BASE_URL"),
+                OsString::from("http://host.docker.internal:43117"),
+            ),
+            (
+                OsString::from("MAMBO_STAGE_TOKEN"),
+                OsString::from("fake-bearer-token-value"),
+            ),
+            (
+                OsString::from("MAMBO_MODEL"),
+                OsString::from("deepseek/deepseek-v4.1-flash-1214"),
+            ),
+            (OsString::from("MAMBO_REQUEST_ID"), OsString::from("r1")),
+            (OsString::from("MAMBO_STAGE_ID"), OsString::from("s1")),
+            (OsString::from("MAMBO_STAGE_NAME"), OsString::from("code")),
+        ]);
+        assert_eq!(env, expected);
+
+        let argv = harness_argv(
+            adapters::Harness::MamboAgent,
+            "mambo-plane-a-r1-s1",
+            &lease,
+            Some(40),
+            "do the work",
+        );
+        assert!(argv.contains(&"mambo-agent".to_owned()));
+        assert!(
+            argv.iter()
+                .all(|arg| !arg.contains("fake-bearer-token-value")),
+            "the lease token must never appear in argv: {argv:?}"
+        );
+    }
+
+    #[test]
+    fn mambo_agent_launch_wires_workspace_turns_and_model_context_window() {
+        let model = "deepseek/deepseek-v4.1-flash-1214";
+        let argv = harness_argv(
+            adapters::Harness::MamboAgent,
+            "container",
+            &lease(model),
+            Some(40),
+            "do the work",
+        );
+        let value_after = |flag: &str| {
+            let index = argv
+                .iter()
+                .position(|arg| arg == flag)
+                .unwrap_or_else(|| panic!("missing {flag}"));
+            argv[index + 1].as_str()
+        };
+        assert_eq!(value_after("--workspace"), "/workspace");
+        assert_eq!(value_after("--max-turns"), "40");
+        assert_eq!(value_after("--max-context-tokens"), "128000");
+        assert_eq!(
+            argv.last().unwrap(),
+            &"--instructions=do the work".to_owned()
+        );
+
+        let unknown = harness_argv(
+            adapters::Harness::MamboAgent,
+            "container",
+            &lease("unknown/model"),
+            Some(40),
+            "do the work",
+        );
+        let at = unknown
+            .iter()
+            .position(|arg| arg == "--max-context-tokens")
+            .unwrap();
+        assert_eq!(unknown[at + 1], "100000");
+    }
+
+    #[test]
+    fn claude_and_codex_launch_arms_are_unchanged() {
+        let lease = lease("routed-model");
+        let identity = identity();
+        assert_eq!(
+            harness_environment(adapters::Harness::Codex, &lease, &identity),
+            facade_environment(&lease.token, &identity)
+        );
+        assert_eq!(
+            harness_environment(adapters::Harness::Claude, &lease, &identity),
+            adapters::claude_facade_environment(
+                &lease.base_url,
+                &lease.token,
+                &identity,
+                &lease.pinned_model,
+            )
+        );
+        assert_eq!(
+            harness_argv(
+                adapters::Harness::Codex,
+                "container",
+                &lease,
+                Some(40),
+                "do the work",
+            ),
+            adapters::codex_exec_argv(
+                "container",
+                &lease.base_url,
+                &lease.pinned_model,
+                "do the work",
+            )
+        );
+        assert_eq!(
+            harness_argv(
+                adapters::Harness::Claude,
+                "container",
+                &lease,
+                Some(40),
+                "do the work",
+            ),
+            adapters::claude_exec_argv("container", Some(40), "do the work")
+        );
     }
 }
 

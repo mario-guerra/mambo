@@ -1,6 +1,6 @@
-base = "efde9388c6eca4441970227078b61129132e3aad"
+base = "c38bb51925286a8ac7dc16a3509cc93c366154bd"
 
 [[declarations]]
-path = "crates/mambo-agent/src/tools.rs"
-categories = ["deletion"]
-justification = "Relocated the T1 shared tool implementation verbatim into crates/mambo-agent/src/tools/mod.rs as the T2 shared tool core module; the deleted file's behavior and unit tests are preserved unchanged in the replacement module."
+path = "crates/stage-runner/tests/execution_runner.rs"
+categories = ["test-path"]
+justification = "Added the mambo_agent_harness_swaps_the_launch_without_touching_the_lifecycle integration test to exercise the new Harness::MamboAgent launch through the existing spawn/transcript lifecycle; no existing test was removed or weakened."

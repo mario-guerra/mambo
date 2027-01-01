@@ -1020,6 +1020,88 @@ fn claude_harness_swaps_the_launch_without_touching_the_lifecycle() {
     assert_eq!(&argv[argv.len() - 2], "--");
 }
 
+/// MAMBO-40175-03: the native `mambo-agent` harness plugs into the same
+/// spawn/transcript lifecycle with the verified env contract and the
+/// shell-free argv (no lease token in argv, model context window wired).
+#[test]
+fn mambo_agent_harness_swaps_the_launch_without_touching_the_lifecycle() {
+    let mut harness = Harness::new("code", WorkloadScript::CommitAndSucceed);
+    harness.harness = stage_runner::adapters::Harness::MamboAgent;
+    let report = harness.run().unwrap();
+    assert_eq!(report.verdict, StageVerdict::Report);
+    assert_eq!(report.artifacts[0].name, "patch.v1");
+
+    let events = harness.event_names();
+    assert!(events.contains(&"harness_selected"));
+    assert!(harness.events.0.iter().any(
+        |event| matches!(event, ExecutionEvent::HarnessSelected { harness } if harness == "mambo-agent")
+    ));
+
+    let environment = harness.sandbox.launch_environment.clone().unwrap();
+    assert_eq!(
+        environment.get(&OsString::from("MAMBO_GATEWAY_BASE_URL")),
+        Some(&OsString::from("http://host.docker.internal:43117")),
+        "the lease /v1 suffix is stripped for mambo-agent"
+    );
+    assert_eq!(
+        environment.get(&OsString::from("MAMBO_STAGE_TOKEN")),
+        Some(&OsString::from("fake-bearer-token-value"))
+    );
+    assert_eq!(
+        environment.get(&OsString::from("MAMBO_MODEL")),
+        Some(&OsString::from("fake-pinned-model"))
+    );
+    assert_eq!(
+        environment.get(&OsString::from("MAMBO_REQUEST_ID")),
+        Some(&OsString::from(harness.contract.request_id.to_string()))
+    );
+    assert_eq!(
+        environment.get(&OsString::from("MAMBO_STAGE_ID")),
+        Some(&OsString::from(harness.contract.stage_id.to_string()))
+    );
+    assert_eq!(
+        environment.get(&OsString::from("MAMBO_STAGE_NAME")),
+        Some(&OsString::from("code"))
+    );
+    assert_eq!(
+        environment.len(),
+        6,
+        "the env contract is exactly the C1 keys"
+    );
+
+    let state = harness.supervisor.state.borrow();
+    let argv = &state.started_argv[0];
+    assert!(argv.contains(&"mambo-agent".to_owned()));
+    assert!(!argv.contains(&"claude".to_owned()));
+    assert!(!argv.contains(&"codex".to_owned()));
+    let value_after = |flag: &str| {
+        let index = argv
+            .iter()
+            .position(|arg| arg == flag)
+            .unwrap_or_else(|| panic!("missing {flag}"));
+        argv[index + 1].as_str()
+    };
+    assert_eq!(value_after("--workspace"), "/workspace");
+    assert_eq!(
+        value_after("--max-turns"),
+        harness
+            .contract
+            .budgets
+            .max_agent_turns
+            .unwrap()
+            .to_string()
+    );
+    assert_eq!(value_after("--max-context-tokens"), "100000");
+    let instructions = argv.last().unwrap();
+    assert!(instructions.starts_with("--instructions="));
+    assert!(instructions.contains("# Skill for code"));
+    assert!(
+        argv.iter()
+            .all(|arg| !arg.contains("fake-bearer-token-value") && !arg.contains("http")),
+        "mambo-agent transport is env-only and carries no token in argv: {argv:?}"
+    );
+}
+
 /// MAMBO-3-56 (gap #103): the pinned model the facade lease carries reaches
 /// both harness launches — the Claude explicit environment and the Codex
 /// `-c model=` override — so the harness never assumes a built-in default
