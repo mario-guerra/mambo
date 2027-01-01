@@ -7,6 +7,7 @@
 //! JSONL events, UTC timestamp formatting, the tool-dispatch seam, and the
 //! protocol loop that drives one session end to end.
 
+pub mod budget_stop;
 pub mod compaction;
 pub mod config;
 pub mod doom_loop;

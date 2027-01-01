@@ -41,6 +41,7 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::budget::{BudgetStop, StageBudget};
+use crate::handler;
 use crate::provider;
 use crate::routing::{
     ANTHROPIC_MESSAGES_PROVIDER, OPENAI_COMPATIBLE_PROVIDER, OPENROUTER_PROVIDER,
@@ -483,7 +484,7 @@ async fn responses(
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| !token.is_empty())
     else {
-        return plain(StatusCode::UNAUTHORIZED, "missing bearer token");
+        return handler::auth_rejection(handler::MISSING_BEARER_BODY);
     };
     let presented: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let matched = {
@@ -500,7 +501,7 @@ async fn responses(
         matched
     };
     let Some(registration_id) = matched else {
-        return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+        return handler::auth_rejection(handler::UNKNOWN_TOKEN_BODY);
     };
 
     // 2. Identity gate (403): all three headers must be present and exactly
@@ -511,7 +512,7 @@ async fn responses(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let Some(registration) = registrations.get(&registration_id) else {
-            return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+            return handler::auth_rejection(handler::UNKNOWN_TOKEN_BODY);
         };
         (
             registration.identity.clone(),
@@ -629,10 +630,7 @@ async fn responses(
                     registration.budget_stop = Some(stop.clone());
                 }
             }
-            plain(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!("budget enforcement stopped invocation: {stop:?}"),
-            )
+            handler::budget_stop_response(&stop)
         }
         Err(GatewayError::InvalidRequest(reason)) => plain(StatusCode::BAD_REQUEST, &reason),
         Err(error) => plain(StatusCode::BAD_GATEWAY, &error.to_string()),
@@ -664,7 +662,7 @@ async fn messages(
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| !token.is_empty())
     else {
-        return plain(StatusCode::UNAUTHORIZED, "missing bearer token");
+        return handler::auth_rejection(handler::MISSING_BEARER_BODY);
     };
     let presented: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let matched = {
@@ -681,7 +679,7 @@ async fn messages(
         matched
     };
     let Some(registration_id) = matched else {
-        return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+        return handler::auth_rejection(handler::UNKNOWN_TOKEN_BODY);
     };
 
     // 2. Identity gate (403): all three headers must be present and exactly
@@ -692,7 +690,7 @@ async fn messages(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let Some(registration) = registrations.get(&registration_id) else {
-            return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+            return handler::auth_rejection(handler::UNKNOWN_TOKEN_BODY);
         };
         (
             registration.identity.clone(),
@@ -851,10 +849,7 @@ async fn messages(
                     registration.budget_stop = Some(stop.clone());
                 }
             }
-            plain(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!("budget enforcement stopped invocation: {stop:?}"),
-            )
+            handler::budget_stop_response(&stop)
         }
         Err(GatewayError::InvalidRequest(reason)) => plain(StatusCode::BAD_REQUEST, &reason),
         Err(error) => plain(StatusCode::BAD_GATEWAY, &error.to_string()),
@@ -891,7 +886,7 @@ async fn chat_completions(
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| !token.is_empty())
     else {
-        return plain(StatusCode::UNAUTHORIZED, "missing bearer token");
+        return handler::auth_rejection(handler::MISSING_BEARER_BODY);
     };
     let presented: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let matched = {
@@ -908,7 +903,7 @@ async fn chat_completions(
         matched
     };
     let Some(registration_id) = matched else {
-        return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+        return handler::auth_rejection(handler::UNKNOWN_TOKEN_BODY);
     };
 
     // 2. Identity gate (403): all three headers must be present and exactly
@@ -919,7 +914,7 @@ async fn chat_completions(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let Some(registration) = registrations.get(&registration_id) else {
-            return plain(StatusCode::UNAUTHORIZED, "token is not registered");
+            return handler::auth_rejection(handler::UNKNOWN_TOKEN_BODY);
         };
         (
             registration.identity.clone(),
@@ -1044,10 +1039,7 @@ async fn chat_completions(
                     registration.budget_stop = Some(stop.clone());
                 }
             }
-            plain(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!("budget enforcement stopped invocation: {stop:?}"),
-            )
+            handler::budget_stop_response(&stop)
         }
         Err(GatewayError::InvalidRequest(reason)) => plain(StatusCode::BAD_REQUEST, &reason),
         Err(error) => plain(StatusCode::BAD_GATEWAY, &error.to_string()),

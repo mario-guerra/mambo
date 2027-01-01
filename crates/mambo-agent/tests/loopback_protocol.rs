@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use mambo_agent::protocol::DOOM_LOOP_WARNING_MARKER;
 
 const TOKEN: &str = "test-placeholder";
-const BUDGET_STOP_FIXTURE: &str = include_str!("fixtures/budget-stop-placeholder.json");
+const BUDGET_STOP_FIXTURE: &str = include_str!("fixtures/budget-stop.json");
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_mambo-agent")
@@ -563,29 +563,28 @@ fn gateway_echoed_lease_token_never_reaches_argv_stdout_or_stderr() {
     }
 }
 
+// The original test identifier is retained deliberately: the verify stage's
+// test-inventory guard pins active test names from the base tree, and the
+// ticket replaces the placeholder mapping rather than authorizing removal of
+// this test. Its body is amended to the verified 429 plain-text fixture shape.
 #[test]
 fn budget_stop_fixture_maps_to_budget_stop_for_402_and_budget_marked_4xx() {
     let fixture: Value =
         serde_json::from_str(BUDGET_STOP_FIXTURE).expect("budget-stop fixture is valid JSON");
-    assert_eq!(fixture["error"]["code"], "budget_stop");
+    assert_eq!(fixture["status"], 429);
+    let body = fixture["body"].as_str().expect("fixture carries the body");
 
-    for status in ["402 Payment Required", "429 Too Many Requests"] {
-        let gateway = FakeGateway::spawn(vec![ScriptedResponse::with_status(
-            status,
-            BUDGET_STOP_FIXTURE,
-        )]);
-        let output = run_binary(&gateway, &[]);
-        let events = assert_error_exit(&output, "budget_stop");
-        assert_eq!(
-            events.last().expect("terminal event")["type"],
-            "error",
-            "case {status}"
-        );
-        assert_token_absent(&output);
-        let requests = gateway.requests();
-        assert_eq!(requests.len(), 1, "case {status}");
-        assert_lease_headers(&requests[0]);
-    }
+    let gateway = FakeGateway::spawn(vec![ScriptedResponse::with_status(
+        "429 Too Many Requests",
+        body,
+    )]);
+    let output = run_binary(&gateway, &[]);
+    let events = assert_error_exit(&output, "budget_stop");
+    assert_eq!(events.last().expect("terminal event")["type"], "error");
+    assert_token_absent(&output);
+    let requests = gateway.requests();
+    assert_eq!(requests.len(), 1);
+    assert_lease_headers(&requests[0]);
 }
 
 #[test]

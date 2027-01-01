@@ -2,13 +2,20 @@
 
 **Ticket:** MAMBO-40175-03-F1 (verified facts and stage-runner adapter wiring)
 **Base commit:** `c38bb51925286a8ac7dc16a3509cc93c366154bd`
+**F2 amendment (MAMBO-40175-03-F2):** the facade audit recorded in §3
+found the `/v1/chat/completions` route, lease-token verification, identity
+gate, budget reservation, and `usage.cost` attribution already wired; F2
+made only the missing pieces explicit — a shared handler response-shape
+module for the auth rejection and verified budget-stop refusal, a committed
+fixture pinning that verified shape, and the T1 placeholder budget-stop
+mapping replaced by the verified shape. See §8 for the amendment record.
 **Scope of this record:** every FR-1 fact consumed by the T3 integration
 work, with exact `file:line` citations: `Harness` enum ownership (E-4a),
 existing Claude/Codex env and argv convention, model-gateway
 `/v1/chat/completions` route + lease-token gate + budget-stop response
 shape + `usage.cost` attribution, the dashboard transcript classifier
 vocabulary and seven-kind targets, the `harness.v1` schema and accepted
-`[stages]` keys, the T1 `mambo-agent` CLI surface and placeholder
+`[stages]` keys, the T1 `mambo-agent` CLI surface and the verified
 budget-stop fixture, and the no-new-dependency lock check. Every fact
 below was read from the working tree at the base commit; no fact is
 assumed.
@@ -92,7 +99,7 @@ never appears in argv (`crates/stage-runner/src/adapters.rs:1086-1107,
 
 | Fact | Location |
 | --- | --- |
-| `POST /v1/chat/completions` route registration | `crates/model-gateway/src/facade.rs:208-220` (route at `:219`) |
+| `POST /v1/chat/completions` route registration | `crates/model-gateway/src/facade.rs:209-221` (route at `:220`) |
 | `chat_completions` handler | `crates/model-gateway/src/facade.rs:877-1055` |
 | Route is marked SUPERSEDED (E2-19) but retained | `crates/model-gateway/src/facade.rs:8-10, 877-880` |
 | Bearer token extraction (`Authorization: Bearer <token>`) and 401 on missing/empty | `crates/model-gateway/src/facade.rs:886-895` |
@@ -126,16 +133,23 @@ use; this is recorded here for the next T3 slice.
 | `StageBudget` shape (`cost_usd`, `wall_time_seconds`, `max_agent_turns`) | `crates/model-gateway/src/budget.rs:5-10` |
 | Budget admission refusal (`BudgetStop::AdmissionRefused`) | `crates/model-gateway/src/budget.rs:51-75` |
 | Mid-stage refusal checks (`WallTimeCapExceeded`, `TurnCapExceeded`, input/output cost) | `crates/model-gateway/src/budget.rs:77-115` |
-| Chat route budget-stop branch: records `registration.budget_stop = Some(stop)` and returns **HTTP 429** with plain-text body `budget enforcement stopped invocation: {stop:?}` | `crates/model-gateway/src/facade.rs:1037-1051` |
-| Plain-text responder used by that branch | `crates/model-gateway/src/facade.rs:378-380` |
-| Responses route has the same 429 plain-text budget-stop shape | `crates/model-gateway/src/facade.rs:622-636` |
-| Messages route has the same 429 plain-text budget-stop shape | `crates/model-gateway/src/facade.rs:844-858` |
+| Chat route budget-stop branch: records `registration.budget_stop = Some(stop)` and returns **HTTP 429** with plain-text body `budget enforcement stopped invocation: {stop:?}` | `crates/model-gateway/src/facade.rs:1032-1043` (F2: calls `handler::budget_stop_response(&stop)`) |
+| Shared verified response emitter (`BUDGET_STOP_STATUS`, `BUDGET_STOP_CONTENT_TYPE`, `BUDGET_STOP_BODY_PREFIX`, `budget_stop_body`, `budget_stop_response`) | `crates/model-gateway/src/handler.rs:36-71` |
+| Shared existing auth-rejection responder (`AUTH_REJECTION_STATUS`, `MISSING_BEARER_BODY`, `UNKNOWN_TOKEN_BODY`, `auth_rejection`) | `crates/model-gateway/src/handler.rs:27-52` |
+| Responses route has the same 429 plain-text budget-stop shape | `crates/model-gateway/src/facade.rs:633` |
+| Messages route has the same 429 plain-text budget-stop shape | `crates/model-gateway/src/facade.rs:852` |
 
 **Exact verified budget-stop response:** status `429 Too Many Requests`,
 `Content-Type: text/plain; charset=utf-8`, body
 `budget enforcement stopped invocation: <BudgetStop Debug>` (for example
 `…: TurnCapExceeded` / `…: MidStageInputCostExceedsRemaining`). It is
-**not** a JSON body and does **not** carry an `error.code` field.
+**not** a JSON body and does **not** carry an `error.code` field. The body
+prefix `budget enforcement stopped invocation: ` is the machine-checkable
+discriminator the agent maps to `error{code:"budget_stop"}`. The verified
+shape is pinned by `crates/mambo-agent/tests/fixtures/budget-stop.json` and
+asserted jointly by the gateway emitter test
+(`crates/model-gateway/src/handler.rs` unit tests) and the agent mapper test
+(`crates/mambo-agent/tests/budget_stop_mapping.rs`).
 
 ### 3.3 `usage.cost` attribution
 
@@ -155,21 +169,21 @@ So `usage.cost` attribution is gateway-side (`ModelInvocation.cost_usd` and
 the attribution store) and begins from the upstream provider's
 `usage.cost`; the agent-facing SSE response exposes token usage only.
 
-### 3.4 T1 budget-stop placeholder (amendment still pending, gates T4)
+### 3.4 T1 budget-stop placeholder (amended by F2)
 
 | Fact | Location |
 | --- | --- |
-| T1 placeholder heuristic: HTTP 402 or budget-marked JSON body => `budget_stop` | `crates/mambo-agent/src/gateway.rs:132-143` |
-| `body_marks_budget_stop` JSON heuristic | `crates/mambo-agent/src/gateway.rs:313-336` |
-| Placeholder fixture body | `crates/mambo-agent/tests/fixtures/budget-stop-placeholder.json:1-6` |
-| Placeholder amendment note (owner T3) | `crates/mambo-agent/tests/fixtures/budget-stop-placeholder.NOTE.md:1-12` |
-| Loopback test consuming the fixture | `crates/mambo-agent/tests/loopback_protocol.rs:22, 566-589` |
+| T1 placeholder heuristic (HTTP 402, budget-marked JSON body) — **removed by F2** | `crates/mambo-agent/src/gateway.rs` (no `body_marks_budget_stop` remains) |
+| Verified mapping: HTTP 429 + body prefix `budget enforcement stopped invocation: ` + non-empty variant => `budget_stop` | `crates/mambo-agent/src/budget_stop.rs:17-34` |
+| Gateway client applies the verified mapping to non-2xx responses | `crates/mambo-agent/src/gateway.rs:132-138` |
+| Shared verified fixture (replaces `budget-stop-placeholder.json`/`.NOTE.md`) | `crates/mambo-agent/tests/fixtures/budget-stop.json:1-5` |
+| Agent mapper process test (`error.code == "budget_stop"`, non-zero exit) | `crates/mambo-agent/tests/budget_stop_mapping.rs` |
+| Loopback test consuming the verified fixture | `crates/mambo-agent/tests/loopback_protocol.rs:22, 570-588` |
 
-The heuristic cannot recognize the verified 429 plain-text shape (it
-requires JSON or 402), so this mapping is **not amended by F1** (the F1
-deliverable paths do not include `crates/mambo-agent/**`); it is recorded
-here as the verified fact for the C1 amendment slice, which must replace
-the fixture and mapping before T4.
+F2 replaced the T1 placeholder heuristic and deleted the placeholder
+fixture and its amendment note. Only the verified 429 plain-text shape maps
+to `budget_stop`; HTTP 402, JSON budget-marked bodies, and other 429 shapes
+map to `protocol`.
 
 ## 4. Dashboard transcript classifier vocabulary and 7-kind targets
 
@@ -239,7 +253,7 @@ and `stages` (optional table), with only the three probabilistic stage
 keys; a new `config/harness.mambo-agent.toml` must use that same shape and
 the new `"mambo-agent"` value.
 
-## 6. T1 `mambo-agent` CLI surface and placeholder fixture
+## 6. T1 `mambo-agent` CLI surface and budget-stop fixture
 
 ### 6.1 CLI and env surface (verified from T1)
 
@@ -282,19 +296,19 @@ the optional flags are the values in the table above; passing them
 explicitly keeps the stage launch contract visible and pinned to the
 verified T1 surface.
 
-### 6.2 Placeholder budget-stop fixture (deferred amendment)
+### 6.2 Budget-stop fixture (amended by F2)
 
-- Fixture: `crates/mambo-agent/tests/fixtures/budget-stop-placeholder.json:1-6`
-  (`{"error":{"code":"budget_stop","message":"stage budget exhausted"}}`).
-- Amendment note naming T3: `crates/mambo-agent/tests/fixtures/budget-stop-placeholder.NOTE.md:1-12`.
-- Consumed by the loopback test at
-  `crates/mambo-agent/tests/loopback_protocol.rs:22, 566-589`; the T1
-  mapping code is `crates/mambo-agent/src/gateway.rs:313-336`.
+- Fixture: `crates/mambo-agent/tests/fixtures/budget-stop.json:1-5`
+  (`{"status":429,"content_type":"text/plain; charset=utf-8","body":"budget enforcement stopped invocation: TurnCapExceeded"}`).
+- The placeholder fixture and its amendment note were deleted by F2.
+- Consumed by `crates/mambo-agent/tests/budget_stop_mapping.rs` and
+  `crates/mambo-agent/tests/loopback_protocol.rs:22, 570-588`; the verified
+  mapping code is `crates/mambo-agent/src/budget_stop.rs` and
+  `crates/mambo-agent/src/gateway.rs:132-138`.
 
-The verified facade response is the 429 plain-text shape in §3.2, so this
-placeholder is knowingly still the pre-audit heuristic; it is recorded
-here as a required follow-up amendment immediately after the facade audit
-(it gates T4) and is not claimed as amended by F1.
+The verified facade response is the 429 plain-text shape in §3.2; the
+amendment required after the facade audit is complete, and the placeholder
+mapping no longer ships.
 
 ## 7. No-new-dependency lock check
 
@@ -336,3 +350,30 @@ is introduced.**
   `crates/mambo-agent/src/config.rs:52-83`.
 - Per-model context defaults required by this slice: both named open-weight
   models resolve to `128000`, every other model resolves to `100000`.
+
+## 8. F2 amendment record (MAMBO-40175-03-F2)
+
+Facade audit outcome: `/v1/chat/completions` already carried the frozen
+chat route, lease-token gate (401 `missing bearer token` /
+`token is not registered`), identity gate, budget admission/reservation,
+budget-stop refusal, and post-call `usage.cost` attribution through
+`GatewaySession::invoke_with_transport_retry` and the daily ledger. F2 wired
+only the missing pieces additively:
+
+| F2 fact | Location |
+| --- | --- |
+| Shared lease auth-rejection status/body constants and responder | `crates/model-gateway/src/handler.rs:27-52` |
+| Shared verified budget-stop status/content-type/body discriminator and emitter | `crates/model-gateway/src/handler.rs:36-71` |
+| Facade chat route uses the shared auth rejection and budget-stop emitter | `crates/model-gateway/src/facade.rs:889, 906, 917, 1042` |
+| Chat route lease verification / budget stop / `usage.cost` agent-contract tests | `crates/model-gateway/tests/chat_completions_agent_contract.rs` |
+| Verified fixture (gateway emitter test + agent mapper test) | `crates/mambo-agent/tests/fixtures/budget-stop.json:1-5` |
+| Agent verified mapping module | `crates/mambo-agent/src/budget_stop.rs:17-34` |
+| Agent mapper process test | `crates/mambo-agent/tests/budget_stop_mapping.rs` |
+| Ledger exact-scale USD reconciliation unit test | `crates/model-gateway/src/ledger.rs` (`reconcile_keeps_a_sub_cent_reported_cost_at_its_exact_usd_scale`) |
+
+No dependency was added (`crates/Cargo.toml` and `crates/Cargo.lock`
+unchanged). A successful OpenRouter chat call settles the provider-reported
+`usage.cost` verbatim in USD into the attribution row and the daily ledger's
+attributed spend (releasing the matching reservation slice); the verified
+chat budget-stop is HTTP 429, `text/plain; charset=utf-8`, body
+`budget enforcement stopped invocation: <BudgetStop Debug>`.

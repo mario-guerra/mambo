@@ -5,6 +5,7 @@
 mod attribution;
 mod budget;
 mod facade;
+pub mod handler;
 mod json;
 mod ledger;
 mod prompt;
