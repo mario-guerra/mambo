@@ -18,6 +18,17 @@ use serde_json::Value;
 use crate::config::AgentConfig;
 use crate::gateway::{ChatTool, ToolCall};
 
+pub mod file;
+pub mod list;
+pub mod search;
+
+pub use file::{
+    EditFileTool, NOT_UNIQUE_CODE, RANGE_OUT_OF_BOUNDS_CODE, ReadFileTool, TARGET_NOT_FOUND_CODE,
+    WriteFileTool,
+};
+pub use list::{LIST_FILES_DEFAULT_IGNORES, ListFilesTool};
+pub use search::{INVALID_REGEX_CODE, SearchFilesTool};
+
 /// The six T2 tool names, in schema declaration order.
 pub const T2_TOOL_NAMES: [&str; 6] = [
     "read_file",
@@ -492,7 +503,7 @@ fn outside_workspace(candidate: &Path) -> ToolError {
     )
 }
 
-fn io_error(candidate: &Path, error: &std::io::Error) -> ToolError {
+pub(crate) fn io_error(candidate: &Path, error: &std::io::Error) -> ToolError {
     ToolError::new(
         IO_ERROR_CODE,
         format!(
