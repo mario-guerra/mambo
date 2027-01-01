@@ -674,12 +674,24 @@ mod tests {
         assert!(tcp_reachable(&addr.to_string(), Duration::from_secs(2)).is_ok());
         handle.join().unwrap();
 
-        // A freshly bound-then-dropped listener's port is very likely
-        // closed immediately after; connect must fail fast, never hang.
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_addr = probe.local_addr().unwrap();
-        drop(probe);
-        assert!(tcp_reachable(&closed_addr.to_string(), Duration::from_millis(500)).is_err());
+        // Binding then dropping a listener frees its ephemeral port, but
+        // another local process can re-bind that port before the probe
+        // connects. Retry on fresh ports so the assertion exercises a
+        // genuinely closed port rather than racing ephemeral-port reuse;
+        // never observing a refusal means the check is broken and must fail.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed_addr = probe.local_addr().unwrap();
+            drop(probe);
+            match tcp_reachable(&closed_addr.to_string(), Duration::from_millis(500)) {
+                Err(_) => break,
+                Ok(()) if Instant::now() < deadline => {}
+                Ok(()) => {
+                    panic!("tcp_reachable reported closed port {closed_addr} as reachable")
+                }
+            }
+        }
     }
 
     // -- engine liveness / run-state classification (ADR-0014 §S2) ----------
