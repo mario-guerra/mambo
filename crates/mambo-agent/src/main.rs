@@ -11,14 +11,17 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use mambo_agent::config::{Cli, LEASE_TOKEN_ENV, Secret};
-use mambo_agent::error::AgentError;
+use mambo_agent::config::{AgentConfig, Cli, LEASE_TOKEN_ENV, Secret};
+use mambo_agent::error::{AgentError, AgentErrorCode};
 use mambo_agent::events::{Event, EventSink, JsonlEventSink};
 use mambo_agent::gateway::GatewayClient;
 use mambo_agent::prompt::PromptPrefix;
 use mambo_agent::protocol::{ProtocolLoop, Terminal};
 use mambo_agent::redaction::Redactor;
-use mambo_agent::tools::UnavailableToolDispatcher;
+use mambo_agent::tools::{
+    EditFileTool, ListFilesTool, ReadFileTool, RunCommandTool, SearchFilesTool, ToolError,
+    ToolRegistry, WorkspaceContainment, WriteFileTool,
+};
 
 /// Constant system prompt forming the first section of the cacheable prefix.
 const SYSTEM_PROMPT: &str = "You are mambo-agent, a headless coding agent operating inside a confined workspace. Complete the task faithfully and report when finished.";
@@ -38,10 +41,21 @@ async fn main() -> ExitCode {
             return fail_with_redactor(&error, &redactor);
         }
     };
-    let prefix = PromptPrefix::new(SYSTEM_PROMPT, Vec::new(), config.instructions.clone());
+    let registry = match build_tool_registry(&config) {
+        Ok(registry) => registry,
+        Err(error) => {
+            let redactor = Redactor::new(&config.lease_token);
+            return fail_with_redactor(&error, &redactor);
+        }
+    };
+    let prefix = PromptPrefix::new(
+        SYSTEM_PROMPT,
+        registry.schemas(),
+        config.instructions.clone(),
+    );
     let redactor = Redactor::new(&config.lease_token);
     let sink = JsonlEventSink::new(io::stdout());
-    let mut session = ProtocolLoop::new(config, gateway, prefix, UnavailableToolDispatcher, sink);
+    let mut session = ProtocolLoop::new(config, gateway, prefix, registry, sink);
 
     match session.run().await {
         Ok(Terminal::Completed { .. }) => ExitCode::SUCCESS,
@@ -54,6 +68,47 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Assemble the six T2 workspace tools for one session.
+///
+/// The workspace must resolve to an existing directory; a misconfigured
+/// `--workspace` fails closed before any gateway request is made.
+fn build_tool_registry(config: &AgentConfig) -> Result<ToolRegistry, AgentError> {
+    let containment =
+        WorkspaceContainment::new(&config.workspace).map_err(|error| tool_setup_error(&error))?;
+    let mut registry = ToolRegistry::from_config(config);
+    registry
+        .register(Box::new(ReadFileTool::new(containment.clone())))
+        .map_err(|error| tool_setup_error(&error))?;
+    registry
+        .register(Box::new(EditFileTool::new(containment.clone())))
+        .map_err(|error| tool_setup_error(&error))?;
+    registry
+        .register(Box::new(WriteFileTool::new(containment.clone())))
+        .map_err(|error| tool_setup_error(&error))?;
+    registry
+        .register(Box::new(SearchFilesTool::new(containment.clone())))
+        .map_err(|error| tool_setup_error(&error))?;
+    registry
+        .register(Box::new(ListFilesTool::new(containment)))
+        .map_err(|error| tool_setup_error(&error))?;
+    registry
+        .register(Box::new(
+            RunCommandTool::from_config(config).map_err(|error| tool_setup_error(&error))?,
+        ))
+        .map_err(|error| tool_setup_error(&error))?;
+    Ok(registry)
+}
+
+fn tool_setup_error(error: &ToolError) -> AgentError {
+    AgentError::new(
+        AgentErrorCode::Config,
+        format!(
+            "workspace tool setup failed ({}): {}",
+            error.code, error.message
+        ),
+    )
 }
 
 /// Emit the single JSON `error` line and one redacted stderr line for a
