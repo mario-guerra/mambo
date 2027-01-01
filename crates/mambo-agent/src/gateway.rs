@@ -7,8 +7,8 @@
 
 use std::time::Duration;
 
+use reqwest::Client;
 use reqwest::header::{self, HeaderName, HeaderValue};
-use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -130,7 +130,7 @@ impl GatewayClient {
         })?;
 
         if !status.is_success() {
-            let code = if status == StatusCode::PAYMENT_REQUIRED || body_marks_budget_stop(&body) {
+            let code = if crate::budget_stop::is_budget_stop(status.as_u16(), &body) {
                 AgentErrorCode::BudgetStop
             } else {
                 AgentErrorCode::Protocol
@@ -308,31 +308,6 @@ pub struct ChatUsage {
     /// Optional metered cost in USD.
     #[serde(default)]
     pub cost: Option<f64>,
-}
-
-// T3 amendment owner: the budget-stop heuristic below (HTTP 402, budget-marked
-// JSON `error.code`/`code`, top-level `budget_stop: true`) is a placeholder
-// pending T3's audit of the verified model-gateway facade response shape. T3
-// amends this mapping and commits the matching fixture before T4.
-fn body_marks_budget_stop(body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    if value.get("budget_stop") == Some(&Value::Bool(true)) {
-        return true;
-    }
-    let codes = [
-        value.get("code").and_then(Value::as_str),
-        value
-            .get("error")
-            .and_then(|error| error.get("code"))
-            .and_then(Value::as_str),
-    ];
-    codes.into_iter().flatten().any(is_budget_code)
-}
-
-fn is_budget_code(code: &str) -> bool {
-    matches!(code, "budget_stop" | "budget_exhausted" | "budget_exceeded")
 }
 
 #[cfg(test)]
@@ -551,23 +526,22 @@ mod tests {
     #[tokio::test]
     async fn non_2xx_budget_signals_map_to_budget_stop() {
         let cases = [
-            ("402 Payment Required", "{}"),
             (
                 "429 Too Many Requests",
-                r#"{"error":{"code":"budget_stop"}}"#,
+                "budget enforcement stopped invocation: TurnCapExceeded",
             ),
             (
                 "429 Too Many Requests",
-                r#"{"error":{"code":"budget_exhausted"}}"#,
+                "budget enforcement stopped invocation: WallTimeCapExceeded",
             ),
             (
                 "429 Too Many Requests",
-                r#"{"error":{"code":"budget_exceeded"}}"#,
+                "budget enforcement stopped invocation: MidStageInputCostExceedsRemaining",
             ),
-            ("429 Too Many Requests", r#"{"code":"budget_stop"}"#),
-            ("429 Too Many Requests", r#"{"code":"budget_exhausted"}"#),
-            ("429 Too Many Requests", r#"{"code":"budget_exceeded"}"#),
-            ("429 Too Many Requests", r#"{"budget_stop":true}"#),
+            (
+                "429 Too Many Requests",
+                "budget enforcement stopped invocation: DailyCeilingReached",
+            ),
         ];
         for (status, body) in cases {
             let server = spawn_server(status, "", body).await;
@@ -592,8 +566,19 @@ mod tests {
                 "500 Internal Server Error",
                 r#"{"error":{"code":"internal"}}"#,
             ),
-            ("429 Too Many Requests", r#"{"code":"rate_limited"}"#),
-            ("429 Too Many Requests", r#"{"budget_stop":false}"#),
+            ("429 Too Many Requests", "rate limited"),
+            (
+                "429 Too Many Requests",
+                r#"{"error":{"code":"budget_stop"}}"#,
+            ),
+            (
+                "402 Payment Required",
+                "budget enforcement stopped invocation: TurnCapExceeded",
+            ),
+            (
+                "429 Too Many Requests",
+                "budget enforcement stopped invocation: ",
+            ),
             ("404 Not Found", "not json at all"),
         ];
         for (status, body) in cases {

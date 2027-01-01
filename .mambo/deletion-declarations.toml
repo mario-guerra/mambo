@@ -1,6 +1,16 @@
-base = "c38bb51925286a8ac7dc16a3509cc93c366154bd"
+base = "bb6352081c342356b2d72bf475a1fba3f69b4bdd"
 
 [[declarations]]
-path = "crates/stage-runner/tests/execution_runner.rs"
+path = "crates/mambo-agent/tests/fixtures/budget-stop-placeholder.NOTE.md"
+categories = ["deletion", "test-path"]
+justification = "Deleted the T1 placeholder fixture amendment note as it required once the verified budget-stop shape replaced the placeholder mapping; the verified fixture now lives at tests/fixtures/budget-stop.json."
+
+[[declarations]]
+path = "crates/mambo-agent/tests/fixtures/budget-stop-placeholder.json"
+categories = ["deletion", "test-path"]
+justification = "Deleted the T1 placeholder budget-stop fixture after replacing the heuristic mapping with the verified 429 plain-text facade shape pinned by tests/fixtures/budget-stop.json."
+
+[[declarations]]
+path = "crates/mambo-agent/tests/loopback_protocol.rs"
 categories = ["test-path"]
-justification = "Added the mambo_agent_harness_swaps_the_launch_without_touching_the_lifecycle integration test to exercise the new Harness::MamboAgent launch through the existing spawn/transcript lifecycle; no existing test was removed or weakened."
+justification = "Amended the existing budget-stop loopback test body from the placeholder 402/budget-marked response to the verified 429 fixture shape while retaining its original test identifier; no test was removed, renamed, or weakened."

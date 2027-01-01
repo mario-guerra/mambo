@@ -646,6 +646,23 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_keeps_a_sub_cent_reported_cost_at_its_exact_usd_scale() {
+        // MAMBO-40175-03-F2: a provider-reported `usage.cost` such as
+        // 0.00123 USD settles verbatim into attributed spend and releases
+        // only the matching slice of the reservation — never scaled by
+        // token counts.
+        let ledger = InMemoryDailySpendLedger::default();
+        run(ledger.reserve("res-1", "req-1", 0.02, 50.0)).expect("reserve");
+        run(ledger.reconcile("res-1", 0.00123, 0.00123)).expect("reconcile");
+        let (reserved, attributed) = ledger.today();
+        assert!((attributed - 0.00123).abs() < 1e-12);
+        assert!((reserved - (0.02 - 0.00123)).abs() < 1e-12);
+        let (reserved_usd, remaining_usd) = ledger.reservation("res-1").expect("row");
+        assert!((reserved_usd - 0.02).abs() < 1e-12);
+        assert!((remaining_usd - (0.02 - 0.00123)).abs() < 1e-12);
+    }
+
+    #[test]
     fn utc_rollover_resets_admission_capacity() {
         let day = Arc::new(Mutex::new("2026-12-01".to_owned()));
         let source = Arc::clone(&day);
