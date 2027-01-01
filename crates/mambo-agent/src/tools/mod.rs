@@ -18,10 +18,15 @@ use serde_json::Value;
 use crate::config::AgentConfig;
 use crate::gateway::{ChatTool, ToolCall};
 
+pub mod command;
 pub mod file;
 pub mod list;
 pub mod search;
 
+pub use command::{
+    COMMAND_FAILED_CODE, COMMAND_TIMEOUT_CODE, CommandTimeoutControl, EnvSanitizer,
+    RedactedCommandOutput, RunCommandTool,
+};
 pub use file::{
     EditFileTool, NOT_UNIQUE_CODE, RANGE_OUT_OF_BOUNDS_CODE, ReadFileTool, TARGET_NOT_FOUND_CODE,
     WriteFileTool,
