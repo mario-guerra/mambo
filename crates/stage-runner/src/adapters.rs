@@ -1393,6 +1393,146 @@ mod tests {
         assert!(Harness::parse("mambo_agent").is_err());
     }
 
+    const MAMBO_AGENT_HARNESS_CONFIG: &str =
+        include_str!("../../../config/harness.mambo-agent.toml");
+    const OPENROUTER_HARNESS_CONFIG: &str = include_str!("../../../config/harness.openrouter.toml");
+    const DEFAULT_HARNESS_CONFIG: &str = include_str!("../../../config/harness.v1.toml");
+
+    /// Strict mirror of the production `harness.v1` registry loader in
+    /// `crates/orchestration/src/execution/harness.rs`: its `RegistryFile` is
+    /// `#[serde(deny_unknown_fields)]` over `version` (required) and
+    /// `[stages]` (optional, values parsed through [`Harness::parse`]), and
+    /// only the probabilistic stage keys `code`, `review`, `fix` may appear.
+    /// `stage-runner` is a dependency of `orchestration`, so the production
+    /// loader cannot be imported here; this local parser enforces the same
+    /// strict key set (t3-facts §5) and resolves harness values through the
+    /// production [`Harness::parse`].
+    fn load_harness_v1_strict(source: &str) -> Result<BTreeMap<String, Harness>, String> {
+        let value: toml::Value = toml::from_str(source)
+            .map_err(|error| format!("malformed harness registry TOML: {error}"))?;
+        let document = value
+            .as_table()
+            .ok_or_else(|| "harness registry must be a table".to_owned())?;
+        for key in document.keys() {
+            if !matches!(key.as_str(), "version" | "stages") {
+                return Err(format!(
+                    "unknown field `{key}`, expected `version` or `stages`"
+                ));
+            }
+        }
+        let version = document
+            .get("version")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| "harness registry lacks string `version`".to_owned())?;
+        if version != "harness.v1" {
+            return Err(format!(
+                "harness registry declares unsupported version {version:?}"
+            ));
+        }
+        let mut stages = BTreeMap::new();
+        if let Some(raw_stages) = document.get("stages") {
+            let table = raw_stages
+                .as_table()
+                .ok_or_else(|| "`stages` must be a table".to_owned())?;
+            for (stage, raw) in table {
+                if !matches!(stage.as_str(), "code" | "review" | "fix") {
+                    return Err(format!("harness registry declares unknown stage {stage:?}"));
+                }
+                let raw = raw
+                    .as_str()
+                    .ok_or_else(|| format!("stage {stage:?} harness must be a string"))?;
+                let harness =
+                    Harness::parse(raw).map_err(|error| format!("stage {stage:?}: {error}"))?;
+                stages.insert(stage.clone(), harness);
+            }
+        }
+        Ok(stages)
+    }
+
+    /// MAMBO-40175-03-F3: the opt-in `config/harness.mambo-agent.toml` is a
+    /// strict `harness.v1` registry that resolves every probabilistic stage
+    /// to the native harness.
+    #[test]
+    fn mambo_agent_harness_config_loads_and_resolves_every_stage() {
+        let stages = load_harness_v1_strict(MAMBO_AGENT_HARNESS_CONFIG)
+            .expect("config/harness.mambo-agent.toml loads as harness.v1");
+        assert_eq!(
+            stages.len(),
+            3,
+            "only the probabilistic stages are declared"
+        );
+        for stage in ["code", "fix", "review"] {
+            assert_eq!(
+                stages.get(stage),
+                Some(&Harness::MamboAgent),
+                "stage {stage:?} must resolve to Harness::MamboAgent"
+            );
+        }
+    }
+
+    /// MAMBO-40175-03-F3: runtime defaults live in comments only. Adding any
+    /// non-`harness.v1` key to the new config is rejected under the strict
+    /// `deny_unknown_fields` root schema, exactly as the production loader
+    /// rejects it.
+    #[test]
+    fn mambo_agent_harness_config_rejects_any_non_harness_v1_key() {
+        for extra in [
+            "max_turns = 120",
+            "max_context_tokens = 128000",
+            "compaction_threshold_pct = 75",
+            "max_tool_output_bytes = 16384",
+            "command_timeout_seconds = 300",
+            "request_timeout_seconds = 120",
+            "cache_control = false",
+            "fallback = \"codex\"",
+        ] {
+            let mutated = MAMBO_AGENT_HARNESS_CONFIG.replace(
+                "version = \"harness.v1\"",
+                &format!("version = \"harness.v1\"\n{extra}"),
+            );
+            assert_ne!(
+                mutated, MAMBO_AGENT_HARNESS_CONFIG,
+                "mutation anchor must match the shipped version line"
+            );
+            let error = load_harness_v1_strict(&mutated)
+                .expect_err("strict harness.v1 schema must reject a non-harness.v1 key");
+            assert!(
+                error.contains("unknown field"),
+                "key {extra:?} must fail as an unknown field, got: {error}"
+            );
+        }
+        let unknown_stage = format!("{MAMBO_AGENT_HARNESS_CONFIG}\ntest = \"mambo-agent\"\n");
+        let error = load_harness_v1_strict(&unknown_stage)
+            .expect_err("only probabilistic stages may declare a harness");
+        assert!(error.contains("unknown stage"), "{error}");
+    }
+
+    /// MAMBO-40175-03-F3: the existing registries (read-only references) still
+    /// parse to their existing harnesses.
+    #[test]
+    fn existing_harness_configs_still_parse_to_their_harnesses() {
+        let openrouter = load_harness_v1_strict(OPENROUTER_HARNESS_CONFIG)
+            .expect("config/harness.openrouter.toml still parses");
+        for stage in ["code", "fix", "review"] {
+            assert_eq!(
+                openrouter.get(stage),
+                Some(&Harness::Claude),
+                "openrouter stage {stage:?} stays on Harness::Claude"
+            );
+        }
+
+        let shipped = load_harness_v1_strict(DEFAULT_HARNESS_CONFIG)
+            .expect("config/harness.v1.toml still parses");
+        assert_eq!(shipped.get("code"), Some(&Harness::Claude));
+        assert_eq!(shipped.get("fix"), Some(&Harness::Claude));
+        // `review` is commented out in the shipped registry: absent-stage
+        // resolution keeps the Codex compatibility default.
+        assert_eq!(
+            shipped.get("review").copied().unwrap_or_default(),
+            Harness::Codex
+        );
+    }
+
     #[test]
     fn mambo_agent_environment_is_the_exact_contract_and_token_stays_in_env() {
         let identity = StageIdentityValues {

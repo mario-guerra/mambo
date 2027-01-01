@@ -1,0 +1,31 @@
+# Opt-in harness registry for the native `mambo-agent` harness (MAMBO-E-06).
+#
+# Use with:
+#   MAMBO_HARNESS_PATH=config/harness.mambo-agent.toml
+#
+# Assigns all probabilistic execution stages to the pinned native
+# `mambo-agent` harness (crates/mambo-agent, speaking MAMBO's gateway
+# `/v1/chat/completions` route). `config/harness.openrouter.toml` and
+# `config/harness.v1.toml` stay untouched so the existing `claude` and
+# `codex` harnesses remain available for side-by-side A/B comparison.
+#
+# This file is a strict `harness.v1` registry: `deny_unknown_fields` at load
+# accepts only `version` and `[stages]` with the probabilistic stage keys
+# `code`, `fix`, and `review`. The `mambo-agent` runtime defaults are recorded
+# here as comments only — never as TOML keys:
+#   max_turns                = 120     (verified T1 turn ceiling)
+#   max_context_tokens       = 128000  for deepseek/deepseek-v4.1-flash-1214
+#                                      and z-ai/glm-5.3-flash;
+#                                      100000 for every other model
+#   compaction_threshold_pct = 75
+#   max_tool_output_bytes    = 16384
+#   command_timeout_seconds  = 300
+#   request_timeout_seconds  = 120
+#   cache_control            = false
+
+version = "harness.v1"
+
+[stages]
+code = "mambo-agent"
+fix = "mambo-agent"
+review = "mambo-agent"
